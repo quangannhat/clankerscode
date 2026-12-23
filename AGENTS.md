@@ -4,11 +4,21 @@ This repository is a clean-slate workspace for designing and building a minimal,
 
 ## Vision & Target Scope
 
-- **Core idea:** A lightweight "bring-your-own-subscription" control plane where agents running on different CLI harnesses/subscriptions (starting with **Claude Code** + **Gemini CLI**) can hand off tasks to each other, run in parallel, and share a unified interface.
+- **Core idea:** A lightweight "bring-your-own-subscription" control plane where agents running on different CLI harnesses/subscriptions (starting with **Claude Code** + **Google Antigravity (`agy acp` / Gemini 4 Neon, Carbon, Hydrogen)**, and optionally Codex) can hand off tasks to each other, run in parallel, and share a unified interface.
 - **Stack direction:**
   - **Runtime:** Effect-TS (v4)
   - **UI:** Effect UI (`effect/ui`, `effect/ui/html` — no React)
   - **Tooling (when code begins):** `vite-plus` (`vp fmt`, `vp check`) + `@effect/tsgo` (`effecttsgo/*` rules)
+
+## Effect v4 Agent Guidance
+
+`effect@4.2.1` is installed in `node_modules/effect` and ships with built-in agent documentation. **Before writing, reviewing, or designing Effect v4 / Effect UI code, read:**
+
+- `node_modules/effect/AGENTS.md` (also mirrored at `node_modules/effect/CLAUDE.md`) — canonical Effect v4 conventions (`Effect.gen`, `Effect.fn`, services, layers, `Schema`, errors, Effect UI, etc.).
+- `node_modules/effect/ai-docs/src/` — curated Effect v4 & Effect UI example guides and snippets.
+- `node_modules/effect/dist/` — exact `.d.ts` definitions for installed Effect modules (`effect/ui`, `effect/ui/html`, `effect/Schema`, etc.).
+
+Always prefer the bundled docs and types in `node_modules/effect` over external or Effect v3 memory.
 
 ## Reference Repositories (`.repos/`)
 
@@ -17,7 +27,7 @@ Two open-source orchestrators are cloned under `.repos/` (gitignored) for archit
 - **`.repos/t3code`** (`pingdotgg/t3code`):
   - Event-sourced orchestration (`apps/server/src/orchestration-v2/`)
   - Capability-driven `ProviderAdapter` contract (`packages/provider-core/src/server/ProviderAdapter.ts`)
-  - Claude Code SDK adapter (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts`) and ACP adapter (`packages/provider-acp/`)
+  - Claude Code SDK adapter (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts`), Antigravity ACP adapter (`apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts`), and generic ACP (`packages/provider-acp/`)
   - MCP orchestration & `delegate_task` (`apps/server/src/mcp/toolkits/orchestrator/tools.ts`)
   - Effect/oxlint setup (`vite.config.ts`, `tsconfig.effect.json`)
 - **`.repos/orca`** (`stablyai/orca`):
@@ -25,8 +35,9 @@ Two open-source orchestrators are cloned under `.repos/` (gitignored) for archit
   - Coordinator/specialist delegation, diff/terminal UX, and multi-bot side-by-side workflows
 
 ### Rules for `.repos/`
+
 - **Read-only reference:** Never edit files inside `.repos/`, and never import code directly from `.repos/`.
-- **Critique before copying:** `t3code` and `orca` solve problems for full-featured desktop/mobile products. When discussing designs here, always ask what complexity we can *omit* to keep our orchestrator small and obvious.
+- **Critique before copying:** `t3code` and `orca` solve problems for full-featured desktop/mobile products. When discussing designs here, always ask what complexity we can _omit_ to keep our orchestrator small and obvious.
 
 ## Guiding Principles
 
@@ -39,5 +50,5 @@ Two open-source orchestrators are cloned under `.repos/` (gitignored) for archit
 - **Transport & State:** Do we need full event-sourcing + SQLite projections, or is a `Ref` + `PubSub` + append-only JSONL log enough for V1?
 - **Delegation Model:** Synchronous blocking `delegate_task` vs. async fan-out + `task_wait`, and how should parent/child context handoffs be formatted?
 - **Workspace Isolation:** When should `git worktree` be automatic vs. opt-in?
-- **Permissions & Approvals:** How should `read-only` vs. `workspace-write` and interactive tool approvals map cleanly across Claude Code and Gemini CLI (`--acp`)?
+- **Permissions & Approvals:** How should `read-only` vs. `workspace-write` and interactive tool approvals map cleanly across Claude Code and Antigravity (`agy acp`)?
 - **UI Surface:** Web (`effect/ui/html`), Terminal (`@effect/ui-opentui`), or CLI-first + Web companion?

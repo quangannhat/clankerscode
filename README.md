@@ -1,6 +1,6 @@
 # clankerscode
 
-Bare-minimum workspace for exploring and designing a cross-harness AI coding agent orchestrator (Effect-TS + Effect UI, starting with Claude Code + Gemini CLI).
+Bare-minimum workspace for exploring and designing a cross-harness AI coding agent orchestrator (Effect-TS + Effect UI, starting with Claude Code + Google Antigravity `agy acp`).
 
 See [AGENTS.md](./AGENTS.md) for architecture notes, guiding principles, and open design questions.
 
