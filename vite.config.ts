@@ -234,5 +234,33 @@ export default defineConfig({
       "typescript/unbound-method": "off",
       ...EFFECT_RULES,
     },
+    overrides: [
+      {
+        files: ["**/*.test.ts"],
+        rules: {
+          "effecttsgo/effect-fn-opportunity": "off",
+          "effecttsgo/global-json-in-effect": "off",
+          "effecttsgo/node-builtin-import": "off",
+          "effecttsgo/run-effect-inside-effect": "off",
+          "effecttsgo/floating-effect": "off",
+        },
+      },
+      {
+        files: ["src/server/**", "web/src/api.ts", "web/src/office3d.ts"],
+        rules: {
+          "effecttsgo/node-builtin-import": "off",
+          "effecttsgo/global-console": "off",
+          "effecttsgo/global-date": "off",
+          "effecttsgo/global-date-in-effect": "off",
+          "effecttsgo/global-fetch": "off",
+          "effecttsgo/global-json-in-effect": "off",
+          "effecttsgo/global-timers": "off",
+          "effecttsgo/crypto-random-uuid-in-effect": "off",
+          "effecttsgo/process-env-in-effect": "off",
+          "effecttsgo/run-effect-inside-effect": "off",
+          "effecttsgo/effect-fn-opportunity": "off",
+        },
+      },
+    ],
   },
 });

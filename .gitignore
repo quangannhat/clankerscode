@@ -1,4 +1,5 @@
 .repos/
+.clankers/
 node_modules/
 dist/
 .DS_Store
