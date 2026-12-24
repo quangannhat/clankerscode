@@ -10,7 +10,8 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "allowImportingTsExtensions": true,
-    "noEmit": true
+    "noEmit": true,
+    "types": ["bun"]
   },
   "exclude": [".repos", "node_modules", "dist"]
 }

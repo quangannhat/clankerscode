@@ -7,7 +7,7 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "check": "effect-tsgo vp check",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "effect-tsgo tsc -p tsconfig.json",
     "test": "bun test src"
   },
   "dependencies": {
