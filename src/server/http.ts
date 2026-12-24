@@ -3,9 +3,15 @@ import * as path from "node:path";
 import * as Effect from "effect/Effect";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Stream from "effect/Stream";
-import type { CreateBotInput, ImportClaudeSessionInput, UpdateBotInput } from "../shared/types.ts";
+import type {
+  CreateBotInput,
+  CreateTaskInput,
+  ImportClaudeSessionInput,
+  UpdateBotInput,
+} from "../shared/types.ts";
 import { makeClaudeAdapter } from "./adapters/claude.ts";
 import { makeGeminiAdapter } from "./adapters/gemini.ts";
+import { makeAcliJiraAdapter } from "./adapters/jira.ts";
 import type { ApprovalDecision } from "./adapters/types.ts";
 import { BotManager, makeBotManagerLayer } from "./BotManager.ts";
 import {
@@ -38,6 +44,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown) {
 
 export function createBotsServer(port = Number(process.env.PORT ?? 4310)) {
   const layer = makeBotManagerLayer([makeClaudeAdapter(), makeGeminiAdapter()]);
+  const jiraAdapter = makeAcliJiraAdapter();
   const runtime = ManagedRuntime.make(layer);
 
   const server = http.createServer(async (req, res) => {
@@ -200,6 +207,64 @@ export function createBotsServer(port = Number(process.env.PORT ?? 4310)) {
           res.end(JSON.stringify(formatBotAsExportBundle(bot), null, 2));
         }
         return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/tasks") {
+        const tasks = await runtime.runPromise(Effect.flatMap(BotManager, (m) => m.listTasks));
+        return sendJson(res, 200, { tasks });
+      }
+
+      if (req.method === "POST" && pathname === "/api/tasks") {
+        const body = (await readJson(req)) as CreateTaskInput;
+        const task = await runtime.runPromise(
+          Effect.flatMap(BotManager, (m) => m.dispatchTask(body)),
+        );
+        return sendJson(res, 201, { task });
+      }
+
+      const taskRunMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/run$/);
+      if (req.method === "POST" && taskRunMatch?.[1]) {
+        const taskId = decodeURIComponent(taskRunMatch[1]);
+        const body = (await readJson(req)) as { assignedBotId?: string };
+        const task = await runtime.runPromise(
+          Effect.flatMap(BotManager, (m) => m.runQueuedTask(taskId, body.assignedBotId)),
+        );
+        return sendJson(res, 200, { task });
+      }
+
+      const taskReviewMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/review$/);
+      if (req.method === "POST" && taskReviewMatch?.[1]) {
+        const taskId = decodeURIComponent(taskReviewMatch[1]);
+        const body = (await readJson(req)) as { action?: "done" | "reopen" };
+        const task = await runtime.runPromise(
+          Effect.flatMap(BotManager, (m) => m.reviewTask(taskId, body.action ?? "done")),
+        );
+        return sendJson(res, 200, { task });
+      }
+
+      const taskDeleteMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+      if (req.method === "DELETE" && taskDeleteMatch?.[1]) {
+        const taskId = decodeURIComponent(taskDeleteMatch[1]);
+        await runtime.runPromise(Effect.flatMap(BotManager, (m) => m.deleteTask(taskId)));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === "GET" && pathname === "/api/jira/status") {
+        const status = await Effect.runPromise(jiraAdapter.getAuthStatus);
+        return sendJson(res, 200, { status });
+      }
+
+      if (req.method === "GET" && pathname === "/api/jira/issues") {
+        const jql =
+          url.searchParams.get("jql")?.trim() ||
+          "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
+        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") ?? 20) || 20));
+        const status = await Effect.runPromise(jiraAdapter.getAuthStatus);
+        if (!status.available || !status.authenticated) {
+          return sendJson(res, 200, { status, issues: [] });
+        }
+        const issues = await Effect.runPromise(jiraAdapter.searchIssues(jql, limit));
+        return sendJson(res, 200, { status, issues });
       }
 
       if (req.method === "GET" && pathname === "/api/events") {

@@ -246,7 +246,7 @@ export default defineConfig({
         },
       },
       {
-        files: ["src/server/**", "web/src/api.ts", "web/src/office3d.ts"],
+        files: ["src/server/**", "web/src/api.ts", "web/src/office3d.ts", "web/src/keyboard.ts"],
         rules: {
           "effecttsgo/node-builtin-import": "off",
           "effecttsgo/global-console": "off",

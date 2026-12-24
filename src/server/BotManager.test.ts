@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { makeGeminiAdapter } from "./adapters/gemini.ts";
+import { adfToPlainText, makeAcliJiraAdapter } from "./adapters/jira.ts";
 import type { AdapterEvent, ApprovalDecision, HarnessAdapter } from "./adapters/types.ts";
 import { BotManager, makeBotManagerLayer } from "./BotManager.ts";
 import {
@@ -76,7 +77,7 @@ describe("BotManager", () => {
       Effect.gen(function* () {
         const manager = yield* BotManager;
         const bots = yield* manager.listBots;
-        expect(bots.length).toBe(4);
+        expect(bots.length).toBe(5);
 
         const triage = bots.find((b) => b.id === "bot_triage")!;
         yield* manager.sendMessage(triage.id, "needs-approval");
@@ -177,11 +178,6 @@ describe("GeminiAdapter (agy acp)", () => {
 
         const collected: AdapterEvent[] = [];
         yield* handle.events.pipe(
-          Stream.tap((ev) =>
-            ev.type === "approval.requested"
-              ? handle.respondApproval(ev.approval.id, "allow")
-              : Effect.void,
-          ),
           Stream.takeUntil((ev) => ev.type === "turn.completed" || ev.type === "turn.failed"),
           Stream.runForEach((ev) =>
             Effect.sync(() => {
@@ -194,12 +190,7 @@ describe("GeminiAdapter (agy acp)", () => {
       }),
     );
 
-    expect(events.map((e) => e.type)).toEqual([
-      "session.init",
-      "approval.requested",
-      "text.delta",
-      "turn.completed",
-    ]);
+    expect(events.map((e) => e.type)).toEqual(["session.init", "text.delta", "turn.completed"]);
     const done = events.find((e) => e.type === "turn.completed");
     expect(done?.type === "turn.completed" && done.summary).toBe("neon:allow_once");
   });
@@ -278,5 +269,221 @@ describe("Conversation Import & Export", () => {
     expect(imported.messages.length).toBe(2);
     expect(md).toContain("# Triage Bot");
     expect(md).toContain("hello export");
+  });
+});
+
+describe("Task Review Queue & Orchestrator Delegation", () => {
+  test("dispatchTask transitions running -> needs_review -> done", async () => {
+    const layer = makeBotManagerLayer([makeMockClaudeAdapter()], { persistPath: null });
+
+    const { dispatched, finished, reviewed } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const manager = yield* BotManager;
+        const dispatched = yield* manager.dispatchTask({
+          title: "Check auth",
+          prompt: "Inspect login flow",
+          assignedBotId: "bot_triage",
+        });
+
+        let tasks = yield* manager.listTasks;
+        for (let i = 0; i < 30 && tasks[0]?.status === "running"; i++) {
+          yield* Effect.sleep("10 millis");
+          tasks = yield* manager.listTasks;
+        }
+        const finished = tasks[0]!;
+        const reviewed = yield* manager.reviewTask(finished.id, "done");
+        return { dispatched, finished, reviewed };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(dispatched.status).toBe("running");
+    expect(finished.status).toBe("needs_review");
+    expect(finished.resultText).toContain("Inspect login flow");
+    expect(reviewed.status).toBe("done");
+    expect(reviewed.reviewedAt).not.toBeNull();
+  });
+
+  test("orchestrator delegates parallel tasks to Claude and Gemini workers into needs_review", async () => {
+    const delegatingClaude: HarnessAdapter = {
+      id: "claude",
+      label: "Claude Code",
+      isAvailable: Effect.succeed(true),
+      startTurn: (input) =>
+        Effect.succeed({
+          events:
+            input.botId === "bot_orchestrator"
+              ? Stream.make(
+                  { type: "session.init" as const, sessionId: "sess_orch_1" },
+                  {
+                    type: "turn.completed" as const,
+                    summary: [
+                      "Delegating 2 subtasks in parallel:",
+                      "```delegate",
+                      JSON.stringify([
+                        {
+                          bot: "Triage Bot",
+                          title: "Reproduce bug",
+                          prompt: "Reproduce the login crash",
+                        },
+                        {
+                          bot: "Review Bot",
+                          title: "Audit Effect code",
+                          prompt: "Review BotManager.ts",
+                        },
+                      ]),
+                      "```",
+                    ].join("\n"),
+                  },
+                )
+              : Stream.make({
+                  type: "turn.completed" as const,
+                  summary: `Claude worker done: ${input.prompt}`,
+                }),
+          interrupt: () => Effect.void,
+          respondApproval: () => Effect.void,
+        }),
+    };
+
+    const geminiWorker: HarnessAdapter = {
+      id: "gemini",
+      label: "Gemini",
+      isAvailable: Effect.succeed(true),
+      startTurn: (input) =>
+        Effect.succeed({
+          events: Stream.make({
+            type: "turn.completed" as const,
+            summary: `Gemini worker done: ${input.prompt}`,
+          }),
+          interrupt: () => Effect.void,
+          respondApproval: () => Effect.void,
+        }),
+    };
+
+    const layer = makeBotManagerLayer([delegatingClaude, geminiWorker], { persistPath: null });
+
+    const tasks = await Effect.runPromise(
+      Effect.gen(function* () {
+        const manager = yield* BotManager;
+        yield* manager.sendMessage("bot_orchestrator", "Run triage and code review in parallel");
+        let list = yield* manager.listTasks;
+        for (
+          let i = 0;
+          i < 40 && (list.length < 2 || list.some((t) => t.status === "running"));
+          i++
+        ) {
+          yield* Effect.sleep("10 millis");
+          list = yield* manager.listTasks;
+        }
+        return list;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(tasks.length).toBe(2);
+    expect(tasks.every((t) => t.status === "needs_review")).toBe(true);
+    expect(tasks.every((t) => t.delegatedByBotId === "bot_orchestrator")).toBe(true);
+    const byBot = new Map(tasks.map((t) => [t.assignedBotId, t]));
+    expect(byBot.get("bot_triage")?.resultText).toContain("Claude worker done");
+    expect(byBot.get("bot_review")?.resultText).toContain("Gemini worker done");
+  });
+
+  test("all bots receive teammate roster in systemPrompt for cross-bot messaging", async () => {
+    let capturedSystemPrompt = "";
+    const capturingClaude: HarnessAdapter = {
+      id: "claude",
+      label: "Claude Code",
+      isAvailable: Effect.succeed(true),
+      startTurn: (input) => {
+        capturedSystemPrompt = input.systemPrompt;
+        return Effect.succeed({
+          events: Stream.make({ type: "turn.completed" as const, summary: "sent" }),
+          interrupt: () => Effect.void,
+          respondApproval: () => Effect.void,
+        });
+      },
+    };
+
+    const layer = makeBotManagerLayer([capturingClaude], { persistPath: null });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const manager = yield* BotManager;
+        yield* manager.sendMessage("bot_triage", "Send a message to Review Bot");
+        yield* Effect.sleep("20 millis");
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(capturedSystemPrompt).toContain("Review Bot");
+    expect(capturedSystemPrompt).toContain("```delegate");
+  });
+
+  test("acli Jira adapter parses auth, converts ADF, and imports queued tasks", async () => {
+    const adf = {
+      type: "doc",
+      content: [
+        { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Problem" }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Folder move fails with " },
+            { type: "text", text: "400" },
+          ],
+        },
+      ],
+    };
+    expect(adfToPlainText(adf)).toBe("## Problem\n\nFolder move fails with 400");
+
+    const mockCli = `
+      const args = process.argv.slice(2);
+      if (args.includes("auth") && args.includes("status")) {
+        console.log("✓ Authenticated\\n  Site: example.atlassian.net\\n  Email: dev@example.com");
+        process.exit(0);
+      }
+      if (args.includes("search")) {
+        console.log(JSON.stringify([{
+          key: "PROJ-42",
+          fields: {
+            summary: "Fix folder move",
+            status: { name: "In Progress" },
+            priority: { name: "High" },
+            issuetype: { name: "Bug" },
+            description: ${JSON.stringify(adf)},
+          }
+        }]));
+        process.exit(0);
+      }
+    `;
+
+    const jira = makeAcliJiraAdapter({ command: process.execPath, baseArgs: ["-e", mockCli] });
+    const status = await Effect.runPromise(jira.getAuthStatus);
+    expect(status.authenticated).toBe(true);
+    expect(status.site).toBe("example.atlassian.net");
+    expect(status.email).toBe("dev@example.com");
+
+    const issues = await Effect.runPromise(jira.searchIssues("assignee = currentUser()"));
+    expect(issues.length).toBe(1);
+    expect(issues[0]?.key).toBe("PROJ-42");
+    expect(issues[0]?.url).toBe("https://example.atlassian.net/browse/PROJ-42");
+    expect(issues[0]?.description).toContain("Folder move fails with 400");
+
+    const layer = makeBotManagerLayer([makeMockClaudeAdapter()], { persistPath: null });
+    const { queued, started } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const manager = yield* BotManager;
+        const issue = issues[0]!;
+        const queued = yield* manager.dispatchTask({
+          title: `[${issue.key}] ${issue.summary}`,
+          prompt: issue.description,
+          assignedBotId: "bot_triage",
+          externalKey: issue.key,
+          ...(issue.url ? { externalUrl: issue.url } : {}),
+          autoRun: false,
+        });
+        const started = yield* manager.runQueuedTask(queued.id);
+        return { queued, started };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(queued.status).toBe("queued");
+    expect(queued.externalKey).toBe("PROJ-42");
+    expect(started.status).toBe("running");
   });
 });

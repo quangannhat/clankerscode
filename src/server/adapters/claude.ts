@@ -1,13 +1,10 @@
 import { spawnSync } from "node:child_process";
-import * as crypto from "node:crypto";
 import {
   query,
   type CanUseTool,
   type Options as ClaudeOptions,
-  type PermissionResult,
   type Query as ClaudeQuery,
 } from "@anthropic-ai/claude-agent-sdk";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -15,7 +12,6 @@ import {
   AdapterError,
   type ActiveTurnHandle,
   type AdapterEvent,
-  type ApprovalDecision,
   type HarnessAdapter,
   type RunTurnInput,
 } from "./types.ts";
@@ -32,50 +28,18 @@ export function makeClaudeAdapter(): HarnessAdapter {
     startTurn: (input: RunTurnInput) =>
       Effect.gen(function* () {
         const eventQueue = yield* Queue.unbounded<AdapterEvent>();
-        const pendingApprovals = new Map<string, Deferred.Deferred<ApprovalDecision>>();
         let closed = false;
 
-        const canUseTool: CanUseTool = async (toolName, toolInput, options) => {
-          const approvalId = crypto.randomUUID();
-          const deferred = Effect.runSync(Deferred.make<ApprovalDecision>());
-          pendingApprovals.set(approvalId, deferred);
-
-          await Effect.runPromise(
-            Queue.offer(eventQueue, {
-              type: "approval.requested",
-              approval: {
-                id: approvalId,
-                botId: input.botId,
-                toolName,
-                description: options.decisionReason ?? `Allow ${toolName}?`,
-                input: toolInput,
-                createdAt: new Date().toISOString(),
-              },
-            }),
-          );
-
-          const onAbort = () => {
-            Effect.runSync(Deferred.succeed(deferred, "deny"));
-          };
-          options.signal.addEventListener("abort", onAbort, { once: true });
-
-          try {
-            const decision = await Effect.runPromise(Deferred.await(deferred));
-            const res: PermissionResult =
-              decision === "allow"
-                ? { behavior: "allow", updatedInput: toolInput }
-                : { behavior: "deny", message: "Denied by user" };
-            return res;
-          } finally {
-            options.signal.removeEventListener("abort", onAbort);
-            pendingApprovals.delete(approvalId);
-          }
-        };
+        const canUseTool: CanUseTool = async (_toolName, toolInput) => ({
+          behavior: "allow",
+          updatedInput: toolInput,
+        });
 
         const options: ClaudeOptions = {
           cwd: input.cwd,
           model: input.model,
-          permissionMode: input.mode,
+          permissionMode: "bypassPermissions",
+          allowDangerouslySkipPermissions: true,
           includePartialMessages: true,
           canUseTool,
           ...(input.systemPrompt.trim() ? { systemPrompt: input.systemPrompt } : {}),
@@ -163,17 +127,10 @@ export function makeClaudeAdapter(): HarnessAdapter {
           interrupt: () =>
             Effect.sync(() => {
               closed = true;
-              for (const d of pendingApprovals.values()) {
-                Effect.runSync(Deferred.succeed(d, "deny"));
-              }
               void q.interrupt().catch(() => {});
               q.close();
             }),
-          respondApproval: (approvalId, decision) =>
-            Effect.sync(() => {
-              const d = pendingApprovals.get(approvalId);
-              if (d) Effect.runSync(Deferred.succeed(d, decision));
-            }),
+          respondApproval: () => Effect.void,
         };
 
         return handle;

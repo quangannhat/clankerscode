@@ -54,3 +54,28 @@ This file logs the deliberate engineering decisions made for the web-first Orca-
 
 - **Decision:** Render the default Manager's Office view as an interactive 3D WebGL scene (`web/src/office3d.ts`) using `three` (`OrbitControls`, raycasted desk/bot clicking, procedural 3D characters per avatar, project floor pods, and live status animations) mounted into Effect UI via `Mount.makeStream`, alongside a `3D | 2D` HUD toggle.
 - **Why:** `Mount.makeStream` keeps the UI strictly in Effect UI (zero React) while giving the 3D scene a scoped lifecycle (`Effect.acquireRelease` + `Effect.forkScoped`), reactive updates from `model.bots`, and direct click-to-message emission into `Msg.SelectBot`.
+
+### 11. Global `minimum`/`office` Modes, First-Class Task Review Queue & Cross-Harness Delegation
+
+- **Decision:** Add a global `appMode` (`"minimum"` vs `"office"`, persisted in `localStorage`, defaulting to `"minimum"`) so 3D/WebGL is completely unmounted in `minimum` mode, alongside a first-class `TaskRecord` store (`src/server/BotManager.ts`, `src/server/delegation.ts`) and a **Review Queue & Tasks** UI (`IN` tab). Orchestrator bots receive a compact worker roster and can emit fenced ` ```delegate ` JSON blocks to fan out parallel tasks to Claude or Gemini bots, landing finished results directly in `needs_review` until the manager marks them `done`.
+- **Why:** Keeps the orchestrator's own context window lean while giving the manager one inbox to track parallel work and review outcomes without scrolling through chat transcripts, and keeps day-to-day usage lightweight when 3D isn't needed.
+
+### 12. Bypass Permissions Everywhere
+
+- **Decision:** Run Claude (`permissionMode: "bypassPermissions"`, `allowDangerouslySkipPermissions: true`, auto-allow `canUseTool`) and Gemini (`agy acp` auto-selecting `allow_once` on `session/request_permission`) without interactive permission prompts, and remove the permission mode selector from the Web UI.
+- **Why:** Parallel delegated bots should execute autonomously without stalling on approval gates.
+
+### 13. Jira Task Source Adapter via `acli` CLI (`src/server/adapters/jira.ts`)
+
+- **Decision:** Integrate Jira via a CLI-backed `JiraAdapter` wrapping `acli` (`acli jira auth status` and `acli jira workitem search --json`) rather than storing Atlassian API tokens or OAuth secrets in `clankerscode`, and support importing Jira issues as `queued` tasks (`autoRun: false`) that can be started on demand.
+- **Why:** Reuses the user's existing `acli` OAuth session with zero credential duplication, converts Jira's ADF descriptions into clean text/Markdown, and keeps the adapter boundary replaceable for future task sources (Linear, GitHub Issues).
+
+### 14. Bot-Centric 3D HQ Props & Personality Desks (`web/src/office3d.ts`)
+
+- **Decision:** Enrich `CLANKERS HQ` with bot-focused studio props (night skyline loft windows, blinking Claude/Gemini server rack, steaming espresso & donut bar, chill nook with beanbags and rubber duck, hanging industrial pendant lamps, Employee-of-the-Month wall plaques, harness-colored desk trims, role-specific desk clutter, and a tactile click bounce) rather than task-board 3D clutter.
+- **Why:** Keeps task management in the Review Queue (`IN`) while giving the 3D office warmth, personality, and visual cues tied directly to the bots.
+
+### 15. Keyboard-Centric Vim Navigation & Statusline (`web/src/keyboard.ts`, `web/src/App.ts`)
+
+- **Decision:** Add a global `keyboardStream()` Effect `Subscription` implementing modal Vim keybindings (`NORMAL`, `INSERT`, and `PENDING_G` for `gg`/`gi`/`gc`/`go` chords), a Neovim-style bottom statusline, and a `?` keybinding reference modal.
+- **Why:** Lets keyboard-centric users navigate tasks/bots (`j`/`k`/`gg`/`G`), switch views (`gi`/`gc`/`go`), toggle global mode (`m`), mark tasks done (`x`), focus search (`/`), and jump straight into chat (`i` → `Escape`) without touching the mouse.

@@ -2,6 +2,8 @@ export type HarnessId = "claude" | "gemini";
 
 export type BotStatus = "idle" | "running" | "waiting_approval" | "error";
 
+export type TaskStatus = "queued" | "running" | "needs_review" | "done" | "error";
+
 export type PermissionMode = "plan" | "default";
 
 export interface BotToolCall {
@@ -94,6 +96,52 @@ export interface ImportClaudeSessionInput {
   readonly targetHarness?: HarnessId;
 }
 
+export interface TaskRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly project: string;
+  readonly assignedBotId: string;
+  readonly delegatedByBotId: string | null;
+  readonly externalKey?: string;
+  readonly externalUrl?: string;
+  readonly status: TaskStatus;
+  readonly summary: string;
+  readonly resultText: string;
+  readonly error: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly reviewedAt: string | null;
+}
+
+export interface CreateTaskInput {
+  readonly title: string;
+  readonly prompt: string;
+  readonly assignedBotId: string;
+  readonly delegatedByBotId?: string | null;
+  readonly externalKey?: string;
+  readonly externalUrl?: string;
+  readonly autoRun?: boolean;
+}
+
+export interface JiraAuthStatus {
+  readonly available: boolean;
+  readonly authenticated: boolean;
+  readonly site: string | null;
+  readonly email: string | null;
+  readonly detail: string;
+}
+
+export interface JiraWorkItem {
+  readonly key: string;
+  readonly summary: string;
+  readonly description: string;
+  readonly status: string;
+  readonly priority: string;
+  readonly issueType: string;
+  readonly url: string | null;
+}
+
 export interface ClankersExportBundle {
   readonly version: 1;
   readonly exportedAt: string;
@@ -118,6 +166,7 @@ export type BotWireEvent =
       readonly type: "snapshot";
       readonly bots: ReadonlyArray<BotRecord>;
       readonly harnesses: ReadonlyArray<HarnessStatus>;
+      readonly tasks: ReadonlyArray<TaskRecord>;
     }
   | {
       readonly type: "bot.updated";
@@ -132,4 +181,12 @@ export type BotWireEvent =
       readonly botId: string;
       readonly messageId: string;
       readonly text: string;
+    }
+  | {
+      readonly type: "task.updated";
+      readonly task: TaskRecord;
+    }
+  | {
+      readonly type: "task.deleted";
+      readonly taskId: string;
     };

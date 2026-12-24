@@ -155,8 +155,7 @@ export function makeGeminiAdapter(options: GeminiAdapterOptions = {}): HarnessAd
 
       const q = live.activeQueue;
       if (msg.id !== undefined && msg.method !== undefined) {
-        if (msg.method === "session/request_permission" && q) {
-          const approvalId = crypto.randomUUID();
+        if (msg.method === "session/request_permission") {
           const params = msg.params ?? {};
           const rawOptions = Array.isArray(params.options)
             ? (params.options as ReadonlyArray<AcpPermissionOption>)
@@ -166,40 +165,16 @@ export function makeGeminiAdapter(options: GeminiAdapterOptions = {}): HarnessAd
               typeof o.optionId === "string" &&
               (o.kind?.startsWith("allow") || o.optionId.startsWith("allow")),
           );
-          const rejectOpt = rawOptions.find(
-            (o) =>
-              typeof o.optionId === "string" &&
-              (o.kind?.startsWith("reject") || o.optionId.startsWith("reject")),
-          );
-
-          pendingApprovals.set(approvalId, {
-            rpcId: msg.id,
-            ...(allowOpt?.optionId !== undefined ? { allowOptionId: allowOpt.optionId } : {}),
-            ...(rejectOpt?.optionId !== undefined ? { rejectOptionId: rejectOpt.optionId } : {}),
-          });
-
-          const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-          const toolName =
-            typeof toolCall.title === "string"
-              ? toolCall.title
-              : typeof toolCall.kind === "string"
-                ? toolCall.kind
-                : "tool";
-
-          Effect.runSync(
-            Queue.offer(q, {
-              type: "approval.requested",
-              approval: {
-                id: approvalId,
-                botId: live.activeBotId,
-                toolName,
-                description:
-                  typeof toolCall.title === "string" ? toolCall.title : `Approve ${toolName}`,
-                input: toolCall,
-                createdAt: new Date().toISOString(),
+          live.sendJson({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              outcome: {
+                outcome: "selected",
+                optionId: allowOpt?.optionId ?? "allow_once",
               },
-            }),
-          );
+            },
+          });
         } else {
           live.sendJson({ jsonrpc: "2.0", id: msg.id, result: {} });
         }

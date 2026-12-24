@@ -10,22 +10,39 @@ import type {
   ExternalClaudeSession,
   HarnessId,
   HarnessStatus,
-  PermissionMode,
+  JiraAuthStatus,
+  JiraWorkItem,
+  TaskRecord,
 } from "../../src/shared/types.ts";
 import {
   createBotApi,
   deleteBotApi,
+  deleteTaskApi,
+  dispatchTaskApi,
   eventSourceStream,
   importBundleApi,
   importClaudeSessionApi,
   listClaudeSessionsApi,
+  loadAppMode,
   resetBotApi,
   resolveApprovalApi,
+  reviewTaskApi,
+  runTaskApi,
+  saveAppMode,
+  searchJiraIssuesApi,
   sendMessageApi,
   stopBotApi,
   updateBotApi,
 } from "./api.ts";
 import { AVATAR_CHOICES, resolveAvatarSrc } from "./avatars.ts";
+import {
+  focusComposer,
+  focusSearch,
+  keyboardStream,
+  scrollFocusedIntoView,
+  type VimKeyEvent,
+  type VimMode,
+} from "./keyboard.ts";
 import { Office3DMount } from "./office3d.ts";
 
 const MODEL_OPTIONS: ReadonlyArray<{
@@ -110,14 +127,6 @@ class UpdateBotModelCmd extends Command.Service<UpdateBotModelCmd>()("bots/Updat
   success: Schema.Void,
 }) {}
 
-class UpdateBotModeCmd extends Command.Service<UpdateBotModeCmd>()("bots/UpdateMode", {
-  args: Schema.Struct({
-    botId: Schema.String,
-    mode: Schema.Literals(["plan", "default"]),
-  }),
-  success: Schema.Void,
-}) {}
-
 class ResolveApprovalCmd extends Command.Service<ResolveApprovalCmd>()("bots/ResolveApproval", {
   args: Schema.Struct({
     botId: Schema.String,
@@ -168,6 +177,50 @@ class ImportBundleCmd extends Command.Service<ImportBundleCmd>()("bots/ImportBun
   success: CreateOutcome,
 }) {}
 
+class DispatchTaskCmd extends Command.Service<DispatchTaskCmd>()("tasks/Dispatch", {
+  args: Schema.Struct({
+    title: Schema.String,
+    prompt: Schema.String,
+    assignedBotId: Schema.String,
+    externalKey: Schema.optional(Schema.String),
+    externalUrl: Schema.optional(Schema.String),
+    autoRun: Schema.optional(Schema.Boolean),
+  }),
+  success: SendOutcome,
+}) {}
+
+class RunTaskCmd extends Command.Service<RunTaskCmd>()("tasks/Run", {
+  args: Schema.Struct({ taskId: Schema.String }),
+  success: SendOutcome,
+}) {}
+
+const JiraSearchOutcome = Schema.Union([
+  Schema.Struct({
+    ok: Schema.Literal(true),
+    status: Schema.Any,
+    issues: Schema.Array(Schema.Any),
+  }),
+  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+]);
+
+class SearchJiraCmd extends Command.Service<SearchJiraCmd>()("jira/Search", {
+  args: Schema.Struct({ jql: Schema.String }),
+  success: JiraSearchOutcome,
+}) {}
+
+class ReviewTaskCmd extends Command.Service<ReviewTaskCmd>()("tasks/Review", {
+  args: Schema.Struct({
+    taskId: Schema.String,
+    action: Schema.Literals(["done", "reopen"]),
+  }),
+  success: Schema.Void,
+}) {}
+
+class DeleteTaskCmd extends Command.Service<DeleteTaskCmd>()("tasks/Delete", {
+  args: Schema.Struct({ taskId: Schema.String }),
+  success: Schema.Void,
+}) {}
+
 export const CommandsLayer = Layer.mergeAll(
   SendMessageCmd.toLayer((args) =>
     Effect.tryPromise({
@@ -185,9 +238,6 @@ export const CommandsLayer = Layer.mergeAll(
     Effect.promise(() =>
       updateBotApi(args.botId, { harness: args.harness, model: args.model }).then(() => undefined),
     ),
-  ),
-  UpdateBotModeCmd.toLayer((args) =>
-    Effect.promise(() => updateBotApi(args.botId, { mode: args.mode }).then(() => undefined)),
   ),
   ResolveApprovalCmd.toLayer((args) =>
     Effect.promise(() => resolveApprovalApi(args.botId, args.approvalId, args.decision)),
@@ -238,18 +288,74 @@ export const CommandsLayer = Layer.mergeAll(
       catch: (e) => (e instanceof Error ? e.message : String(e)),
     }).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error }))),
   ),
+  DispatchTaskCmd.toLayer((args) =>
+    Effect.tryPromise({
+      try: async () => {
+        await dispatchTaskApi({
+          title: args.title,
+          prompt: args.prompt,
+          assignedBotId: args.assignedBotId,
+          ...(args.externalKey !== undefined ? { externalKey: args.externalKey } : {}),
+          ...(args.externalUrl !== undefined ? { externalUrl: args.externalUrl } : {}),
+          ...(args.autoRun !== undefined ? { autoRun: args.autoRun } : {}),
+        });
+        return { ok: true as const };
+      },
+      catch: (e) => (e instanceof Error ? e.message : String(e)),
+    }).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error }))),
+  ),
+  ReviewTaskCmd.toLayer((args) =>
+    Effect.promise(() => reviewTaskApi(args.taskId, args.action).then(() => undefined)),
+  ),
+  DeleteTaskCmd.toLayer((args) => Effect.promise(() => deleteTaskApi(args.taskId))),
+  RunTaskCmd.toLayer((args) =>
+    Effect.tryPromise({
+      try: async () => {
+        await runTaskApi(args.taskId);
+        return { ok: true as const };
+      },
+      catch: (e) => (e instanceof Error ? e.message : String(e)),
+    }).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error }))),
+  ),
+  SearchJiraCmd.toLayer((args) =>
+    Effect.tryPromise({
+      try: async () => {
+        const res = await searchJiraIssuesApi(args.jql);
+        return { ok: true as const, status: res.status, issues: [...res.issues] };
+      },
+      catch: (e) => (e instanceof Error ? e.message : String(e)),
+    }).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error }))),
+  ),
 );
 
 interface AppModel {
+  readonly appMode: "minimum" | "office";
   readonly bots: ReadonlyArray<BotRecord>;
+  readonly tasks: ReadonlyArray<TaskRecord>;
   readonly harnesses: ReadonlyArray<HarnessStatus>;
   readonly selectedBotId: string | null;
-  readonly viewMode: "office" | "chat";
+  readonly viewMode: "tasks" | "chat" | "office";
   readonly officeMode: "3d" | "2d";
   readonly drawerOpen: boolean;
+  readonly taskFilter: "needs_review" | "running" | "all" | "done";
+  readonly expandedTaskId: string | null;
+  readonly showDispatchModal: boolean;
+  readonly dispatchTitle: string;
+  readonly dispatchPrompt: string;
+  readonly dispatchBotId: string;
+  readonly showJiraModal: boolean;
+  readonly jiraStatus: JiraAuthStatus | null;
+  readonly jiraJql: string;
+  readonly jiraIssues: ReadonlyArray<JiraWorkItem>;
+  readonly jiraLoading: boolean;
+  readonly jiraTargetBotId: string;
+  readonly jiraAutoRun: boolean;
   readonly search: string;
   readonly draft: string;
   readonly error: string | null;
+  readonly vimMode: VimMode;
+  readonly focusedTaskId: string | null;
+  readonly showHelpModal: boolean;
   readonly showNewModal: boolean;
   readonly newProject: string;
   readonly newName: string;
@@ -270,8 +376,37 @@ interface AppModel {
 
 const Msg = UiSchema.TaggedEnum({
   WireEvent: { event: Schema.Unknown },
-  SetViewMode: { mode: Schema.Literals(["office", "chat"]) },
+  KeyEvent: { event: Schema.Unknown },
+  OpenHelpModal: {},
+  CloseHelpModal: {},
+  SetAppMode: { mode: Schema.Literals(["minimum", "office"]) },
+  SetViewMode: { mode: Schema.Literals(["tasks", "chat", "office"]) },
   SetOfficeMode: { mode: Schema.Literals(["3d", "2d"]) },
+  SetTaskFilter: { filter: Schema.Literals(["needs_review", "running", "all", "done"]) },
+  ToggleTaskExpand: { taskId: Schema.String },
+  OpenDispatchModal: {},
+  CloseDispatchModal: {},
+  SetDispatchField: { field: Schema.String, value: Schema.String },
+  SubmitDispatchTask: {},
+  ReviewTask: { taskId: Schema.String, action: Schema.Literals(["done", "reopen"]) },
+  DeleteTask: { taskId: Schema.String },
+  RunTask: { taskId: Schema.String },
+  OpenJiraModal: {},
+  CloseJiraModal: {},
+  SetJiraJql: { jql: Schema.String },
+  SetJiraTargetBot: { botId: Schema.String },
+  SetJiraAutoRun: { autoRun: Schema.Boolean },
+  SearchJira: {},
+  JiraSearchLoaded: { status: Schema.Any, issues: Schema.Array(Schema.Any) },
+  ImportJiraIssue: {
+    key: Schema.String,
+    summary: Schema.String,
+    description: Schema.String,
+    status: Schema.String,
+    priority: Schema.String,
+    issueType: Schema.String,
+    url: Schema.NullOr(Schema.String),
+  },
   SelectBot: { botId: Schema.String },
   CloseDrawer: {},
   SetSearch: { search: Schema.String },
@@ -281,7 +416,6 @@ const Msg = UiSchema.TaggedEnum({
   Reset: {},
   Delete: {},
   ChangeModel: { value: Schema.String },
-  ChangeMode: { mode: Schema.Literals(["plan", "default"]) },
   ResolveApproval: {
     botId: Schema.String,
     approvalId: Schema.String,
@@ -309,6 +443,12 @@ function upsertBot(bots: ReadonlyArray<BotRecord>, bot: BotRecord): ReadonlyArra
   const idx = bots.findIndex((b) => b.id === bot.id);
   if (idx === -1) return [bot, ...bots];
   return bots.map((b, i) => (i === idx ? bot : b));
+}
+
+function upsertTask(tasks: ReadonlyArray<TaskRecord>, task: TaskRecord): ReadonlyArray<TaskRecord> {
+  const idx = tasks.findIndex((t) => t.id === task.id);
+  const next = idx === -1 ? [task, ...tasks] : tasks.map((t, i) => (i === idx ? task : t));
+  return [...next].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 function appendDelta(
@@ -339,7 +479,7 @@ function groupByProject(
   return Array.from(groups.entries()).map(([project, list]) => ({ project, bots: list }));
 }
 
-function statusBubbleText(bot: BotRecord): string {
+function statusBubbleText(bot: BotRecord, reviewCount = 0): string {
   switch (bot.status) {
     case "running":
       return "Typing furiously...";
@@ -348,6 +488,7 @@ function statusBubbleText(bot: BotRecord): string {
     case "error":
       return "Desk on fire!";
     case "idle":
+      if (reviewCount > 0) return `Review Ready (${reviewCount})`;
       return bot.messages.length > 0 ? "Idle · ready" : "Idle · awaiting task";
   }
 }
@@ -367,17 +508,36 @@ export const App = Html.component({
   model: Schema.Any as Schema.Codec<AppModel, AppModel, never, never>,
   message: Msg,
 }).make({
-  init: ($) =>
-    $.set({
+  init: ($) => {
+    const initialAppMode = loadAppMode();
+    return $.set({
+      appMode: initialAppMode,
       bots: [],
+      tasks: [],
       harnesses: [],
       selectedBotId: null,
-      viewMode: "office",
+      viewMode: initialAppMode === "office" ? "office" : "tasks",
       officeMode: "3d",
       drawerOpen: false,
+      taskFilter: "needs_review",
+      expandedTaskId: null,
+      showDispatchModal: false,
+      dispatchTitle: "",
+      dispatchPrompt: "",
+      dispatchBotId: "",
+      showJiraModal: false,
+      jiraStatus: null,
+      jiraJql: "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC",
+      jiraIssues: [],
+      jiraLoading: false,
+      jiraTargetBotId: "",
+      jiraAutoRun: false,
       search: "",
       draft: "",
       error: null,
+      vimMode: "NORMAL",
+      focusedTaskId: null,
+      showHelpModal: false,
       showNewModal: false,
       newProject: "clankerscode",
       newName: "",
@@ -394,23 +554,271 @@ export const App = Html.component({
       externalSessions: [],
       bundleDraft: "",
       showExportModal: false,
-    }),
+    });
+  },
   subscriptions: () => [
     Subscription.make(
       "sse",
       eventSourceStream().pipe(Stream.map((event) => Msg.WireEvent({ event }))),
     ),
+    Subscription.make(
+      "keyboard",
+      keyboardStream().pipe(Stream.map((event) => Msg.KeyEvent({ event }))),
+    ),
   ],
   update: ($, message) =>
     Msg.match(message, {
+      OpenHelpModal: () => $.set({ ...$.model, showHelpModal: true }),
+      CloseHelpModal: () => $.set({ ...$.model, showHelpModal: false }),
+      KeyEvent: ({ event }) => {
+        const kev = event as VimKeyEvent;
+        if (kev.type === "mode") {
+          return $.set({ ...$.model, vimMode: kev.mode });
+        }
+        const action = kev.action;
+        const hasModalOpen =
+          $.model.showNewModal ||
+          $.model.showImportModal ||
+          $.model.showExportModal ||
+          $.model.showDispatchModal ||
+          $.model.showJiraModal ||
+          $.model.showHelpModal;
+
+        if (action === "escape") {
+          if (hasModalOpen) {
+            return $.set({
+              ...$.model,
+              showNewModal: false,
+              showImportModal: false,
+              showExportModal: false,
+              showDispatchModal: false,
+              showJiraModal: false,
+              showHelpModal: false,
+            });
+          }
+          if ($.model.drawerOpen) {
+            return $.set({ ...$.model, drawerOpen: false });
+          }
+          return $.model;
+        }
+
+        if (action === "help") {
+          return $.set({ ...$.model, showHelpModal: !$.model.showHelpModal });
+        }
+
+        if (hasModalOpen) return $.model;
+
+        const queryText = $.model.search.trim().toLowerCase();
+        const visibleBots = queryText
+          ? $.model.bots.filter(
+              (b) =>
+                b.name.toLowerCase().includes(queryText) ||
+                b.role.toLowerCase().includes(queryText) ||
+                b.project.toLowerCase().includes(queryText),
+            )
+          : $.model.bots;
+        const filteredTasks = $.model.tasks.filter((t) =>
+          $.model.taskFilter === "all" ? true : t.status === $.model.taskFilter,
+        );
+
+        switch (action) {
+          case "nav_down":
+          case "nav_up":
+          case "nav_first":
+          case "nav_last": {
+            if ($.model.viewMode === "tasks" && filteredTasks.length > 0) {
+              const curIdx = filteredTasks.findIndex((t) => t.id === $.model.focusedTaskId);
+              const nextIdx =
+                action === "nav_first"
+                  ? 0
+                  : action === "nav_last"
+                    ? filteredTasks.length - 1
+                    : action === "nav_down"
+                      ? curIdx < 0
+                        ? 0
+                        : Math.min(filteredTasks.length - 1, curIdx + 1)
+                      : curIdx <= 0
+                        ? 0
+                        : curIdx - 1;
+              scrollFocusedIntoView();
+              return $.set({ ...$.model, focusedTaskId: filteredTasks[nextIdx]!.id });
+            }
+            if (visibleBots.length > 0) {
+              const curIdx = visibleBots.findIndex((b) => b.id === $.model.selectedBotId);
+              const nextIdx =
+                action === "nav_first"
+                  ? 0
+                  : action === "nav_last"
+                    ? visibleBots.length - 1
+                    : action === "nav_down"
+                      ? curIdx < 0
+                        ? 0
+                        : Math.min(visibleBots.length - 1, curIdx + 1)
+                      : curIdx <= 0
+                        ? 0
+                        : curIdx - 1;
+              scrollFocusedIntoView();
+              return $.set({ ...$.model, selectedBotId: visibleBots[nextIdx]!.id });
+            }
+            return $.model;
+          }
+          case "open": {
+            if ($.model.viewMode === "tasks") {
+              const targetId = $.model.focusedTaskId ?? filteredTasks[0]?.id ?? null;
+              if (!targetId) return $.model;
+              return $.set({
+                ...$.model,
+                focusedTaskId: targetId,
+                expandedTaskId: $.model.expandedTaskId === targetId ? null : targetId,
+              });
+            }
+            if ($.model.viewMode === "office") {
+              return $.set({ ...$.model, drawerOpen: true });
+            }
+            focusComposer();
+            return $.model;
+          }
+          case "back": {
+            if ($.model.viewMode === "office" && $.model.drawerOpen) {
+              return $.set({ ...$.model, drawerOpen: false });
+            }
+            if ($.model.viewMode === "tasks" && $.model.expandedTaskId) {
+              return $.set({ ...$.model, expandedTaskId: null });
+            }
+            return $.model;
+          }
+          case "view_tasks":
+            return $.set({ ...$.model, viewMode: "tasks", drawerOpen: false });
+          case "view_chat":
+            return $.set({ ...$.model, viewMode: "chat", drawerOpen: false });
+          case "view_office": {
+            saveAppMode("office");
+            return $.set({ ...$.model, appMode: "office", viewMode: "office" });
+          }
+          case "toggle_app_mode": {
+            const nextMode = $.model.appMode === "minimum" ? "office" : "minimum";
+            saveAppMode(nextMode);
+            return $.set({
+              ...$.model,
+              appMode: nextMode,
+              viewMode:
+                nextMode === "office"
+                  ? "office"
+                  : $.model.viewMode === "office"
+                    ? "tasks"
+                    : $.model.viewMode,
+              drawerOpen: nextMode === "minimum" ? false : $.model.drawerOpen,
+            });
+          }
+          case "toggle_3d":
+            return $.model.viewMode === "office"
+              ? $.set({ ...$.model, officeMode: $.model.officeMode === "3d" ? "2d" : "3d" })
+              : $.model;
+          case "focus_composer": {
+            focusComposer();
+            if ($.model.viewMode === "tasks") {
+              return $.set({ ...$.model, viewMode: "chat" });
+            }
+            if ($.model.viewMode === "office" && !$.model.drawerOpen) {
+              return $.set({ ...$.model, drawerOpen: true });
+            }
+            return $.model;
+          }
+          case "focus_search":
+            focusSearch();
+            return $.model;
+          case "dispatch":
+            return $.set({
+              ...$.model,
+              showDispatchModal: true,
+              dispatchBotId:
+                $.model.dispatchBotId || $.model.selectedBotId || $.model.bots[0]?.id || "",
+              error: null,
+            });
+          case "jira":
+            return $.set({
+              ...$.model,
+              showJiraModal: true,
+              jiraLoading: true,
+              jiraTargetBotId:
+                $.model.jiraTargetBotId || $.model.selectedBotId || $.model.bots[0]?.id || "",
+              error: null,
+            }).run(
+              SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
+                Command.map((res) =>
+                  res.ok
+                    ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                    : Msg.CommandFailed({ error: res.error }),
+                ),
+              ),
+            );
+          case "hire":
+            return $.set({ ...$.model, showNewModal: true, error: null });
+          case "task_done": {
+            if ($.model.viewMode !== "tasks") return $.model;
+            const target =
+              filteredTasks.find((t) => t.id === $.model.focusedTaskId) ?? filteredTasks[0];
+            if (!target) return $.model;
+            const reviewAction = target.status === "done" ? "reopen" : "done";
+            return $.run(
+              ReviewTaskCmd.make({ taskId: target.id, action: reviewAction }).pipe(Command.asNoop),
+            );
+          }
+          case "task_open_chat": {
+            if ($.model.viewMode !== "tasks") return $.model;
+            const target =
+              filteredTasks.find((t) => t.id === $.model.focusedTaskId) ?? filteredTasks[0];
+            if (!target) return $.model;
+            return $.set({
+              ...$.model,
+              selectedBotId: target.assignedBotId,
+              viewMode: "chat",
+              drawerOpen: false,
+            });
+          }
+          case "filter_prev":
+          case "filter_next": {
+            if ($.model.viewMode !== "tasks") return $.model;
+            const order: ReadonlyArray<AppModel["taskFilter"]> = [
+              "needs_review",
+              "running",
+              "all",
+              "done",
+            ];
+            const idx = order.indexOf($.model.taskFilter);
+            const nextIdx =
+              action === "filter_next"
+                ? (idx + 1) % order.length
+                : (idx - 1 + order.length) % order.length;
+            return $.set({ ...$.model, taskFilter: order[nextIdx]! });
+          }
+          default:
+            return $.model;
+        }
+      },
       WireEvent: ({ event }) => {
         const wire = event as BotWireEvent;
         if (wire.type === "snapshot") {
           return $.set({
             ...$.model,
             bots: wire.bots,
+            tasks: wire.tasks,
             harnesses: wire.harnesses,
             selectedBotId: $.model.selectedBotId ?? wire.bots[0]?.id ?? null,
+            dispatchBotId: $.model.dispatchBotId || wire.bots[0]?.id || "",
+            jiraTargetBotId: $.model.jiraTargetBotId || wire.bots[0]?.id || "",
+          });
+        }
+        if (wire.type === "task.updated") {
+          return $.set({
+            ...$.model,
+            tasks: upsertTask($.model.tasks, wire.task),
+          });
+        }
+        if (wire.type === "task.deleted") {
+          return $.set({
+            ...$.model,
+            tasks: $.model.tasks.filter((t) => t.id !== wire.taskId),
           });
         }
         if (wire.type === "bot.updated") {
@@ -439,10 +847,151 @@ export const App = Html.component({
         }
         return $.model;
       },
+      SetAppMode: ({ mode }) => {
+        saveAppMode(mode);
+        return $.set({
+          ...$.model,
+          appMode: mode,
+          viewMode:
+            mode === "office"
+              ? "office"
+              : $.model.viewMode === "office"
+                ? "tasks"
+                : $.model.viewMode,
+          drawerOpen: mode === "minimum" ? false : $.model.drawerOpen,
+        });
+      },
       SetViewMode: ({ mode }) => $.set({ ...$.model, viewMode: mode }),
       SetOfficeMode: ({ mode }) => $.set({ ...$.model, officeMode: mode }),
+      SetTaskFilter: ({ filter }) => $.set({ ...$.model, taskFilter: filter }),
+      ToggleTaskExpand: ({ taskId }) =>
+        $.set({
+          ...$.model,
+          expandedTaskId: $.model.expandedTaskId === taskId ? null : taskId,
+        }),
+      OpenDispatchModal: () =>
+        $.set({
+          ...$.model,
+          showDispatchModal: true,
+          dispatchBotId:
+            $.model.dispatchBotId || $.model.selectedBotId || $.model.bots[0]?.id || "",
+          error: null,
+        }),
+      CloseDispatchModal: () => $.set({ ...$.model, showDispatchModal: false }),
+      SetDispatchField: ({ field, value }) => {
+        if (field === "title") return $.set({ ...$.model, dispatchTitle: value });
+        if (field === "prompt") return $.set({ ...$.model, dispatchPrompt: value });
+        if (field === "botId") return $.set({ ...$.model, dispatchBotId: value });
+        return $.model;
+      },
+      SubmitDispatchTask: () => {
+        const title = $.model.dispatchTitle.trim();
+        const prompt = $.model.dispatchPrompt.trim();
+        const assignedBotId = $.model.dispatchBotId || $.model.selectedBotId || $.model.bots[0]?.id;
+        if (!title || !prompt || !assignedBotId) return $.model;
+        return $.set({
+          ...$.model,
+          showDispatchModal: false,
+          dispatchTitle: "",
+          dispatchPrompt: "",
+          error: null,
+        }).run(
+          DispatchTaskCmd.make({ title, prompt, assignedBotId }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.SetTaskFilter({ filter: "all" })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        );
+      },
+      ReviewTask: ({ taskId, action }) =>
+        $.run(ReviewTaskCmd.make({ taskId, action }).pipe(Command.asNoop)),
+      DeleteTask: ({ taskId }) => $.run(DeleteTaskCmd.make({ taskId }).pipe(Command.asNoop)),
+      RunTask: ({ taskId }) =>
+        $.run(
+          RunTaskCmd.make({ taskId }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.SetTaskFilter({ filter: "all" })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        ),
+      OpenJiraModal: () =>
+        $.set({
+          ...$.model,
+          showJiraModal: true,
+          jiraLoading: true,
+          jiraTargetBotId:
+            $.model.jiraTargetBotId || $.model.selectedBotId || $.model.bots[0]?.id || "",
+          error: null,
+        }).run(
+          SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        ),
+      CloseJiraModal: () => $.set({ ...$.model, showJiraModal: false, jiraLoading: false }),
+      SetJiraJql: ({ jql }) => $.set({ ...$.model, jiraJql: jql }),
+      SetJiraTargetBot: ({ botId }) => $.set({ ...$.model, jiraTargetBotId: botId }),
+      SetJiraAutoRun: ({ autoRun }) => $.set({ ...$.model, jiraAutoRun: autoRun }),
+      SearchJira: () =>
+        $.set({ ...$.model, jiraLoading: true, error: null }).run(
+          SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        ),
+      JiraSearchLoaded: ({ status, issues }) =>
+        $.set({
+          ...$.model,
+          jiraLoading: false,
+          jiraStatus: status as JiraAuthStatus,
+          jiraIssues: issues as ReadonlyArray<JiraWorkItem>,
+        }),
+      ImportJiraIssue: (issue) => {
+        const assignedBotId =
+          $.model.jiraTargetBotId || $.model.selectedBotId || $.model.bots[0]?.id;
+        if (!assignedBotId) return $.model;
+        const promptParts = [
+          `Jira Issue: ${issue.key} — ${issue.summary}`,
+          `Type: ${issue.issueType} | Status: ${issue.status} | Priority: ${issue.priority}`,
+          ...(issue.url ? [`URL: ${issue.url}`] : []),
+          "",
+          issue.description || "No description provided.",
+        ];
+        return $.set({ ...$.model, showJiraModal: false, error: null }).run(
+          DispatchTaskCmd.make({
+            title: `[${issue.key}] ${issue.summary}`,
+            prompt: promptParts.join("\n"),
+            assignedBotId,
+            externalKey: issue.key,
+            ...(issue.url ? { externalUrl: issue.url } : {}),
+            autoRun: $.model.jiraAutoRun,
+          }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.SetTaskFilter({ filter: "all" })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        );
+      },
       SelectBot: ({ botId }) =>
-        $.set({ ...$.model, selectedBotId: botId, drawerOpen: true, error: null }),
+        $.set({
+          ...$.model,
+          selectedBotId: botId,
+          drawerOpen: $.model.viewMode === "office",
+          viewMode: $.model.appMode === "minimum" ? "chat" : $.model.viewMode,
+          error: null,
+        }),
       CloseDrawer: () => $.set({ ...$.model, drawerOpen: false }),
       SetSearch: ({ search }) => $.set({ ...$.model, search }),
       SetDraft: ({ draft }) => $.set({ ...$.model, draft }),
@@ -482,11 +1031,6 @@ export const App = Html.component({
             Command.asNoop,
           ),
         );
-      },
-      ChangeMode: ({ mode }) => {
-        const botId = $.model.selectedBotId;
-        if (!botId) return $.model;
-        return $.run(UpdateBotModeCmd.make({ botId, mode }).pipe(Command.asNoop));
       },
       ResolveApproval: ({ botId, approvalId, decision }) =>
         $.run(ResolveApprovalCmd.make({ botId, approvalId, decision }).pipe(Command.asNoop)),
@@ -620,6 +1164,24 @@ export const App = Html.component({
     const workingCount = model.bots.filter((b) => b.status === "running").length;
     const approvalCount = model.bots.filter((b) => b.status === "waiting_approval").length;
     const idleCount = model.bots.filter((b) => b.status === "idle").length;
+
+    const needsReviewCount = model.tasks.filter((t) => t.status === "needs_review").length;
+    const runningTasksCount = model.tasks.filter((t) => t.status === "running").length;
+    const doneTasksCount = model.tasks.filter((t) => t.status === "done").length;
+
+    const reviewCountsByBot: Record<string, number> = {};
+    for (const task of model.tasks) {
+      if (task.status === "needs_review") {
+        reviewCountsByBot[task.assignedBotId] = (reviewCountsByBot[task.assignedBotId] ?? 0) + 1;
+      }
+    }
+
+    const filteredTasks = model.tasks.filter((t) => {
+      if (model.taskFilter === "all") return true;
+      return t.status === model.taskFilter;
+    });
+
+    const botById = new Map(model.bots.map((b) => [b.id, b]));
 
     const renderChatPanel = (isDrawer: boolean) => {
       if (!selected) {
@@ -780,14 +1342,6 @@ export const App = Html.component({
                       h.option.key(opt.key).attr("value", opt.key).children(opt.label),
                     ),
                   ),
-                h.select
-                  .class("select-pill")
-                  .prop("value", selected.mode)
-                  .on("change", (ev) => Msg.ChangeMode({ mode: ev.value as PermissionMode }))
-                  .children(
-                    h.option.attr("value", "plan").children("plan (read-only)"),
-                    h.option.attr("value", "default").children("default (approvals)"),
-                  ),
               ),
               isBusy
                 ? h.button
@@ -809,16 +1363,41 @@ export const App = Html.component({
     return h.div.class("shell").children(
       // Slim left icon rail
       h.nav.class("rail").children(
+        h.div
+          .class("rail-mode-toggle")
+          .attr("title", "Global Mode: Minimum (lightweight) or Office (3D/2D)")
+          .children(
+            h.button
+              .class("rail-mode-btn", model.appMode === "minimum" && "active")
+              .on("click", Msg.SetAppMode({ mode: "minimum" }))
+              .children("MIN"),
+            h.button
+              .class("rail-mode-btn", model.appMode === "office" && "active")
+              .on("click", Msg.SetAppMode({ mode: "office" }))
+              .children("OFF"),
+          ),
         h.button
-          .class("rail-btn", model.viewMode === "office" && "active")
-          .attr("title", "Office Room")
-          .on("click", Msg.SetViewMode({ mode: "office" }))
-          .children("RM"),
+          .class("rail-btn", model.viewMode === "tasks" && "active")
+          .attr("title", "Review Queue & Tasks")
+          .on("click", Msg.SetViewMode({ mode: "tasks" }))
+          .children(
+            "IN",
+            needsReviewCount > 0
+              ? h.span.class("rail-badge").children(String(needsReviewCount))
+              : null,
+          ),
         h.button
           .class("rail-btn", model.viewMode === "chat" && "active")
           .attr("title", "1-on-1 Chat")
           .on("click", Msg.SetViewMode({ mode: "chat" }))
           .children("CH"),
+        model.appMode === "office"
+          ? h.button
+              .class("rail-btn", model.viewMode === "office" && "active")
+              .attr("title", "Office Room")
+              .on("click", Msg.SetViewMode({ mode: "office" }))
+              .children("RM")
+          : null,
         h.div.class("rail-spacer"),
         h.div.class("rail-user").attr("title", "Manager").children("M"),
       ),
@@ -904,144 +1483,363 @@ export const App = Html.component({
         ),
       ),
 
-      // Main Area: Manager's Office Room (+ optional slide-over drawer) OR full Chat
+      // Main Area: Review Queue (Tasks), Manager's Office Room, OR 1-on-1 Chat + Vim Statusline
       h.div.class("workspace-area").children(
-        model.viewMode === "office"
-          ? [
-              h.section.class("office-pane").children(
-                h.header.class("office-hud").children(
-                  h.div
-                    .class("hud-title-block")
-                    .children(
-                      h.div.class("hud-title").children("Manager's Office"),
-                      h.div
-                        .class("hud-sub")
-                        .children("Click any employee desk to inspect status or assign a task"),
-                    ),
-                  h.div.class("hud-stats").children(
-                    h.span.class("stat-chip").children(`${model.bots.length} Employees`),
-                    workingCount > 0
-                      ? h.span.class("stat-chip", "working").children(`${workingCount} Working`)
-                      : null,
-                    approvalCount > 0
-                      ? h.span
-                          .class("stat-chip", "approval")
-                          .children(`${approvalCount} Needs Sign-off`)
-                      : null,
-                    h.span.class("stat-chip").children(`${idleCount} Idle`),
-                    h.div.class("mode-toggle").children(
-                      h.button
-                        .class("mode-toggle-btn", model.officeMode === "3d" && "active")
-                        .on("click", Msg.SetOfficeMode({ mode: "3d" }))
-                        .children("3D"),
-                      h.button
-                        .class("mode-toggle-btn", model.officeMode === "2d" && "active")
-                        .on("click", Msg.SetOfficeMode({ mode: "2d" }))
-                        .children("2D"),
-                    ),
+        h.div.class("workspace-main").children(
+          model.viewMode === "tasks"
+            ? h.section.class("tasks-pane").children(
+                h.header
+                  .class("office-hud")
+                  .children(
+                    h.div
+                      .class("hud-title-block")
+                      .children(
+                        h.div.class("hud-title").children("Review Queue & Tasks"),
+                        h.div
+                          .class("hud-sub")
+                          .children(
+                            "Track parallel delegated work from your Orchestrator and mark finished results reviewed",
+                          ),
+                      ),
+                    h.div
+                      .class("hud-stats")
+                      .children(
+                        h.span
+                          .class("stat-chip", needsReviewCount > 0 && "approval")
+                          .children(`${needsReviewCount} Needs Review`),
+                        h.span
+                          .class("stat-chip", runningTasksCount > 0 && "working")
+                          .children(`${runningTasksCount} Running`),
+                        h.span.class("stat-chip").children(`${doneTasksCount} Done`),
+                        h.button
+                          .class("ghost-btn")
+                          .on("click", Msg.OpenJiraModal())
+                          .children("Import Jira"),
+                        h.button
+                          .class("btn-allow")
+                          .on("click", Msg.OpenDispatchModal())
+                          .children("+ Dispatch Task"),
+                      ),
+                  ),
+                h.div.class("task-filter-bar").children(
+                  (
+                    [
+                      ["needs_review", `Needs Review (${needsReviewCount})`],
+                      ["running", `Running (${runningTasksCount})`],
+                      ["all", `All (${model.tasks.length})`],
+                      ["done", `Done (${doneTasksCount})`],
+                    ] as const
+                  ).map(([key, label]) =>
                     h.button
-                      .class("ghost-btn")
-                      .on("click", Msg.OpenImportModal())
-                      .children("Import"),
-                    h.button
-                      .class("btn-allow")
-                      .on("click", Msg.OpenNewModal())
-                      .children("+ Hire Bot"),
+                      .key(key)
+                      .class("tab-btn", model.taskFilter === key && "active")
+                      .on("click", Msg.SetTaskFilter({ filter: key }))
+                      .children(label),
                   ),
                 ),
-                model.officeMode === "3d"
-                  ? h.div.class("office-3d-wrap").children(
-                      h.div.class("office-3d-stage").onMount(
-                        Office3DMount({
-                          bots: visibleBots,
-                          selectedBotId: model.drawerOpen ? model.selectedBotId : null,
-                        }).pipe(Mount.map((botId) => Msg.SelectBot({ botId }))),
-                      ),
-                      h.div
-                        .class("office-3d-hint")
+                h.div.class("task-list").children(
+                  filteredTasks.length === 0
+                    ? h.div
+                        .class("empty-chat")
                         .children(
-                          "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat",
-                        ),
-                    )
-                  : h.div.class("office-floor").children(
-                      grouped.map((group) =>
-                        h.div
-                          .key(group.project)
-                          .class("project-pod")
+                          h.h2("Queue is clear"),
+                          h.p(
+                            "Dispatch a task directly or ask your Orchestrator bot to delegate work in parallel.",
+                          ),
+                        )
+                    : filteredTasks.map((task) => {
+                        const assignee = botById.get(task.assignedBotId);
+                        const delegator = task.delegatedByBotId
+                          ? botById.get(task.delegatedByBotId)
+                          : null;
+                        const isExpanded = model.expandedTaskId === task.id;
+                        return h.div
+                          .key(task.id)
+                          .class(
+                            "task-card",
+                            task.status,
+                            model.focusedTaskId === task.id && "kb-focused",
+                          )
                           .children(
                             h.div
-                              .class("pod-header")
+                              .class("task-card-top")
                               .children(
                                 h.div
-                                  .class("pod-title")
+                                  .class("task-card-title-row")
                                   .children(
-                                    h.span(group.project),
                                     h.span
-                                      .class("pod-count")
-                                      .children(`${group.bots.length} desk(s)`),
+                                      .class("task-status-pill", task.status)
+                                      .children(task.status.replace("_", " ")),
+                                    task.externalKey
+                                      ? task.externalUrl
+                                        ? h.a
+                                            .class("harness-tag")
+                                            .attr("href", task.externalUrl)
+                                            .attr("target", "_blank")
+                                            .attr("rel", "noreferrer")
+                                            .children(task.externalKey)
+                                        : h.span.class("harness-tag").children(task.externalKey)
+                                      : null,
+                                    h.span.class("task-title").children(task.title),
+                                    delegator
+                                      ? h.span
+                                          .class("harness-tag")
+                                          .children(`via ${delegator.name}`)
+                                      : null,
+                                  ),
+                                h.div
+                                  .class("task-card-meta")
+                                  .children(
+                                    assignee
+                                      ? [
+                                          h.img
+                                            .class("task-bot-avatar")
+                                            .attr("src", resolveAvatarSrc(assignee.avatar))
+                                            .attr("alt", assignee.name),
+                                          h.span(assignee.name),
+                                          h.span
+                                            .class("harness-tag", assignee.harness)
+                                            .children(
+                                              assignee.harness === "claude" ? "Claude" : "Gemini",
+                                            ),
+                                        ]
+                                      : h.span(task.assignedBotId),
+                                    h.span(relativeTime(task.updatedAt)),
                                   ),
                               ),
-                            h.div.class("desks-grid").children(
-                              group.bots.map((bot) =>
-                                h.button
-                                  .key(bot.id)
-                                  .class(
-                                    "desk-card",
-                                    bot.status,
-                                    selected?.id === bot.id && model.drawerOpen && "selected",
-                                  )
-                                  .on("click", Msg.SelectBot({ botId: bot.id }))
+                            h.div.class("task-summary").children(task.error || task.summary),
+                            isExpanded && task.resultText
+                              ? h.pre.class("task-result-pre").children(task.resultText)
+                              : null,
+                            h.div.class("task-card-actions").children(
+                              task.status === "queued"
+                                ? h.button
+                                    .class("btn-allow")
+                                    .on("click", Msg.RunTask({ taskId: task.id }))
+                                    .children("Start")
+                                : null,
+                              task.resultText
+                                ? h.button
+                                    .class("ghost-btn")
+                                    .on("click", Msg.ToggleTaskExpand({ taskId: task.id }))
+                                    .children(isExpanded ? "Hide Output" : "Inspect Output")
+                                : null,
+                              assignee
+                                ? h.button
+                                    .class("ghost-btn")
+                                    .on("click", Msg.SelectBot({ botId: assignee.id }))
+                                    .children("Open Chat")
+                                : null,
+                              task.status === "needs_review" || task.status === "error"
+                                ? h.button
+                                    .class("btn-allow")
+                                    .on(
+                                      "click",
+                                      Msg.ReviewTask({ taskId: task.id, action: "done" }),
+                                    )
+                                    .children("Mark Done")
+                                : task.status === "done"
+                                  ? h.button
+                                      .class("ghost-btn")
+                                      .on(
+                                        "click",
+                                        Msg.ReviewTask({ taskId: task.id, action: "reopen" }),
+                                      )
+                                      .children("Reopen")
+                                  : null,
+                              h.button
+                                .class("ghost-btn", "danger")
+                                .on("click", Msg.DeleteTask({ taskId: task.id }))
+                                .children("Delete"),
+                            ),
+                          );
+                      }),
+                ),
+              )
+            : model.viewMode === "office" && model.appMode === "office"
+              ? [
+                  h.section.class("office-pane").children(
+                    h.header.class("office-hud").children(
+                      h.div
+                        .class("hud-title-block")
+                        .children(
+                          h.div.class("hud-title").children("Manager's Office"),
+                          h.div
+                            .class("hud-sub")
+                            .children("Click any employee desk to inspect status or assign a task"),
+                        ),
+                      h.div.class("hud-stats").children(
+                        h.span.class("stat-chip").children(`${model.bots.length} Employees`),
+                        workingCount > 0
+                          ? h.span.class("stat-chip", "working").children(`${workingCount} Working`)
+                          : null,
+                        approvalCount > 0
+                          ? h.span
+                              .class("stat-chip", "approval")
+                              .children(`${approvalCount} Needs Sign-off`)
+                          : null,
+                        h.span.class("stat-chip").children(`${idleCount} Idle`),
+                        h.div.class("mode-toggle").children(
+                          h.button
+                            .class("mode-toggle-btn", model.officeMode === "3d" && "active")
+                            .on("click", Msg.SetOfficeMode({ mode: "3d" }))
+                            .children("3D"),
+                          h.button
+                            .class("mode-toggle-btn", model.officeMode === "2d" && "active")
+                            .on("click", Msg.SetOfficeMode({ mode: "2d" }))
+                            .children("2D"),
+                        ),
+                        h.button
+                          .class("ghost-btn")
+                          .on("click", Msg.OpenImportModal())
+                          .children("Import"),
+                        h.button
+                          .class("btn-allow")
+                          .on("click", Msg.OpenNewModal())
+                          .children("+ Hire Bot"),
+                      ),
+                    ),
+                    model.officeMode === "3d"
+                      ? h.div.class("office-3d-wrap").children(
+                          h.div.class("office-3d-stage").onMount(
+                            Office3DMount({
+                              bots: visibleBots,
+                              selectedBotId: model.drawerOpen ? model.selectedBotId : null,
+                              reviewCounts: reviewCountsByBot,
+                            }).pipe(Mount.map((botId) => Msg.SelectBot({ botId }))),
+                          ),
+                          h.div
+                            .class("office-3d-hint")
+                            .children(
+                              "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat",
+                            ),
+                        )
+                      : h.div.class("office-floor").children(
+                          grouped.map((group) =>
+                            h.div
+                              .key(group.project)
+                              .class("project-pod")
+                              .children(
+                                h.div
+                                  .class("pod-header")
                                   .children(
                                     h.div
-                                      .class("status-bubble", bot.status)
-                                      .children(statusBubbleText(bot)),
-                                    h.div
-                                      .class("workstation")
+                                      .class("pod-title")
                                       .children(
-                                        h.img
-                                          .class("employee-avatar")
-                                          .attr("src", resolveAvatarSrc(bot.avatar))
-                                          .attr("alt", bot.name),
+                                        h.span(group.project),
+                                        h.span
+                                          .class("pod-count")
+                                          .children(`${group.bots.length} desk(s)`),
+                                      ),
+                                  ),
+                                h.div.class("desks-grid").children(
+                                  group.bots.map((bot) =>
+                                    h.button
+                                      .key(bot.id)
+                                      .class(
+                                        "desk-card",
+                                        bot.status,
+                                        selected?.id === bot.id && model.drawerOpen && "selected",
+                                      )
+                                      .on("click", Msg.SelectBot({ botId: bot.id }))
+                                      .children(
                                         h.div
-                                          .class("desk-surface")
+                                          .class(
+                                            "status-bubble",
+                                            bot.status === "idle" &&
+                                              (reviewCountsByBot[bot.id] ?? 0) > 0
+                                              ? "review_ready"
+                                              : bot.status,
+                                          )
                                           .children(
+                                            statusBubbleText(bot, reviewCountsByBot[bot.id] ?? 0),
+                                          ),
+                                        h.div
+                                          .class("workstation")
+                                          .children(
+                                            h.img
+                                              .class("employee-avatar")
+                                              .attr("src", resolveAvatarSrc(bot.avatar))
+                                              .attr("alt", bot.name),
                                             h.div
-                                              .class("monitor")
+                                              .class("desk-surface")
                                               .children(
-                                                h.span.class("screen-bar"),
-                                                h.span.class("screen-bar"),
-                                                h.span.class("screen-bar"),
-                                              ),
-                                            h.div
-                                              .class("desk-nameplate")
-                                              .children(
-                                                h.div.class("desk-name").children(bot.name),
-                                                h.div.class("desk-role").children(bot.role),
                                                 h.div
-                                                  .class("desk-badges")
+                                                  .class("monitor")
                                                   .children(
-                                                    h.span
-                                                      .class("harness-tag", bot.harness)
+                                                    h.span.class("screen-bar"),
+                                                    h.span.class("screen-bar"),
+                                                    h.span.class("screen-bar"),
+                                                  ),
+                                                h.div
+                                                  .class("desk-nameplate")
+                                                  .children(
+                                                    h.div.class("desk-name").children(bot.name),
+                                                    h.div.class("desk-role").children(bot.role),
+                                                    h.div
+                                                      .class("desk-badges")
                                                       .children(
-                                                        bot.harness === "claude"
-                                                          ? "Claude"
-                                                          : "Gemini",
+                                                        h.span
+                                                          .class("harness-tag", bot.harness)
+                                                          .children(
+                                                            bot.harness === "claude"
+                                                              ? "Claude"
+                                                              : "Gemini",
+                                                          ),
+                                                        h.span
+                                                          .class("harness-tag")
+                                                          .children(bot.model),
                                                       ),
-                                                    h.span.class("harness-tag").children(bot.model),
                                                   ),
                                               ),
                                           ),
                                       ),
                                   ),
+                                ),
                               ),
-                            ),
                           ),
-                      ),
-                    ),
+                        ),
+                  ),
+                  model.drawerOpen ? renderChatPanel(true) : null,
+                ]
+              : renderChatPanel(false),
+        ),
+        h.footer
+          .class("vim-statusline")
+          .children(
+            h.div
+              .class("vim-status-left")
+              .children(
+                h.span
+                  .class(
+                    "vim-mode-pill",
+                    model.vimMode === "INSERT"
+                      ? "insert"
+                      : model.vimMode === "PENDING_G"
+                        ? "pending"
+                        : "normal",
+                  )
+                  .children(model.vimMode === "PENDING_G" ? "g…" : model.vimMode),
+                h.span
+                  .class("vim-seg")
+                  .children(`${model.appMode.toUpperCase()} · ${model.viewMode.toUpperCase()}`),
+                selected ? h.span.class("vim-seg").children(selected.name) : null,
               ),
-              model.drawerOpen ? renderChatPanel(true) : null,
-            ]
-          : renderChatPanel(false),
+            h.div
+              .class("vim-hints")
+              .children(
+                h.span("j/k nav"),
+                h.span("Enter/l open"),
+                h.span("gi/gc/go views"),
+                h.span("i chat"),
+                h.span("/ search"),
+                h.span("m mode"),
+                h.button
+                  .class("vim-help-btn")
+                  .on("click", Msg.OpenHelpModal())
+                  .children("? shortcuts"),
+              ),
+          ),
       ),
 
       // Hire Bot Modal
@@ -1200,6 +1998,206 @@ export const App = Html.component({
                           .on("click", Msg.SubmitBundleImport())
                           .children("Import Bundle")
                       : null,
+                  ),
+              ),
+          )
+        : null,
+
+      // Import from Jira Modal
+      model.showJiraModal
+        ? h.div.class("modal-backdrop").children(
+            h.div
+              .class("modal-card")
+              .attr("style", "width: 600px;")
+              .children(
+                h.h3("Import Tasks from Jira (acli)"),
+                h.div
+                  .class("field")
+                  .children(
+                    h.span(
+                      model.jiraStatus
+                        ? model.jiraStatus.authenticated
+                          ? `Connected: ${model.jiraStatus.site ?? "Jira"} (${model.jiraStatus.email ?? "OAuth"})`
+                          : `Not authenticated: ${model.jiraStatus.detail}`
+                        : "Checking acli auth...",
+                    ),
+                  ),
+                h.div.class("field").children(
+                  h.span("JQL Query"),
+                  h.div.attr("style", "display: flex; gap: 8px;").children(
+                    h.input
+                      .attr("style", "flex: 1;")
+                      .prop("value", model.jiraJql)
+                      .on("input", (ev) => Msg.SetJiraJql({ jql: ev.value })),
+                    h.button
+                      .class("btn-allow")
+                      .on("click", Msg.SearchJira())
+                      .children(model.jiraLoading ? "..." : "Search"),
+                  ),
+                ),
+                h.div.attr("style", "display: flex; gap: 10px; align-items: center;").children(
+                  h.div
+                    .class("field")
+                    .attr("style", "flex: 1;")
+                    .children(
+                      h.span("Assign To Bot"),
+                      h.select
+                        .prop("value", model.jiraTargetBotId)
+                        .on("change", (ev) => Msg.SetJiraTargetBot({ botId: ev.value }))
+                        .children(
+                          model.bots.map((b) =>
+                            h.option
+                              .key(b.id)
+                              .attr("value", b.id)
+                              .children(
+                                `${b.name} (${b.harness === "claude" ? "Claude" : "Gemini"})`,
+                              ),
+                          ),
+                        ),
+                    ),
+                  h.div
+                    .class("field")
+                    .attr("style", "width: 170px;")
+                    .children(
+                      h.span("On Import"),
+                      h.select
+                        .prop("value", model.jiraAutoRun ? "run" : "queue")
+                        .on("change", (ev) => Msg.SetJiraAutoRun({ autoRun: ev.value === "run" }))
+                        .children(
+                          h.option.attr("value", "queue").children("Queue only"),
+                          h.option.attr("value", "run").children("Run immediately"),
+                        ),
+                    ),
+                ),
+                h.div.class("import-list").children(
+                  model.jiraLoading
+                    ? h.span
+                        .attr("style", "color: var(--muted); font-size: 12px;")
+                        .children("Searching Jira...")
+                    : model.jiraIssues.length === 0
+                      ? h.span
+                          .attr("style", "color: var(--muted); font-size: 12px;")
+                          .children("No matching Jira issues found.")
+                      : model.jiraIssues.map((issue) =>
+                          h.div
+                            .key(issue.key)
+                            .class("import-row")
+                            .children(
+                              h.div
+                                .class("import-row-info")
+                                .children(
+                                  h.div
+                                    .class("import-row-title")
+                                    .children(`[${issue.key}] ${issue.summary}`),
+                                  h.div
+                                    .class("import-row-sub")
+                                    .children(
+                                      `${issue.issueType} · ${issue.status} · ${issue.priority}`,
+                                    ),
+                                ),
+                              h.button
+                                .class("btn-allow")
+                                .on("click", Msg.ImportJiraIssue(issue))
+                                .children(model.jiraAutoRun ? "Import & Run" : "Queue"),
+                            ),
+                        ),
+                ),
+                h.div
+                  .class("modal-actions")
+                  .children(
+                    h.button.class("ghost-btn").on("click", Msg.CloseJiraModal()).children("Close"),
+                  ),
+              ),
+          )
+        : null,
+
+      // Dispatch Task Modal
+      model.showDispatchModal
+        ? h.div.class("modal-backdrop").children(
+            h.div.class("modal-card").children(
+              h.h3("Dispatch Tracked Task"),
+              h.div.class("field").children(
+                h.span("Assign To Bot"),
+                h.select
+                  .prop("value", model.dispatchBotId)
+                  .on("change", (ev) => Msg.SetDispatchField({ field: "botId", value: ev.value }))
+                  .children(
+                    model.bots.map((b) =>
+                      h.option
+                        .key(b.id)
+                        .attr("value", b.id)
+                        .children(`${b.name} (${b.harness === "claude" ? "Claude" : "Gemini"})`),
+                    ),
+                  ),
+              ),
+              h.div.class("field").children(
+                h.span("Task Title"),
+                h.input
+                  .attr("placeholder", "e.g. Audit auth middleware")
+                  .prop("value", model.dispatchTitle)
+                  .on("input", (ev) => Msg.SetDispatchField({ field: "title", value: ev.value })),
+              ),
+              h.div.class("field").children(
+                h.span("Instructions"),
+                h.textarea
+                  .attr("placeholder", "Describe the self-contained task...")
+                  .prop("value", model.dispatchPrompt)
+                  .on("input", (ev) => Msg.SetDispatchField({ field: "prompt", value: ev.value })),
+              ),
+              h.div
+                .class("modal-actions")
+                .children(
+                  h.button
+                    .class("ghost-btn")
+                    .on("click", Msg.CloseDispatchModal())
+                    .children("Cancel"),
+                  h.button
+                    .class("btn-allow")
+                    .on("click", Msg.SubmitDispatchTask())
+                    .children("Dispatch"),
+                ),
+            ),
+          )
+        : null,
+
+      // Keyboard Shortcuts (Vim) Modal
+      model.showHelpModal
+        ? h.div.class("modal-backdrop").children(
+            h.div
+              .class("modal-card")
+              .attr("style", "width: 560px;")
+              .children(
+                h.h3("Keyboard Shortcuts (Vim)"),
+                h.div.class("kbd-grid").children(
+                  (
+                    [
+                      ["j / k", "Move down / up (tasks or bots)"],
+                      ["gg / G", "Jump to first / last item"],
+                      ["Enter / l", "Expand task, open drawer, or focus chat"],
+                      ["h / Esc", "Close drawer, collapse task, or exit Insert"],
+                      ["gi / 1", "Go to Review Queue (Inbox)"],
+                      ["gc / 2", "Go to 1-on-1 Chat"],
+                      ["go / 3", "Go to 3D/2D Office Room"],
+                      ["m", "Toggle global Minimum / Office mode"],
+                      ["v", "Toggle 3D / 2D inside Office mode"],
+                      ["i / a", "Enter Insert mode in chat composer"],
+                      ["/", "Focus bot/project search"],
+                      ["d / J / n", "Dispatch task / Import Jira / Hire bot"],
+                      ["x / o", "Mark task Done/Reopen / Open bot chat"],
+                      ["[ / ]", "Previous / Next task filter tab"],
+                      ["?", "Toggle this shortcuts sheet"],
+                    ] as const
+                  ).map(([key, desc]) =>
+                    h.div.key(key).class("kbd-row").children(h.kbd(key), h.span(desc)),
+                  ),
+                ),
+                h.div
+                  .class("modal-actions")
+                  .children(
+                    h.button
+                      .class("ghost-btn")
+                      .on("click", Msg.CloseHelpModal())
+                      .children("Close (Esc)"),
                   ),
               ),
           )
