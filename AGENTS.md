@@ -93,3 +93,7 @@ Two open-source orchestrators are cloned under `.repos/` (gitignored) for archit
 - **Workspace Isolation:** When should `git worktree` be automatic vs. opt-in?
 - **Permissions & Approvals:** How should `read-only` vs. `workspace-write` and interactive tool approvals map cleanly across Claude Code and Antigravity (`agy acp`)?
 - **UI Surface:** Web (`effect/ui/html`), Terminal (`@effect/ui-opentui`), or CLI-first + Web companion?
+
+## Post-Slice Self-Review
+
+Every implementation slice must end with a fresh read-only review pass (using the `research` subagent) against [.agents/skills/slice-review/SKILL.md](.agents/skills/slice-review/SKILL.md) **after** `bun run fmt && bun run check && bun run typecheck && bun test` passes and before reporting back to the user. Any valid findings are fixed and re-verified before handoff.

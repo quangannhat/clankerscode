@@ -1,0 +1,118 @@
+import * as Schema from "effect/Schema";
+
+export const NonBlankString = Schema.Trimmed.check(Schema.isNonEmpty());
+export type NonBlankString = typeof NonBlankString.Type;
+
+export const SessionId = Schema.NonEmptyString.pipe(Schema.brand("SessionId"));
+export type SessionId = typeof SessionId.Type;
+
+export const ToolCallId = Schema.NonEmptyString.pipe(Schema.brand("ToolCallId"));
+export type ToolCallId = typeof ToolCallId.Type;
+
+export const HarnessId = Schema.Literals(["claude", "gemini"]);
+export type HarnessId = typeof HarnessId.Type;
+
+export const ClaudeModel = Schema.Literals([
+  "claude-sonnet-4-6",
+  "claude-opus-4-6",
+  "claude-haiku-4-5",
+]);
+export type ClaudeModel = typeof ClaudeModel.Type;
+
+export const GeminiModel = Schema.Literals([
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-4-hydrogen",
+]);
+export type GeminiModel = typeof GeminiModel.Type;
+
+export const ClaudeTarget = Schema.TaggedStruct("Claude", {
+  model: ClaudeModel,
+  sessionId: Schema.optionalKey(SessionId),
+});
+export type ClaudeTarget = typeof ClaudeTarget.Type;
+
+export const GeminiTarget = Schema.TaggedStruct("Gemini", {
+  model: GeminiModel,
+  sessionId: Schema.optionalKey(SessionId),
+});
+export type GeminiTarget = typeof GeminiTarget.Type;
+
+export const HarnessTarget = Schema.Union([ClaudeTarget, GeminiTarget]);
+export type HarnessTarget = typeof HarnessTarget.Type;
+
+export const PermissionMode = Schema.Literals(["plan", "default"]);
+export type PermissionMode = typeof PermissionMode.Type;
+
+export const TurnRequest = Schema.Struct({
+  target: HarnessTarget,
+  prompt: NonBlankString,
+  cwd: NonBlankString,
+  mode: PermissionMode,
+  systemPrompt: Schema.optionalKey(NonBlankString),
+});
+export type TurnRequest = typeof TurnRequest.Type;
+
+export const SessionReady = Schema.TaggedStruct("SessionReady", {
+  sessionId: SessionId,
+});
+export type SessionReady = typeof SessionReady.Type;
+
+export const TextDelta = Schema.TaggedStruct("TextDelta", {
+  text: Schema.String,
+});
+export type TextDelta = typeof TextDelta.Type;
+
+export const ToolStarted = Schema.TaggedStruct("ToolStarted", {
+  toolCallId: ToolCallId,
+  name: Schema.NonEmptyString,
+  input: Schema.Unknown,
+});
+export type ToolStarted = typeof ToolStarted.Type;
+
+export const ToolSucceeded = Schema.TaggedStruct("ToolSucceeded", {
+  toolCallId: ToolCallId,
+  detail: Schema.optionalKey(Schema.String),
+});
+export type ToolSucceeded = typeof ToolSucceeded.Type;
+
+export const ToolFailed = Schema.TaggedStruct("ToolFailed", {
+  toolCallId: ToolCallId,
+  error: Schema.String,
+});
+export type ToolFailed = typeof ToolFailed.Type;
+
+export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
+  sessionId: SessionId,
+  costUsd: Schema.optionalKey(Schema.Finite),
+});
+export type TurnCompleted = typeof TurnCompleted.Type;
+
+export const HarnessEvent = Schema.Union([
+  SessionReady,
+  TextDelta,
+  ToolStarted,
+  ToolSucceeded,
+  ToolFailed,
+  TurnCompleted,
+]);
+export type HarnessEvent = typeof HarnessEvent.Type;
+
+export class StartupFailed extends Schema.TaggedError<StartupFailed>()("StartupFailed", {
+  harness: HarnessId,
+  message: Schema.String,
+}) {}
+
+export class TurnFailed extends Schema.TaggedError<TurnFailed>()("TurnFailed", {
+  harness: HarnessId,
+  message: Schema.String,
+}) {}
+
+export class InvalidConfig extends Schema.TaggedError<InvalidConfig>()("InvalidConfig", {
+  harness: HarnessId,
+  message: Schema.String,
+}) {}
+
+export class HarnessError extends Schema.TaggedError<HarnessError>()("HarnessError", {
+  reason: Schema.Union([StartupFailed, TurnFailed, InvalidConfig]),
+}) {}
