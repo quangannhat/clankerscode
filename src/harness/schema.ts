@@ -44,6 +44,15 @@ export type HarnessTarget = typeof HarnessTarget.Type;
 export const PermissionMode = Schema.Literals(["plan", "default"]);
 export type PermissionMode = typeof PermissionMode.Type;
 
+export const ApprovalDecision = Schema.Literals(["allow", "deny"]);
+export type ApprovalDecision = typeof ApprovalDecision.Type;
+
+export const ApprovalPrompt = Schema.Struct({
+  toolName: NonBlankString,
+  input: Schema.Unknown,
+});
+export type ApprovalPrompt = typeof ApprovalPrompt.Type;
+
 export const TurnRequest = Schema.Struct({
   target: HarnessTarget,
   prompt: NonBlankString,

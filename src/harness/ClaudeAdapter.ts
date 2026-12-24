@@ -1,13 +1,15 @@
 import {
   query,
+  type CanUseTool,
   type Options as ClaudeOptions,
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
-import { HarnessAdapter } from "./HarnessAdapter.ts";
+import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   HarnessError,
   InvalidConfig,
+  NonBlankString,
   SessionId,
   SessionReady,
   StartupFailed,
@@ -19,6 +21,7 @@ import {
   TurnCompleted,
   TurnFailed,
   type HarnessEvent,
+  type PermissionMode,
   type TurnRequest,
 } from "./schema.ts";
 
@@ -42,8 +45,28 @@ const toTurnFailed = (message: string): HarnessError =>
     reason: new TurnFailed({ harness: "claude", message }),
   });
 
+const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
+
+const makeCanUseTool =
+  (mode: PermissionMode, onApproval: ApprovalHandler): CanUseTool =>
+  async (toolName, input) => {
+    if (mode === "plan") {
+      return { behavior: "deny", message: "Denied in plan mode" };
+    }
+    const decision = await Effect.runPromise(
+      decodeNonBlank(toolName.trim() || "tool").pipe(
+        Effect.orDie,
+        Effect.flatMap((name) => onApproval({ toolName: name, input })),
+      ),
+    );
+    return decision === "allow"
+      ? { behavior: "allow" }
+      : { behavior: "deny", message: "Denied by approval handler" };
+  };
+
 const buildClaudeOptions = (
   request: TurnRequest & { target: { _tag: "Claude" } },
+  onApproval?: ApprovalHandler,
 ): ClaudeOptions => {
   const options: ClaudeOptions = {
     cwd: request.cwd,
@@ -56,6 +79,9 @@ const buildClaudeOptions = (
   }
   if (Predicate.isNotUndefined(request.target.sessionId)) {
     options.resume = request.target.sessionId;
+  }
+  if (Predicate.isNotUndefined(onApproval)) {
+    options.canUseTool = makeCanUseTool(request.mode, onApproval);
   }
   return options;
 };
@@ -163,7 +189,7 @@ const mapSdkMessage = Effect.fnUntraced(function* (
 
 /** Build a `HarnessAdapter` backed by the Claude Agent SDK `query` function. */
 export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapter["Service"] => ({
-  runTurn: (request) => {
+  runTurn: (request, onApproval) => {
     if (request.target._tag !== "Claude") {
       return Stream.fail(
         new HarnessError({
@@ -175,7 +201,7 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
       );
     }
 
-    const options = buildClaudeOptions({ ...request, target: request.target });
+    const options = buildClaudeOptions({ ...request, target: request.target }, onApproval);
 
     return Stream.unwrap(
       Effect.gen(function* () {

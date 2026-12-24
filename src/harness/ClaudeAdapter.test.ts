@@ -309,4 +309,58 @@ describe("ClaudeAdapter", () => {
     expect(interrupted).toBe(true);
     expect(closed).toBe(true);
   });
+
+  it("bridges canUseTool to onApproval in default mode and denies in plan mode", async () => {
+    const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
+    let capturedOptions: ClaudeOptions | undefined;
+
+    const queryFn: ClaudeQueryFn = (params) => {
+      capturedOptions = params.options;
+      return makeFakeHandle([
+        { type: "system", subtype: "init", session_id: "sess-perm" },
+        { type: "result", subtype: "success", total_cost_usd: 0, session_id: "sess-perm" },
+      ] as unknown as ReadonlyArray<SDKMessage>);
+    };
+
+    const run = (mode: "plan" | "default", decision: "allow" | "deny") =>
+      runWithAdapter(
+        queryFn,
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          return yield* Stream.runCollect(
+            adapter.runTurn({ ...baseRequest, mode }, (prompt) => {
+              prompts.push(prompt);
+              return Effect.succeed(decision);
+            }),
+          );
+        }),
+      );
+
+    const signal = AbortSignal.any([]);
+    await run("plan", "allow");
+    const planRes = await capturedOptions?.canUseTool?.(
+      "Edit",
+      { file_path: "a.ts" },
+      { signal, toolUseID: "tu-1", requestId: "req-1" },
+    );
+    expect(planRes).toEqual({ behavior: "deny", message: "Denied in plan mode" });
+    expect(prompts).toHaveLength(0);
+
+    await run("default", "allow");
+    const allowRes = await capturedOptions?.canUseTool?.(
+      "Edit",
+      { file_path: "a.ts" },
+      { signal, toolUseID: "tu-2", requestId: "req-2" },
+    );
+    expect(allowRes).toEqual({ behavior: "allow" });
+    expect(prompts).toEqual([{ toolName: "Edit", input: { file_path: "a.ts" } }]);
+
+    await run("default", "deny");
+    const denyRes = await capturedOptions?.canUseTool?.(
+      "Bash",
+      { command: "rm -rf" },
+      { signal, toolUseID: "tu-3", requestId: "req-3" },
+    );
+    expect(denyRes).toEqual({ behavior: "deny", message: "Denied by approval handler" });
+  });
 });

@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
-import { HarnessAdapter } from "./HarnessAdapter.ts";
+import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   HarnessError,
   InvalidConfig,
+  NonBlankString,
   SessionId,
   SessionReady,
   StartupFailed,
@@ -148,19 +149,50 @@ const waitForResponse = Effect.fnUntraced(function* (
   }
 });
 
+const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
+
+const extractPermissionPrompt = (
+  params: unknown,
+): { readonly name: string; readonly input: unknown } => {
+  if (!Predicate.isObject(params)) return { name: "tool", input: {} };
+  const toolCall = Predicate.isObject(params.toolCall) ? params.toolCall : params;
+  const name = Predicate.isString(toolCall.title)
+    ? toolCall.title
+    : Predicate.isString(toolCall.kind)
+      ? toolCall.kind
+      : "tool";
+  const input = Predicate.isNotUndefined(toolCall.rawInput) ? toolCall.rawInput : {};
+  return { name: name.trim() || "tool", input };
+};
+
+const sendCancelledPermission = (proc: AcpProcess, id: number | string): void => {
+  proc.send({
+    jsonrpc: "2.0",
+    id,
+    result: { outcome: { outcome: "cancelled" } },
+  });
+};
+
 const replyPermission = Effect.fnUntraced(function* (
   proc: AcpProcess,
   id: number | string,
   params: unknown,
   mode: PermissionMode,
+  onApproval?: ApprovalHandler,
 ): Effect.fn.Return<void> {
   if (mode === "plan") {
-    proc.send({
-      jsonrpc: "2.0",
-      id,
-      result: { outcome: { outcome: "cancelled" } },
-    });
+    sendCancelledPermission(proc, id);
     return;
+  }
+
+  if (Predicate.isNotUndefined(onApproval)) {
+    const prompt = extractPermissionPrompt(params);
+    const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);
+    const decision = yield* onApproval({ toolName, input: prompt.input });
+    if (decision === "deny") {
+      sendCancelledPermission(proc, id);
+      return;
+    }
   }
 
   const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
@@ -246,10 +278,11 @@ const mapFrame = Effect.fnUntraced(function* (
   promptRequestId: number,
   mode: PermissionMode,
   activeSessionRef: Ref.Ref<Option.Option<SessionId>>,
+  onApproval?: ApprovalHandler,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   if (Predicate.isNotUndefined(frame.id) && Predicate.isNotUndefined(frame.method)) {
     if (frame.method === "session/request_permission") {
-      yield* replyPermission(proc, frame.id, frame.params, mode);
+      yield* replyPermission(proc, frame.id, frame.params, mode, onApproval);
     } else {
       proc.send({ jsonrpc: "2.0", id: frame.id, result: {} });
     }
@@ -279,7 +312,7 @@ const mapFrame = Effect.fnUntraced(function* (
 export const makeGeminiAdapter = (
   spawnFn: AcpSpawnFn = spawnAcpProcess,
 ): HarnessAdapter["Service"] => ({
-  runTurn: (request) => {
+  runTurn: (request, onApproval) => {
     if (request.target._tag !== "Gemini") {
       return Stream.fail(
         new HarnessError({
@@ -366,7 +399,15 @@ export const makeGeminiAdapter = (
           ),
         ).pipe(
           Stream.mapEffect((frame) =>
-            mapFrame(frame, proc, sessionId, promptRequestId, request.mode, activeSessionRef),
+            mapFrame(
+              frame,
+              proc,
+              sessionId,
+              promptRequestId,
+              request.mode,
+              activeSessionRef,
+              onApproval,
+            ),
           ),
           Stream.flatMap((events) => Stream.fromIterable(events)),
         );

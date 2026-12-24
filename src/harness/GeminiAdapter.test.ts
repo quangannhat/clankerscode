@@ -384,4 +384,79 @@ describe("GeminiAdapter", () => {
       params: { sessionId: "gem-early" },
     });
   });
+
+  it("delegates session/request_permission to onApproval in default mode", async () => {
+    const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
+    const allowSent: Array<Record<string, unknown>> = [];
+    const denySent: Array<Record<string, unknown>> = [];
+    const planSent: Array<Record<string, unknown>> = [];
+
+    const permissionLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-perm-cb" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "write_file", rawInput: { path: "x.ts" } },
+          options: [{ optionId: "allow_once", kind: "allow_once" }],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(permissionLines, { onSend: (m) => planSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan" }, (prompt) => {
+            prompts.push(prompt);
+            return Effect.succeed("allow");
+          }),
+        );
+      }),
+    );
+    expect(prompts).toHaveLength(0);
+    expect(planSent.find((m) => m.id === 77)).toEqual({
+      jsonrpc: "2.0",
+      id: 77,
+      result: { outcome: { outcome: "cancelled" } },
+    });
+
+    await runWithAdapter(
+      () => makeFakeAcp(permissionLines, { onSend: (m) => allowSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, (prompt) => {
+            prompts.push(prompt);
+            return Effect.succeed("allow");
+          }),
+        );
+      }),
+    );
+    expect(prompts).toEqual([{ toolName: "write_file", input: { path: "x.ts" } }]);
+    expect(allowSent.find((m) => m.id === 77)).toEqual({
+      jsonrpc: "2.0",
+      id: 77,
+      result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+    });
+
+    await runWithAdapter(
+      () => makeFakeAcp(permissionLines, { onSend: (m) => denySent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+        );
+      }),
+    );
+    expect(denySent.find((m) => m.id === 77)).toEqual({
+      jsonrpc: "2.0",
+      id: 77,
+      result: { outcome: { outcome: "cancelled" } },
+    });
+  });
 });
