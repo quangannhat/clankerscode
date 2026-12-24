@@ -12,6 +12,7 @@ interface OfficeController {
     bots: ReadonlyArray<BotRecord>,
     selectedBotId: string | null,
     reviewCounts?: Readonly<Record<string, number>>,
+    bossName?: string,
   ) => void;
   readonly dispose: () => void;
 }
@@ -200,7 +201,17 @@ function createBossNameplateSprite(bossName: string): THREE.Sprite {
 
 const BOSS_NAME = "TrungDo";
 
+const PAIN_PHRASES: ReadonlyArray<string> = [
+  "ĐAU QUÁ!",
+  "Á ĐAU!",
+  "UI DA!",
+  "ĐAU QUÁ SẾP ƠI!",
+  "TRỜI ƠI ĐAU QUÁ!",
+  "ĐAU MUỐN CHẾT!",
+];
+
 const SCOLD_PHRASES: ReadonlyArray<string> = [
+  "NHANH LÊN!",
   "LÀM NHANH LÊN!",
   "NHANH LÊN NÀO!",
   "CHẬM QUÁ ĐÓ!",
@@ -210,33 +221,38 @@ const SCOLD_PHRASES: ReadonlyArray<string> = [
   "DEADLINE TỚI RỒI!",
 ];
 
-function createScoldBubbleSprite(text: string): THREE.Sprite {
+function createBubbleSprite(
+  text: string,
+  fill: string,
+  stroke: string,
+  textColor: string,
+): THREE.Sprite {
   const canvas = document.createElement("canvas");
   canvas.width = 512;
   canvas.height = 152;
   const ctx = canvas.getContext("2d");
   if (ctx) {
-    // Bubble tail pointing down toward the scolded bot
+    // Bubble tail pointing down toward the speaker
     ctx.beginPath();
     ctx.moveTo(226, 104);
     ctx.lineTo(286, 104);
     ctx.lineTo(256, 146);
     ctx.closePath();
-    ctx.fillStyle = "#fff7ed";
+    ctx.fillStyle = fill;
     ctx.fill();
     ctx.lineWidth = 6;
-    ctx.strokeStyle = "#dc2626";
+    ctx.strokeStyle = stroke;
     ctx.stroke();
 
     makeRoundedRect(ctx, 10, 8, 492, 100, 28);
-    ctx.fillStyle = "#fff7ed";
+    ctx.fillStyle = fill;
     ctx.fill();
     ctx.lineWidth = 6;
-    ctx.strokeStyle = "#dc2626";
+    ctx.strokeStyle = stroke;
     ctx.stroke();
 
-    ctx.font = `900 ${text.length > 15 ? 36 : 44}px Inter, system-ui, sans-serif`;
-    ctx.fillStyle = "#b91c1c";
+    ctx.font = `900 ${text.length > 15 ? 34 : 44}px Inter, system-ui, sans-serif`;
+    ctx.fillStyle = textColor;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(text, 256, 60);
@@ -254,6 +270,14 @@ function createScoldBubbleSprite(text: string): THREE.Sprite {
   sprite.scale.set(2.75, 0.82, 1);
   sprite.renderOrder = 9;
   return sprite;
+}
+
+function createScoldBubbleSprite(text: string): THREE.Sprite {
+  return createBubbleSprite(text, "#fff7ed", "#dc2626", "#b91c1c");
+}
+
+function createPainBubbleSprite(text: string): THREE.Sprite {
+  return createBubbleSprite(text, "#fef2f2", "#e11d48", "#9f1239");
 }
 
 function createImpactSprite(): THREE.Sprite {
@@ -1446,6 +1470,7 @@ function createOffice3D(
     new THREE.MeshBasicMaterial({ color: 0xb91c1c }),
   );
   bossRugTrim.position.set(BOSS_POS.x, 0.012, BOSS_POS.z);
+  const bossClickables: THREE.Object3D[] = [bossRug, bossRugTrim];
   scene.add(bossRugTrim, bossRug);
 
   const bossRig = buildManagerCharacter();
@@ -1456,9 +1481,14 @@ function createOffice3D(
   });
   scene.add(bossRig.root);
 
-  const bossNameplate = createBossNameplateSprite(BOSS_NAME);
+  let bossNameplate = createBossNameplateSprite(BOSS_NAME);
+  let currentBossName = BOSS_NAME;
   bossNameplate.position.set(BOSS_POS.x, BOSS_POS.y + 2.5, BOSS_POS.z);
+  bossNameplate.userData.isBoss = true;
   scene.add(bossNameplate);
+  bossRug.userData.isBoss = true;
+  bossRugTrim.userData.isBoss = true;
+  bossClickables.push(bossRig.root, bossNameplate);
 
   const effectsGroup = new THREE.Group();
   scene.add(effectsGroup);
@@ -1494,6 +1524,39 @@ function createOffice3D(
   let strike: WhipStrike | null = null;
   let nextStrikeAt = 3.2;
   let lastFrameNow = 0;
+
+  // Boss patrol loop around the office perimeter (kept clear of the desk pods)
+  const BOSS_PATROL_POINTS: ReadonlyArray<readonly [number, number]> = [
+    [-8.3, 5.1],
+    [-4.2, 5.9],
+    [0.4, 6.0],
+    [5.2, 6.0],
+    [10.2, 5.5],
+    [10.9, 1.0],
+    [10.6, -4.3],
+    [5.2, -4.45],
+    [0.0, -4.5],
+    [-5.0, -4.45],
+    [-10.0, -4.0],
+    [-10.35, 0.2],
+    [-10.4, 3.6],
+  ];
+  let bossPatrolIndex = 1;
+  const bossPatrolTarget = new THREE.Vector3(
+    BOSS_PATROL_POINTS[1]![0],
+    BOSS_POS.y,
+    BOSS_PATROL_POINTS[1]![1],
+  );
+  let bossYaw = bossBaseYaw;
+  let bossPauseUntil = 0.8;
+  let bossWalkPhase = 0;
+
+  const pickNextPatrolIndex = (from: number) => {
+    const count = BOSS_PATROL_POINTS.length;
+    const steps = [-2, -1, 1, 2] as const;
+    const step = steps[Math.floor(Math.random() * steps.length)]!;
+    return (from + step + count) % count;
+  };
   const tmpVec = new THREE.Vector3();
   const tmpVec2 = new THREE.Vector3();
   const tmpVec3 = new THREE.Vector3();
@@ -1506,15 +1569,30 @@ function createOffice3D(
   let hoveredBoss = false;
   let rafId = 0;
 
-  const spawnScoldEffect = (basePos: THREE.Vector3, effectTime: number) => {
-    const phrase = SCOLD_PHRASES[Math.floor(Math.random() * SCOLD_PHRASES.length)]!;
-    const bubble = createScoldBubbleSprite(phrase);
-    const bubbleY = basePos.y + 2.55;
-    bubble.position.set(basePos.x, bubbleY, basePos.z);
-    effectsGroup.add(bubble);
-    bubbles.push({ sprite: bubble, baseY: bubbleY, expiresAt: effectTime + 1.8 });
+  const spawnBubble = (
+    sprite: THREE.Sprite,
+    basePos: THREE.Vector3,
+    heightOffset: number,
+    effectTime: number,
+  ) => {
+    const baseY = basePos.y + heightOffset;
+    sprite.position.set(basePos.x, baseY, basePos.z);
+    effectsGroup.add(sprite);
+    bubbles.push({ sprite, baseY, expiresAt: effectTime + 1.8 });
+  };
 
-    impactSprite.position.set(basePos.x, basePos.y + 1.25, basePos.z + 0.2);
+  const spawnWhipEffect = (fxPos: THREE.Vector3, effectTime: number, hitVictim: boolean) => {
+    // Boss shouts from wherever he's standing
+    const scold = SCOLD_PHRASES[Math.floor(Math.random() * SCOLD_PHRASES.length)]!;
+    spawnBubble(createScoldBubbleSprite(scold), bossRig.root.position, 3.35, effectTime);
+
+    // Victim yelps in pain above their desk
+    if (hitVictim) {
+      const pain = PAIN_PHRASES[Math.floor(Math.random() * PAIN_PHRASES.length)]!;
+      spawnBubble(createPainBubbleSprite(pain), fxPos, 2.55, effectTime);
+    }
+
+    impactSprite.position.set(fxPos.x, fxPos.y + 1.25, fxPos.z + 0.2);
     impactSprite.visible = true;
     impactMat.opacity = 1;
     impactStartedAt = effectTime;
@@ -1529,8 +1607,10 @@ function createOffice3D(
       return;
     }
     // Nobody is running: crack the whip in front of the boss anyway
-    const dir = new THREE.Vector3(Math.sin(bossBaseYaw), 0, Math.cos(bossBaseYaw));
-    const targetPos = BOSS_POS.clone().addScaledVector(dir, 2.4);
+    const yaw = bossRig.root.rotation.y;
+    const dir = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    const targetPos = bossRig.root.position.clone().addScaledVector(dir, 2.4);
+    targetPos.y = BOSS_POS.y;
     strike = { startedAt, targetId: null, targetPos, hitDone: false };
   };
 
@@ -1554,7 +1634,29 @@ function createOffice3D(
     bots: ReadonlyArray<BotRecord>,
     selectedBotId: string | null,
     reviewCounts: Readonly<Record<string, number>> = {},
+    bossName?: string,
   ) => {
+    if (bossName !== undefined) {
+      const clean = bossName.trim() || BOSS_NAME;
+      if (clean !== currentBossName) {
+        currentBossName = clean;
+        const oldIndex = bossClickables.indexOf(bossNameplate);
+        if (oldIndex >= 0) bossClickables.splice(oldIndex, 1);
+        scene.remove(bossNameplate);
+        bossNameplate.material.map?.dispose();
+        bossNameplate.material.dispose();
+        bossNameplate = createBossNameplateSprite(clean);
+        bossNameplate.position.set(
+          bossRig.root.position.x,
+          bossRig.root.position.y + 2.5,
+          bossRig.root.position.z,
+        );
+        bossNameplate.userData.isBoss = true;
+        bossClickables.push(bossNameplate);
+        scene.add(bossNameplate);
+      }
+    }
+
     disposeGroup(worldGroup);
     worldGroup.clear();
     desks.clear();
@@ -1674,7 +1776,7 @@ function createOffice3D(
     pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointer, camera);
-    const hits = raycaster.intersectObjects([worldGroup, bossRig.root], true);
+    const hits = raycaster.intersectObjects([worldGroup, ...bossClickables], true);
     for (const hit of hits) {
       if (hit.object.userData?.isBoss === true) return { kind: "boss" };
       const botId = hit.object.userData?.botId;
@@ -1750,15 +1852,47 @@ function createOffice3D(
       }
     }
 
+    // Boss wanders the office on patrol when he isn't whipping anyone
+    let walking = false;
+    if (!strike) {
+      if (t >= bossPauseUntil) {
+        const dx = bossPatrolTarget.x - bossRig.root.position.x;
+        const dz = bossPatrolTarget.z - bossRig.root.position.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.12) {
+          bossPatrolIndex = pickNextPatrolIndex(bossPatrolIndex);
+          const next = BOSS_PATROL_POINTS[bossPatrolIndex]!;
+          bossPatrolTarget.set(next[0], BOSS_POS.y, next[1]);
+          bossPauseUntil = t + 0.45 + Math.random() * 1.6;
+        } else {
+          const step = Math.min(dist, 1.7 * frameDt);
+          bossRig.root.position.x += (dx / dist) * step;
+          bossRig.root.position.z += (dz / dist) * step;
+          bossYaw = Math.atan2(dx, dz);
+          bossWalkPhase += frameDt * 9.5;
+          walking = true;
+        }
+      }
+    }
+    bossRig.root.position.y =
+      BOSS_POS.y + (walking ? Math.abs(Math.sin(bossWalkPhase)) * 0.045 : 0);
+
     const REST_ARM_X = 0.08;
     let armX = REST_ARM_X + Math.sin(t * 1.6) * 0.045;
     let leanX = Math.sin(t * 1.6) * 0.012;
+    if (walking) {
+      armX += Math.sin(bossWalkPhase * 2) * 0.14;
+      leanX += 0.03;
+    }
     let lashT = -1;
-    let desiredYaw = bossBaseYaw;
+    let desiredYaw = bossYaw;
 
     if (strike) {
       const dt = t - strike.startedAt;
-      desiredYaw = Math.atan2(strike.targetPos.x - BOSS_POS.x, strike.targetPos.z - BOSS_POS.z);
+      desiredYaw = Math.atan2(
+        strike.targetPos.x - bossRig.root.position.x,
+        strike.targetPos.z - bossRig.root.position.z,
+      );
       if (dt < 0.26) {
         const k = dt / 0.26;
         const ease = 1 - (1 - k) * (1 - k);
@@ -1790,20 +1924,26 @@ function createOffice3D(
           const hitPos = entry.root.getWorldPosition(new THREE.Vector3());
           entry.bounce = 1;
           scoldedUntil.set(entry.botId, t + 3.4);
-          spawnScoldEffect(hitPos, t);
+          spawnWhipEffect(hitPos, t, true);
         } else if (strike.targetId === null) {
-          spawnScoldEffect(strike.targetPos, t);
+          spawnWhipEffect(strike.targetPos, t, false);
         }
       }
     }
 
     bossRig.whipArm.rotation.x = armX;
     bossRig.root.rotation.x = leanX;
+    bossRig.root.rotation.z = walking ? Math.sin(bossWalkPhase) * 0.03 : 0;
     const yawDiff = Math.atan2(
       Math.sin(desiredYaw - bossRig.root.rotation.y),
       Math.cos(desiredYaw - bossRig.root.rotation.y),
     );
     bossRig.root.rotation.y += yawDiff * Math.min(1, frameDt * 12);
+    bossNameplate.position.set(
+      bossRig.root.position.x,
+      bossRig.root.position.y + 2.5,
+      bossRig.root.position.z,
+    );
 
     if (strike && lashT >= 0 && lashT <= 1) {
       const entry = strike.targetId ? desks.get(strike.targetId) : undefined;
@@ -1960,6 +2100,7 @@ export const Office3DMount = Mount.makeStream(
       bots: Schema.Any,
       selectedBotId: Schema.NullOr(Schema.String),
       reviewCounts: Schema.Any,
+      bossName: Schema.String,
     },
   },
   (container: HTMLElement, initialArgs, changes) =>
@@ -1978,6 +2119,7 @@ export const Office3DMount = Mount.makeStream(
           initialArgs.bots as ReadonlyArray<BotRecord>,
           initialArgs.selectedBotId,
           (initialArgs.reviewCounts as Readonly<Record<string, number>> | undefined) ?? {},
+          initialArgs.bossName,
         );
 
         yield* Stream.runForEach(changes, (next) =>
@@ -1986,6 +2128,7 @@ export const Office3DMount = Mount.makeStream(
               next.bots as ReadonlyArray<BotRecord>,
               next.selectedBotId,
               (next.reviewCounts as Readonly<Record<string, number>> | undefined) ?? {},
+              next.bossName,
             );
           }),
         ).pipe(Effect.forkScoped);

@@ -170,6 +170,8 @@ export async function searchJiraIssuesApi(
 }
 
 const APP_MODE_KEY = "clankerscode.appMode";
+const BOSS_NAME_KEY = "clankerscode.bossName";
+const DEFAULT_BOSS_NAME = "TrungDo";
 
 export function loadAppMode(): "minimum" | "office" {
   try {
@@ -182,6 +184,24 @@ export function loadAppMode(): "minimum" | "office" {
 export function saveAppMode(mode: "minimum" | "office"): void {
   try {
     localStorage.setItem(APP_MODE_KEY, mode);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function loadBossName(): string {
+  try {
+    return localStorage.getItem(BOSS_NAME_KEY)?.trim() || DEFAULT_BOSS_NAME;
+  } catch {
+    return DEFAULT_BOSS_NAME;
+  }
+}
+
+export function saveBossName(name: string): void {
+  try {
+    const clean = name.trim();
+    if (clean) localStorage.setItem(BOSS_NAME_KEY, clean);
+    else localStorage.removeItem(BOSS_NAME_KEY);
   } catch {
     // Ignore storage unavailability
   }
