@@ -7,12 +7,22 @@ export class JiraAdapterError extends Schema.TaggedError<JiraAdapterError>()("Ji
   message: Schema.String,
 }) {}
 
+export interface JiraSearchResult {
+  readonly status: JiraAuthStatus;
+  readonly issues: ReadonlyArray<JiraWorkItem>;
+  readonly cached: boolean;
+}
+
 export interface JiraAdapter {
   readonly getAuthStatus: Effect.Effect<JiraAuthStatus>;
   readonly searchIssues: (
     jql: string,
     limit?: number,
   ) => Effect.Effect<ReadonlyArray<JiraWorkItem>, JiraAdapterError>;
+  readonly searchWithStatus: (
+    jql: string,
+    options?: { readonly limit?: number; readonly refresh?: boolean },
+  ) => Effect.Effect<JiraSearchResult, JiraAdapterError>;
 }
 
 interface ExecResult {
@@ -20,6 +30,9 @@ interface ExecResult {
   readonly stderr: string;
   readonly code: number;
 }
+
+const AUTH_TTL_MS = 5 * 60 * 1000;
+const SEARCH_TTL_MS = 60 * 1000;
 
 function runCli(command: string, args: ReadonlyArray<string>): Promise<ExecResult> {
   return new Promise((resolve) => {
@@ -83,50 +96,88 @@ export function adfToPlainText(node: unknown): string {
 export function makeAcliJiraAdapter(options?: {
   readonly command?: string;
   readonly baseArgs?: ReadonlyArray<string>;
+  readonly prewarm?: boolean;
 }): JiraAdapter {
   const cmd = options?.command ?? "acli";
   const baseArgs = options?.baseArgs ?? [];
 
-  const getAuthStatus: Effect.Effect<JiraAuthStatus> = Effect.promise(async () => {
-    const res = await runCli(cmd, [...baseArgs, "jira", "auth", "status"]);
-    const combined = `${res.stdout}\n${res.stderr}`.trim();
-    if (res.code !== 0 && /ENOENT|not found/i.test(combined)) {
-      return {
-        available: false,
-        authenticated: false,
-        site: null,
-        email: null,
-        detail: "acli CLI not found on PATH",
-      };
+  let cachedAuth: { readonly status: JiraAuthStatus; readonly expiresAt: number } | null = null;
+  let inflightAuth: Promise<JiraAuthStatus> | null = null;
+  const searchCache = new Map<
+    string,
+    { readonly issues: ReadonlyArray<JiraWorkItem>; readonly expiresAt: number }
+  >();
+
+  const fetchAuthStatus = async (forceRefresh = false): Promise<JiraAuthStatus> => {
+    const now = Date.now();
+    if (!forceRefresh && cachedAuth && cachedAuth.expiresAt > now) {
+      return cachedAuth.status;
+    }
+    if (!forceRefresh && inflightAuth) {
+      return inflightAuth;
     }
 
-    const siteMatch = combined.match(/Site:\s*(\S+)/i);
-    const emailMatch = combined.match(/Email:\s*(\S+)/i);
-    const authenticated = res.code === 0 && /authenticated/i.test(combined);
-    return {
-      available: true,
-      authenticated,
-      site: siteMatch?.[1] ?? null,
-      email: emailMatch?.[1] ?? null,
-      detail: combined || (authenticated ? "Authenticated" : "Run `acli jira auth login`"),
-    };
-  });
-
-  const searchIssues = (
-    jql: string,
-    limit = 20,
-  ): Effect.Effect<ReadonlyArray<JiraWorkItem>, JiraAdapterError> =>
-    Effect.gen(function* () {
-      const auth = yield* getAuthStatus;
-      if (!auth.available) {
-        return yield* Effect.fail(new JiraAdapterError({ message: auth.detail }));
+    const work = (async () => {
+      const res = await runCli(cmd, [...baseArgs, "jira", "auth", "status"]);
+      const combined = `${res.stdout}\n${res.stderr}`.trim();
+      let status: JiraAuthStatus;
+      if (res.code !== 0 && /ENOENT|not found/i.test(combined)) {
+        status = {
+          available: false,
+          authenticated: false,
+          site: null,
+          email: null,
+          detail: "acli CLI not found on PATH",
+        };
+      } else {
+        const siteMatch = combined.match(/Site:\s*(\S+)/i);
+        const emailMatch = combined.match(/Email:\s*(\S+)/i);
+        const authenticated = res.code === 0 && /authenticated/i.test(combined);
+        status = {
+          available: true,
+          authenticated,
+          site: siteMatch?.[1] ?? null,
+          email: emailMatch?.[1] ?? null,
+          detail: combined || (authenticated ? "Authenticated" : "Run `acli jira auth login`"),
+        };
       }
-      if (!auth.authenticated) {
-        return yield* Effect.fail(
-          new JiraAdapterError({
-            message: "Not authenticated with Jira. Run `acli jira auth login`.",
-          }),
-        );
+      if (status.authenticated) {
+        cachedAuth = { status, expiresAt: Date.now() + AUTH_TTL_MS };
+      } else {
+        cachedAuth = null;
+      }
+      return status;
+    })().finally(() => {
+      inflightAuth = null;
+    });
+
+    inflightAuth = work;
+    return work;
+  };
+
+  if (options?.prewarm) {
+    void fetchAuthStatus(false).catch(() => {});
+  }
+
+  const getAuthStatus: Effect.Effect<JiraAuthStatus> = Effect.promise(() => fetchAuthStatus(false));
+
+  const searchWithStatus = (
+    jql: string,
+    opts?: { readonly limit?: number; readonly refresh?: boolean },
+  ): Effect.Effect<JiraSearchResult, JiraAdapterError> =>
+    Effect.gen(function* () {
+      const limit = opts?.limit ?? 20;
+      const refresh = opts?.refresh === true;
+      const status = yield* Effect.promise(() => fetchAuthStatus(refresh));
+      if (!status.available || !status.authenticated) {
+        return { status, issues: [], cached: false };
+      }
+
+      const cacheKey = `${jql}::${limit}`;
+      const now = Date.now();
+      const cached = searchCache.get(cacheKey);
+      if (!refresh && cached && cached.expiresAt > now) {
+        return { status, issues: cached.issues, cached: true };
       }
 
       const res = yield* Effect.promise(() =>
@@ -172,7 +223,7 @@ export function makeAcliJiraAdapter(options?: {
           ? (parsed as { readonly issues: ReadonlyArray<unknown> }).issues
           : [];
 
-      const site = auth.site;
+      const site = status.site;
       const items: JiraWorkItem[] = [];
       for (const entry of rawList) {
         if (!entry || typeof entry !== "object") continue;
@@ -200,8 +251,28 @@ export function makeAcliJiraAdapter(options?: {
         });
       }
 
-      return items;
+      searchCache.set(cacheKey, { issues: items, expiresAt: Date.now() + SEARCH_TTL_MS });
+      return { status, issues: items, cached: false };
     });
 
-  return { getAuthStatus, searchIssues };
+  const searchIssues = (
+    jql: string,
+    limit = 20,
+  ): Effect.Effect<ReadonlyArray<JiraWorkItem>, JiraAdapterError> =>
+    Effect.gen(function* () {
+      const result = yield* searchWithStatus(jql, { limit });
+      if (!result.status.available) {
+        return yield* Effect.fail(new JiraAdapterError({ message: result.status.detail }));
+      }
+      if (!result.status.authenticated) {
+        return yield* Effect.fail(
+          new JiraAdapterError({
+            message: "Not authenticated with Jira. Run `acli jira auth login`.",
+          }),
+        );
+      }
+      return result.issues;
+    });
+
+  return { getAuthStatus, searchIssues, searchWithStatus };
 }

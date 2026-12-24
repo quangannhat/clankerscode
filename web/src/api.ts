@@ -157,16 +157,22 @@ export async function runTaskApi(taskId: string, assignedBotId?: string): Promis
 
 export async function searchJiraIssuesApi(
   jql: string,
-): Promise<{ readonly status: JiraAuthStatus; readonly issues: ReadonlyArray<JiraWorkItem> }> {
-  const params = new URLSearchParams({ jql, limit: "25" });
+  refresh = false,
+): Promise<{
+  readonly status: JiraAuthStatus;
+  readonly issues: ReadonlyArray<JiraWorkItem>;
+  readonly cached: boolean;
+}> {
+  const params = new URLSearchParams({ jql, limit: "25", ...(refresh ? { refresh: "1" } : {}) });
   const res = await fetch(`/api/jira/issues?${params.toString()}`);
   const data = (await res.json()) as {
     status?: JiraAuthStatus;
     issues?: ReadonlyArray<JiraWorkItem>;
+    cached?: boolean;
     error?: string;
   };
   if (!res.ok || !data.status) throw new Error(data.error ?? "Failed to search Jira");
-  return { status: data.status, issues: data.issues ?? [] };
+  return { status: data.status, issues: data.issues ?? [], cached: data.cached === true };
 }
 
 const APP_MODE_KEY = "clankerscode.appMode";

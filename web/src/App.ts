@@ -199,12 +199,13 @@ const JiraSearchOutcome = Schema.Union([
     ok: Schema.Literal(true),
     status: Schema.Any,
     issues: Schema.Array(Schema.Any),
+    cached: Schema.Boolean,
   }),
   Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
 ]);
 
 class SearchJiraCmd extends Command.Service<SearchJiraCmd>()("jira/Search", {
-  args: Schema.Struct({ jql: Schema.String }),
+  args: Schema.Struct({ jql: Schema.String, refresh: Schema.optional(Schema.Boolean) }),
   success: JiraSearchOutcome,
 }) {}
 
@@ -320,8 +321,13 @@ export const CommandsLayer = Layer.mergeAll(
   SearchJiraCmd.toLayer((args) =>
     Effect.tryPromise({
       try: async () => {
-        const res = await searchJiraIssuesApi(args.jql);
-        return { ok: true as const, status: res.status, issues: [...res.issues] };
+        const res = await searchJiraIssuesApi(args.jql, args.refresh === true);
+        return {
+          ok: true as const,
+          status: res.status,
+          issues: [...res.issues],
+          cached: res.cached,
+        };
       },
       catch: (e) => (e instanceof Error ? e.message : String(e)),
     }).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error }))),
@@ -346,8 +352,11 @@ interface AppModel {
   readonly showJiraModal: boolean;
   readonly jiraStatus: JiraAuthStatus | null;
   readonly jiraJql: string;
+  readonly jiraFilter: string;
   readonly jiraIssues: ReadonlyArray<JiraWorkItem>;
   readonly jiraLoading: boolean;
+  readonly jiraCached: boolean;
+  readonly jiraImportingKey: string | null;
   readonly jiraTargetBotId: string;
   readonly jiraAutoRun: boolean;
   readonly search: string;
@@ -394,10 +403,17 @@ const Msg = UiSchema.TaggedEnum({
   OpenJiraModal: {},
   CloseJiraModal: {},
   SetJiraJql: { jql: Schema.String },
+  SetJiraFilter: { filter: Schema.String },
   SetJiraTargetBot: { botId: Schema.String },
   SetJiraAutoRun: { autoRun: Schema.Boolean },
   SearchJira: {},
-  JiraSearchLoaded: { status: Schema.Any, issues: Schema.Array(Schema.Any) },
+  RefreshJira: {},
+  JiraSearchLoaded: {
+    status: Schema.Any,
+    issues: Schema.Array(Schema.Any),
+    cached: Schema.Boolean,
+  },
+  JiraImportDone: {},
   ImportJiraIssue: {
     key: Schema.String,
     summary: Schema.String,
@@ -528,8 +544,11 @@ export const App = Html.component({
       showJiraModal: false,
       jiraStatus: null,
       jiraJql: "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC",
+      jiraFilter: "",
       jiraIssues: [],
       jiraLoading: false,
+      jiraCached: false,
+      jiraImportingKey: null,
       jiraTargetBotId: "",
       jiraAutoRun: false,
       search: "",
@@ -747,7 +766,11 @@ export const App = Html.component({
               SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
                 Command.map((res) =>
                   res.ok
-                    ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                    ? Msg.JiraSearchLoaded({
+                        status: res.status,
+                        issues: res.issues,
+                        cached: res.cached,
+                      })
                     : Msg.CommandFailed({ error: res.error }),
                 ),
               ),
@@ -930,13 +953,19 @@ export const App = Html.component({
           SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
             Command.map((res) =>
               res.ok
-                ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                ? Msg.JiraSearchLoaded({
+                    status: res.status,
+                    issues: res.issues,
+                    cached: res.cached,
+                  })
                 : Msg.CommandFailed({ error: res.error }),
             ),
           ),
         ),
-      CloseJiraModal: () => $.set({ ...$.model, showJiraModal: false, jiraLoading: false }),
+      CloseJiraModal: () =>
+        $.set({ ...$.model, showJiraModal: false, jiraLoading: false, jiraImportingKey: null }),
       SetJiraJql: ({ jql }) => $.set({ ...$.model, jiraJql: jql }),
+      SetJiraFilter: ({ filter }) => $.set({ ...$.model, jiraFilter: filter }),
       SetJiraTargetBot: ({ botId }) => $.set({ ...$.model, jiraTargetBotId: botId }),
       SetJiraAutoRun: ({ autoRun }) => $.set({ ...$.model, jiraAutoRun: autoRun }),
       SearchJira: () =>
@@ -944,17 +973,43 @@ export const App = Html.component({
           SearchJiraCmd.make({ jql: $.model.jiraJql }).pipe(
             Command.map((res) =>
               res.ok
-                ? Msg.JiraSearchLoaded({ status: res.status, issues: res.issues })
+                ? Msg.JiraSearchLoaded({
+                    status: res.status,
+                    issues: res.issues,
+                    cached: res.cached,
+                  })
                 : Msg.CommandFailed({ error: res.error }),
             ),
           ),
         ),
-      JiraSearchLoaded: ({ status, issues }) =>
+      RefreshJira: () =>
+        $.set({ ...$.model, jiraLoading: true, error: null }).run(
+          SearchJiraCmd.make({ jql: $.model.jiraJql, refresh: true }).pipe(
+            Command.map((res) =>
+              res.ok
+                ? Msg.JiraSearchLoaded({
+                    status: res.status,
+                    issues: res.issues,
+                    cached: res.cached,
+                  })
+                : Msg.CommandFailed({ error: res.error }),
+            ),
+          ),
+        ),
+      JiraSearchLoaded: ({ status, issues, cached }) =>
         $.set({
           ...$.model,
           jiraLoading: false,
+          jiraCached: cached,
           jiraStatus: status as JiraAuthStatus,
           jiraIssues: issues as ReadonlyArray<JiraWorkItem>,
+        }),
+      JiraImportDone: () =>
+        $.set({
+          ...$.model,
+          showJiraModal: false,
+          jiraImportingKey: null,
+          taskFilter: "all",
         }),
       ImportJiraIssue: (issue) => {
         const assignedBotId =
@@ -967,7 +1022,7 @@ export const App = Html.component({
           "",
           issue.description || "No description provided.",
         ];
-        return $.set({ ...$.model, showJiraModal: false, error: null }).run(
+        return $.set({ ...$.model, jiraImportingKey: issue.key, error: null }).run(
           DispatchTaskCmd.make({
             title: `[${issue.key}] ${issue.summary}`,
             prompt: promptParts.join("\n"),
@@ -977,9 +1032,7 @@ export const App = Html.component({
             autoRun: $.model.jiraAutoRun,
           }).pipe(
             Command.map((res) =>
-              res.ok
-                ? Msg.SetTaskFilter({ filter: "all" })
-                : Msg.CommandFailed({ error: res.error }),
+              res.ok ? Msg.JiraImportDone() : Msg.CommandFailed({ error: res.error }),
             ),
           ),
         );
@@ -995,7 +1048,8 @@ export const App = Html.component({
       CloseDrawer: () => $.set({ ...$.model, drawerOpen: false }),
       SetSearch: ({ search }) => $.set({ ...$.model, search }),
       SetDraft: ({ draft }) => $.set({ ...$.model, draft }),
-      CommandFailed: ({ error }) => $.set({ ...$.model, error }),
+      CommandFailed: ({ error }) =>
+        $.set({ ...$.model, error, jiraLoading: false, jiraImportingKey: null }),
       Send: () => {
         const text = $.model.draft.trim();
         const botId = $.model.selectedBotId;
@@ -2005,110 +2059,176 @@ export const App = Html.component({
 
       // Import from Jira Modal
       model.showJiraModal
-        ? h.div.class("modal-backdrop").children(
-            h.div
-              .class("modal-card")
-              .attr("style", "width: 600px;")
-              .children(
-                h.h3("Import Tasks from Jira (acli)"),
-                h.div
-                  .class("field")
-                  .children(
-                    h.span(
-                      model.jiraStatus
-                        ? model.jiraStatus.authenticated
-                          ? `Connected: ${model.jiraStatus.site ?? "Jira"} (${model.jiraStatus.email ?? "OAuth"})`
-                          : `Not authenticated: ${model.jiraStatus.detail}`
-                        : "Checking acli auth...",
-                    ),
-                  ),
-                h.div.class("field").children(
-                  h.span("JQL Query"),
-                  h.div.attr("style", "display: flex; gap: 8px;").children(
-                    h.input
-                      .attr("style", "flex: 1;")
-                      .prop("value", model.jiraJql)
-                      .on("input", (ev) => Msg.SetJiraJql({ jql: ev.value })),
-                    h.button
-                      .class("btn-allow")
-                      .on("click", Msg.SearchJira())
-                      .children(model.jiraLoading ? "..." : "Search"),
-                  ),
-                ),
-                h.div.attr("style", "display: flex; gap: 10px; align-items: center;").children(
+        ? (() => {
+            const jf = model.jiraFilter.trim().toLowerCase();
+            const filteredJira = jf
+              ? model.jiraIssues.filter(
+                  (issue) =>
+                    issue.key.toLowerCase().includes(jf) ||
+                    issue.summary.toLowerCase().includes(jf) ||
+                    issue.status.toLowerCase().includes(jf) ||
+                    issue.priority.toLowerCase().includes(jf) ||
+                    issue.issueType.toLowerCase().includes(jf),
+                )
+              : model.jiraIssues;
+            return h.div.class("modal-backdrop").children(
+              h.div
+                .class("modal-card")
+                .attr("style", "width: 620px;")
+                .children(
+                  h.h3("Import Tasks from Jira (acli)"),
                   h.div
-                    .class("field")
-                    .attr("style", "flex: 1;")
+                    .class("jira-status-bar")
                     .children(
-                      h.span("Assign To Bot"),
-                      h.select
-                        .prop("value", model.jiraTargetBotId)
-                        .on("change", (ev) => Msg.SetJiraTargetBot({ botId: ev.value }))
+                      h.div
+                        .attr(
+                          "style",
+                          "display: flex; align-items: center; gap: 8px; min-width: 0;",
+                        )
                         .children(
-                          model.bots.map((b) =>
-                            h.option
-                              .key(b.id)
-                              .attr("value", b.id)
-                              .children(
-                                `${b.name} (${b.harness === "claude" ? "Claude" : "Gemini"})`,
-                              ),
+                          model.jiraLoading ? h.span.class("spinner") : null,
+                          h.span(
+                            model.jiraLoading
+                              ? "Loading Jira issues via acli..."
+                              : model.jiraStatus
+                                ? model.jiraStatus.authenticated
+                                  ? `Connected: ${model.jiraStatus.site ?? "Jira"} (${model.jiraStatus.email ?? "OAuth"})`
+                                  : `Not authenticated: ${model.jiraStatus.detail}`
+                                : "Checking acli auth...",
                           ),
                         ),
-                    ),
-                  h.div
-                    .class("field")
-                    .attr("style", "width: 170px;")
-                    .children(
-                      h.span("On Import"),
-                      h.select
-                        .prop("value", model.jiraAutoRun ? "run" : "queue")
-                        .on("change", (ev) => Msg.SetJiraAutoRun({ autoRun: ev.value === "run" }))
-                        .children(
-                          h.option.attr("value", "queue").children("Queue only"),
-                          h.option.attr("value", "run").children("Run immediately"),
-                        ),
-                    ),
-                ),
-                h.div.class("import-list").children(
-                  model.jiraLoading
-                    ? h.span
-                        .attr("style", "color: var(--muted); font-size: 12px;")
-                        .children("Searching Jira...")
-                    : model.jiraIssues.length === 0
-                      ? h.span
-                          .attr("style", "color: var(--muted); font-size: 12px;")
-                          .children("No matching Jira issues found.")
-                      : model.jiraIssues.map((issue) =>
-                          h.div
-                            .key(issue.key)
-                            .class("import-row")
+                      !model.jiraLoading && model.jiraIssues.length > 0
+                        ? h.span
+                            .class("harness-tag")
                             .children(
-                              h.div
-                                .class("import-row-info")
-                                .children(
-                                  h.div
-                                    .class("import-row-title")
-                                    .children(`[${issue.key}] ${issue.summary}`),
-                                  h.div
-                                    .class("import-row-sub")
-                                    .children(
-                                      `${issue.issueType} · ${issue.status} · ${issue.priority}`,
-                                    ),
-                                ),
-                              h.button
-                                .class("btn-allow")
-                                .on("click", Msg.ImportJiraIssue(issue))
-                                .children(model.jiraAutoRun ? "Import & Run" : "Queue"),
-                            ),
+                              `${filteredJira.length} issues · ${model.jiraCached ? "cached" : "live"}`,
+                            )
+                        : null,
+                    ),
+                  h.div.class("field").children(
+                    h.span("JQL Query"),
+                    h.div.attr("style", "display: flex; gap: 8px;").children(
+                      h.input
+                        .attr("style", "flex: 1;")
+                        .prop("value", model.jiraJql)
+                        .on("input", (ev) => Msg.SetJiraJql({ jql: ev.value }))
+                        .on("keydown", (ev) => (ev.key === "Enter" ? Msg.SearchJira() : undefined)),
+                      h.button
+                        .class("btn-allow")
+                        .prop("disabled", model.jiraLoading)
+                        .on("click", Msg.SearchJira())
+                        .children(
+                          model.jiraLoading
+                            ? [h.span.class("spinner"), h.span("Searching...")]
+                            : "Search",
                         ),
-                ),
-                h.div
-                  .class("modal-actions")
-                  .children(
-                    h.button.class("ghost-btn").on("click", Msg.CloseJiraModal()).children("Close"),
+                      h.button
+                        .class("ghost-btn")
+                        .prop("disabled", model.jiraLoading)
+                        .attr("title", "Bypass cache and fetch fresh results from Jira")
+                        .on("click", Msg.RefreshJira())
+                        .children("Refresh"),
+                    ),
                   ),
-              ),
-          )
+                  h.div.class("field").children(
+                    h.span("Instant Filter (loaded issues)"),
+                    h.input
+                      .attr("placeholder", "Filter by key, summary, status, priority...")
+                      .prop("value", model.jiraFilter)
+                      .on("input", (ev) => Msg.SetJiraFilter({ filter: ev.value })),
+                  ),
+                  h.div.attr("style", "display: flex; gap: 10px; align-items: center;").children(
+                    h.div
+                      .class("field")
+                      .attr("style", "flex: 1;")
+                      .children(
+                        h.span("Assign To Bot"),
+                        h.select
+                          .prop("value", model.jiraTargetBotId)
+                          .on("change", (ev) => Msg.SetJiraTargetBot({ botId: ev.value }))
+                          .children(
+                            model.bots.map((b) =>
+                              h.option
+                                .key(b.id)
+                                .attr("value", b.id)
+                                .children(
+                                  `${b.name} (${b.harness === "claude" ? "Claude" : "Gemini"})`,
+                                ),
+                            ),
+                          ),
+                      ),
+                    h.div
+                      .class("field")
+                      .attr("style", "width: 170px;")
+                      .children(
+                        h.span("On Import"),
+                        h.select
+                          .prop("value", model.jiraAutoRun ? "run" : "queue")
+                          .on("change", (ev) => Msg.SetJiraAutoRun({ autoRun: ev.value === "run" }))
+                          .children(
+                            h.option.attr("value", "queue").children("Queue only"),
+                            h.option.attr("value", "run").children("Run immediately"),
+                          ),
+                      ),
+                  ),
+                  h.div.class("import-list").children(
+                    model.jiraLoading
+                      ? [0, 1, 2, 3].map((idx) =>
+                          h.div
+                            .key(`skel-${idx}`)
+                            .class("jira-skeleton-row")
+                            .children(
+                              h.div.class("jira-skeleton-bar", "wide"),
+                              h.div.class("jira-skeleton-bar", "narrow"),
+                            ),
+                        )
+                      : filteredJira.length === 0
+                        ? h.span
+                            .attr("style", "color: var(--muted); font-size: 12px;")
+                            .children("No matching Jira issues found.")
+                        : filteredJira.map((issue) => {
+                            const isImporting = model.jiraImportingKey === issue.key;
+                            return h.div
+                              .key(issue.key)
+                              .class("import-row")
+                              .children(
+                                h.div
+                                  .class("import-row-info")
+                                  .children(
+                                    h.div
+                                      .class("import-row-title")
+                                      .children(`[${issue.key}] ${issue.summary}`),
+                                    h.div
+                                      .class("import-row-sub")
+                                      .children(
+                                        `${issue.issueType} · ${issue.status} · ${issue.priority}`,
+                                      ),
+                                  ),
+                                h.button
+                                  .class("btn-allow")
+                                  .prop("disabled", model.jiraImportingKey !== null)
+                                  .on("click", Msg.ImportJiraIssue(issue))
+                                  .children(
+                                    isImporting
+                                      ? [h.span.class("spinner"), h.span("Importing...")]
+                                      : model.jiraAutoRun
+                                        ? "Import & Run"
+                                        : "Queue",
+                                  ),
+                              );
+                          }),
+                  ),
+                  h.div
+                    .class("modal-actions")
+                    .children(
+                      h.button
+                        .class("ghost-btn")
+                        .on("click", Msg.CloseJiraModal())
+                        .children("Close"),
+                    ),
+                ),
+            );
+          })()
         : null,
 
       // Dispatch Task Modal

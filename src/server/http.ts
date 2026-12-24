@@ -44,7 +44,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown) {
 
 export function createBotsServer(port = Number(process.env.PORT ?? 4310)) {
   const layer = makeBotManagerLayer([makeClaudeAdapter(), makeGeminiAdapter()]);
-  const jiraAdapter = makeAcliJiraAdapter();
+  const jiraAdapter = makeAcliJiraAdapter({ prewarm: true });
   const runtime = ManagedRuntime.make(layer);
 
   const server = http.createServer(async (req, res) => {
@@ -259,12 +259,11 @@ export function createBotsServer(port = Number(process.env.PORT ?? 4310)) {
           url.searchParams.get("jql")?.trim() ||
           "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
         const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") ?? 20) || 20));
-        const status = await Effect.runPromise(jiraAdapter.getAuthStatus);
-        if (!status.available || !status.authenticated) {
-          return sendJson(res, 200, { status, issues: [] });
-        }
-        const issues = await Effect.runPromise(jiraAdapter.searchIssues(jql, limit));
-        return sendJson(res, 200, { status, issues });
+        const refresh = url.searchParams.get("refresh") === "1";
+        const result = await Effect.runPromise(
+          jiraAdapter.searchWithStatus(jql, { limit, refresh }),
+        );
+        return sendJson(res, 200, result);
       }
 
       if (req.method === "GET" && pathname === "/api/events") {

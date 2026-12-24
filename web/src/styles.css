@@ -1472,3 +1472,78 @@ body {
   color: var(--text);
   white-space: nowrap;
 }
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0.35;
+  }
+}
+
+.spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+  vertical-align: middle;
+}
+
+.btn-allow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-allow:disabled,
+.ghost-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.jira-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.jira-skeleton-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--rail-bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+
+.jira-skeleton-bar {
+  height: 10px;
+  border-radius: 4px;
+  background: var(--pill-bg);
+}
+
+.jira-skeleton-bar.wide {
+  width: 78%;
+}
+
+.jira-skeleton-bar.narrow {
+  width: 42%;
+}

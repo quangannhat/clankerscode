@@ -458,11 +458,22 @@ describe("Task Review Queue & Orchestrator Delegation", () => {
     expect(status.site).toBe("example.atlassian.net");
     expect(status.email).toBe("dev@example.com");
 
-    const issues = await Effect.runPromise(jira.searchIssues("assignee = currentUser()"));
-    expect(issues.length).toBe(1);
+    const first = await Effect.runPromise(jira.searchWithStatus("assignee = currentUser()"));
+    expect(first.cached).toBe(false);
+    expect(first.issues.length).toBe(1);
+    const issues = first.issues;
     expect(issues[0]?.key).toBe("PROJ-42");
     expect(issues[0]?.url).toBe("https://example.atlassian.net/browse/PROJ-42");
     expect(issues[0]?.description).toContain("Folder move fails with 400");
+
+    const second = await Effect.runPromise(jira.searchWithStatus("assignee = currentUser()"));
+    expect(second.cached).toBe(true);
+    expect(second.issues.length).toBe(1);
+
+    const refreshed = await Effect.runPromise(
+      jira.searchWithStatus("assignee = currentUser()", { refresh: true }),
+    );
+    expect(refreshed.cached).toBe(false);
 
     const layer = makeBotManagerLayer([makeMockClaudeAdapter()], { persistPath: null });
     const { queued, started } = await Effect.runPromise(
