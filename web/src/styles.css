@@ -413,6 +413,35 @@ body {
   border-color: rgba(234, 179, 8, 0.4);
 }
 
+.boss-name-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.boss-name-input {
+  width: 88px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid transparent;
+  outline: none;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 1px 0;
+}
+
+.boss-name-input:focus {
+  border-bottom-color: #fbbf24;
+}
+
 .office-floor {
   flex: 1;
   overflow-y: auto;

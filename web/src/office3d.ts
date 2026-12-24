@@ -12,6 +12,7 @@ interface OfficeController {
     bots: ReadonlyArray<BotRecord>,
     selectedBotId: string | null,
     reviewCounts?: Readonly<Record<string, number>>,
+    bossName?: string,
   ) => void;
   readonly dispose: () => void;
 }
@@ -153,6 +154,338 @@ function createNameplateSprite(bot: BotRecord, reviewCount: number): THREE.Sprit
     2.1,
     0.68,
   );
+}
+
+function createBossNameplateSprite(bossName: string): THREE.Sprite {
+  return createTextSprite(
+    (ctx, w, h) => {
+      makeRoundedRect(ctx, 8, 8, w - 16, h - 16, 20);
+      ctx.fillStyle = "rgba(17, 17, 23, 0.94)";
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = "#fbbf24";
+      ctx.stroke();
+
+      // Little gold crown on the left
+      ctx.fillStyle = "#fbbf24";
+      ctx.beginPath();
+      ctx.moveTo(34, 56);
+      ctx.lineTo(30, 34);
+      ctx.lineTo(42, 45);
+      ctx.lineTo(50, 28);
+      ctx.lineTo(58, 45);
+      ctx.lineTo(70, 34);
+      ctx.lineTo(66, 56);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.font = "800 34px Inter, system-ui, sans-serif";
+      ctx.fillStyle = "#f8fafc";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(bossName, w / 2 + 10, 46);
+
+      makeRoundedRect(ctx, w / 2 - 92, 70, 184, 32, 14);
+      ctx.fillStyle = "#7f1d1d";
+      ctx.fill();
+      ctx.font = "700 20px Inter, system-ui, sans-serif";
+      ctx.fillStyle = "#fde68a";
+      ctx.fillText("BOSS · MANAGER", w / 2, 87);
+    },
+    420,
+    124,
+    2.35,
+    0.7,
+  );
+}
+
+const BOSS_NAME = "TrungDo";
+
+const PAIN_PHRASES: ReadonlyArray<string> = [
+  "ĐAU QUÁ!",
+  "Á ĐAU!",
+  "UI DA!",
+  "ĐAU QUÁ SẾP ƠI!",
+  "TRỜI ƠI ĐAU QUÁ!",
+  "ĐAU MUỐN CHẾT!",
+];
+
+const SCOLD_PHRASES: ReadonlyArray<string> = [
+  "NHANH LÊN!",
+  "LÀM NHANH LÊN!",
+  "NHANH LÊN NÀO!",
+  "CHẬM QUÁ ĐÓ!",
+  "TĂNG TỐC ĐI!",
+  "CODE NHANH LÊN!",
+  "ĐỪNG CÓ LƯỜI!",
+  "DEADLINE TỚI RỒI!",
+];
+
+function createBubbleSprite(
+  text: string,
+  fill: string,
+  stroke: string,
+  textColor: string,
+): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 152;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    // Bubble tail pointing down toward the speaker
+    ctx.beginPath();
+    ctx.moveTo(226, 104);
+    ctx.lineTo(286, 104);
+    ctx.lineTo(256, 146);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+
+    makeRoundedRect(ctx, 10, 8, 492, 100, 28);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+
+    ctx.font = `900 ${text.length > 15 ? 34 : 44}px Inter, system-ui, sans-serif`;
+    ctx.fillStyle = textColor;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, 256, 60);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(2.75, 0.82, 1);
+  sprite.renderOrder = 9;
+  return sprite;
+}
+
+function createScoldBubbleSprite(text: string): THREE.Sprite {
+  return createBubbleSprite(text, "#fff7ed", "#dc2626", "#b91c1c");
+}
+
+function createPainBubbleSprite(text: string): THREE.Sprite {
+  return createBubbleSprite(text, "#fef2f2", "#e11d48", "#9f1239");
+}
+
+function createImpactSprite(): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 220;
+  canvas.height = 220;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.translate(110, 110);
+    ctx.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const radius = i % 2 === 0 ? 100 : 54;
+      const angle = (i / 16) * Math.PI * 2 - Math.PI / 2;
+      ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+    }
+    ctx.closePath();
+    ctx.fillStyle = "#fde047";
+    ctx.fill();
+    ctx.lineWidth = 9;
+    ctx.strokeStyle = "#dc2626";
+    ctx.stroke();
+
+    ctx.font = "900 56px Inter, system-ui, sans-serif";
+    ctx.fillStyle = "#b91c1c";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("BỐP!", 0, 4);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.6, 1.6, 1);
+  sprite.renderOrder = 10;
+  return sprite;
+}
+
+interface ManagerRig {
+  readonly root: THREE.Group;
+  readonly whipArm: THREE.Group;
+  readonly lashOrigin: THREE.Object3D;
+  readonly restLash: THREE.Group;
+}
+
+function buildManagerCharacter(): ManagerRig {
+  const root = new THREE.Group();
+  root.rotation.order = "YXZ";
+
+  const suitMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.55 });
+  const suitDark = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.6 });
+  const shirtMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.6 });
+  const tieMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.55 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.55 });
+  const leatherMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.5 });
+  const goldMat = new THREE.MeshStandardMaterial({
+    color: 0xfbbf24,
+    metalness: 0.55,
+    roughness: 0.35,
+  });
+
+  // Shoes + trousers
+  for (const x of [-0.13, 0.13]) {
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.1, 0.3), suitDark);
+    shoe.position.set(x, 0.05, 0.04);
+    shoe.castShadow = true;
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.66, 0.18), suitDark);
+    leg.position.set(x, 0.43, 0);
+    leg.castShadow = true;
+    root.add(shoe, leg);
+  }
+
+  // Belt + gold buckle
+  const belt = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.08, 0.29), suitDark);
+  belt.position.set(0, 0.78, 0);
+  const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.07, 0.03), goldMat);
+  buckle.position.set(0, 0.78, 0.155);
+  root.add(belt, buckle);
+
+  // Suit torso + white shirt V + red tie + lapels
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.66, 0.32), suitMat);
+  torso.position.set(0, 1.15, 0);
+  torso.castShadow = true;
+  const shirt = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.34, 0.02), shirtMat);
+  shirt.position.set(0, 1.3, 0.165);
+  const tie = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.3, 0.025), tieMat);
+  tie.position.set(0, 1.26, 0.18);
+  const knot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.07, 0.03), tieMat);
+  knot.position.set(0, 1.43, 0.185);
+  root.add(torso, shirt, tie, knot);
+  for (const side of [-1, 1]) {
+    const lapel = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.3, 0.02), suitDark);
+    lapel.position.set(side * 0.11, 1.3, 0.17);
+    lapel.rotation.z = side * 0.28;
+    root.add(lapel);
+  }
+
+  // Neck + stern head
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.08, 0.1, 10), skinMat);
+  neck.position.set(0, 1.53, 0);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 20, 18), skinMat);
+  head.position.set(0, 1.72, 0.02);
+  head.scale.set(0.95, 1.05, 0.95);
+  head.castShadow = true;
+  root.add(neck, head);
+
+  // Slicked-back hair + sideburns + ears
+  const hair = new THREE.Mesh(
+    new THREE.SphereGeometry(0.205, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.55),
+    hairMat,
+  );
+  hair.position.set(0, 1.75, -0.01);
+  hair.rotation.x = -0.25;
+  root.add(hair);
+  for (const side of [-1, 1]) {
+    const sideburn = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.12, 0.1), hairMat);
+    sideburn.position.set(side * 0.185, 1.72, 0.02);
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 10), skinMat);
+    ear.position.set(side * 0.195, 1.7, 0.02);
+    ear.scale.set(0.5, 1, 0.8);
+    root.add(sideburn, ear);
+  }
+
+  // Eyes + angry brows + nose + moustache + frown
+  for (const x of [-0.075, 0.075]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 12), shirtMat);
+    eye.position.set(x, 1.75, 0.175);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.02, 10, 10), hairMat);
+    pupil.position.set(x, 1.745, 0.21);
+    root.add(eye, pupil);
+  }
+  for (const side of [-1, 1]) {
+    const brow = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.028, 0.025), hairMat);
+    brow.position.set(side * 0.075, 1.82, 0.195);
+    brow.rotation.z = -side * 0.45;
+    root.add(brow);
+  }
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 10, 10), skinMat);
+  nose.position.set(0, 1.68, 0.215);
+  const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.022, 0.02), hairMat);
+  mouth.position.set(0, 1.59, 0.198);
+  root.add(nose, mouth);
+  for (const side of [-1, 1]) {
+    const stache = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.03, 0.03), hairMat);
+    stache.position.set(side * 0.045, 1.63, 0.2);
+    stache.rotation.z = side * 0.25;
+    root.add(stache);
+  }
+
+  // Left arm resting at side
+  const leftArm = new THREE.Group();
+  leftArm.position.set(-0.34, 1.42, 0);
+  leftArm.rotation.z = -0.14;
+  const leftSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.5, 0.15), suitMat);
+  leftSleeve.position.set(0, -0.25, 0);
+  leftSleeve.castShadow = true;
+  const leftCuff = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.05, 0.13), shirtMat);
+  leftCuff.position.set(0, -0.48, 0);
+  const leftHand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 10), skinMat);
+  leftHand.position.set(0, -0.54, 0);
+  leftArm.add(leftSleeve, leftCuff, leftHand);
+  root.add(leftArm);
+
+  // Right arm holding the whip (pivots at shoulder)
+  const whipArm = new THREE.Group();
+  whipArm.position.set(0.34, 1.42, 0);
+  whipArm.rotation.z = 0.12;
+  const rightSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.5, 0.15), suitMat);
+  rightSleeve.position.set(0, -0.25, 0);
+  rightSleeve.castShadow = true;
+  const rightCuff = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.05, 0.13), shirtMat);
+  rightCuff.position.set(0, -0.48, 0);
+  const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 10), skinMat);
+  rightHand.position.set(0, -0.54, 0);
+
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.026, 0.36, 10), leatherMat);
+  handle.position.set(0, -0.54, 0.12);
+  handle.rotation.x = 1.25;
+  handle.castShadow = true;
+  const pommel = new THREE.Mesh(new THREE.SphereGeometry(0.034, 10, 10), goldMat);
+  pommel.position.set(0, -0.54, -0.05);
+
+  // Coiled lash resting in hand while idle
+  const restLash = new THREE.Group();
+  for (let i = 0; i < 3; i++) {
+    const coil = new THREE.Mesh(
+      new THREE.TorusGeometry(0.085 - i * 0.012, 0.013, 6, 18),
+      leatherMat,
+    );
+    coil.position.set(0, -0.74 - i * 0.03, 0.14 + i * 0.015);
+    coil.rotation.x = 0.35 + i * 0.18;
+    coil.rotation.y = 0.2;
+    restLash.add(coil);
+  }
+  restLash.position.set(0, 0, 0);
+
+  const lashOrigin = new THREE.Object3D();
+  lashOrigin.position.set(0, -0.54, 0.34);
+
+  whipArm.add(rightSleeve, rightCuff, rightHand, handle, pommel, restLash, lashOrigin);
+  root.add(whipArm);
+
+  return { root, whipArm, lashOrigin, restLash };
 }
 
 function createProjectLabelSprite(project: string, count: number): THREE.Sprite {
@@ -1122,12 +1455,164 @@ function createOffice3D(
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
 
+  // === BOSS: Manager TrungDo patrolling the office with a whip ===
+  const BOSS_POS = new THREE.Vector3(-8.3, 0.07, 5.1);
+  const bossBaseYaw = Math.atan2(-BOSS_POS.x, -0.8 - BOSS_POS.z);
+
+  const bossRug = new THREE.Mesh(
+    new THREE.BoxGeometry(1.9, 0.05, 1.9),
+    new THREE.MeshStandardMaterial({ color: 0x2a1114, roughness: 0.85 }),
+  );
+  bossRug.position.set(BOSS_POS.x, 0.025, BOSS_POS.z);
+  bossRug.receiveShadow = true;
+  const bossRugTrim = new THREE.Mesh(
+    new THREE.BoxGeometry(2.02, 0.025, 2.02),
+    new THREE.MeshBasicMaterial({ color: 0xb91c1c }),
+  );
+  bossRugTrim.position.set(BOSS_POS.x, 0.012, BOSS_POS.z);
+  const bossClickables: THREE.Object3D[] = [bossRug, bossRugTrim];
+  scene.add(bossRugTrim, bossRug);
+
+  const bossRig = buildManagerCharacter();
+  bossRig.root.position.copy(BOSS_POS);
+  bossRig.root.rotation.y = bossBaseYaw;
+  bossRig.root.traverse((obj) => {
+    obj.userData.isBoss = true;
+  });
+  scene.add(bossRig.root);
+
+  let bossNameplate = createBossNameplateSprite(BOSS_NAME);
+  let currentBossName = BOSS_NAME;
+  bossNameplate.position.set(BOSS_POS.x, BOSS_POS.y + 2.5, BOSS_POS.z);
+  bossNameplate.userData.isBoss = true;
+  scene.add(bossNameplate);
+  bossRug.userData.isBoss = true;
+  bossRugTrim.userData.isBoss = true;
+  bossClickables.push(bossRig.root, bossNameplate);
+
+  const effectsGroup = new THREE.Group();
+  scene.add(effectsGroup);
+
+  const lashMesh = new THREE.Mesh(
+    new THREE.BufferGeometry(),
+    new THREE.MeshBasicMaterial({ color: 0xef4444 }),
+  );
+  lashMesh.visible = false;
+  lashMesh.frustumCulled = false;
+  effectsGroup.add(lashMesh);
+
+  const impactSprite = createImpactSprite();
+  impactSprite.visible = false;
+  effectsGroup.add(impactSprite);
+  const impactMat = impactSprite.material as THREE.SpriteMaterial;
+  let impactStartedAt = -10;
+
+  interface ScoldBubble {
+    readonly sprite: THREE.Sprite;
+    readonly baseY: number;
+    readonly expiresAt: number;
+  }
+  const bubbles: ScoldBubble[] = [];
+  const scoldedUntil = new Map<string, number>();
+
+  interface WhipStrike {
+    readonly startedAt: number;
+    readonly targetId: string | null;
+    readonly targetPos: THREE.Vector3;
+    hitDone: boolean;
+  }
+  let strike: WhipStrike | null = null;
+  let nextStrikeAt = 3.2;
+  let lastFrameNow = 0;
+
+  // Boss patrol loop around the office perimeter (kept clear of the desk pods)
+  const BOSS_PATROL_POINTS: ReadonlyArray<readonly [number, number]> = [
+    [-8.3, 5.1],
+    [-4.2, 5.9],
+    [0.4, 6.0],
+    [5.2, 6.0],
+    [10.2, 5.5],
+    [10.9, 1.0],
+    [10.6, -4.3],
+    [5.2, -4.45],
+    [0.0, -4.5],
+    [-5.0, -4.45],
+    [-10.0, -4.0],
+    [-10.35, 0.2],
+    [-10.4, 3.6],
+  ];
+  let bossPatrolIndex = 1;
+  const bossPatrolTarget = new THREE.Vector3(
+    BOSS_PATROL_POINTS[1]![0],
+    BOSS_POS.y,
+    BOSS_PATROL_POINTS[1]![1],
+  );
+  let bossYaw = bossBaseYaw;
+  let bossPauseUntil = 0.8;
+  let bossWalkPhase = 0;
+
+  const pickNextPatrolIndex = (from: number) => {
+    const count = BOSS_PATROL_POINTS.length;
+    const steps = [-2, -1, 1, 2] as const;
+    const step = steps[Math.floor(Math.random() * steps.length)]!;
+    return (from + step + count) % count;
+  };
+  const tmpVec = new THREE.Vector3();
+  const tmpVec2 = new THREE.Vector3();
+  const tmpVec3 = new THREE.Vector3();
+
   const desks = new Map<string, DeskEntry>();
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let downPos = { x: 0, y: 0 };
   let hoveredBotId: string | null = null;
+  let hoveredBoss = false;
   let rafId = 0;
+
+  const spawnBubble = (
+    sprite: THREE.Sprite,
+    basePos: THREE.Vector3,
+    heightOffset: number,
+    effectTime: number,
+  ) => {
+    const baseY = basePos.y + heightOffset;
+    sprite.position.set(basePos.x, baseY, basePos.z);
+    effectsGroup.add(sprite);
+    bubbles.push({ sprite, baseY, expiresAt: effectTime + 1.8 });
+  };
+
+  const spawnWhipEffect = (fxPos: THREE.Vector3, effectTime: number, hitVictim: boolean) => {
+    // Boss shouts from wherever he's standing
+    const scold = SCOLD_PHRASES[Math.floor(Math.random() * SCOLD_PHRASES.length)]!;
+    spawnBubble(createScoldBubbleSprite(scold), bossRig.root.position, 3.35, effectTime);
+
+    // Victim yelps in pain above their desk
+    if (hitVictim) {
+      const pain = PAIN_PHRASES[Math.floor(Math.random() * PAIN_PHRASES.length)]!;
+      spawnBubble(createPainBubbleSprite(pain), fxPos, 2.55, effectTime);
+    }
+
+    impactSprite.position.set(fxPos.x, fxPos.y + 1.25, fxPos.z + 0.2);
+    impactSprite.visible = true;
+    impactMat.opacity = 1;
+    impactStartedAt = effectTime;
+  };
+
+  const startStrikeAt = (startedAt: number) => {
+    const running = Array.from(desks.values()).filter((e) => e.status === "running");
+    if (running.length > 0) {
+      const target = running[Math.floor(Math.random() * running.length)]!;
+      const targetPos = target.root.getWorldPosition(new THREE.Vector3());
+      strike = { startedAt, targetId: target.botId, targetPos, hitDone: false };
+      return;
+    }
+    // Nobody is running: crack the whip in front of the boss anyway
+    const yaw = bossRig.root.rotation.y;
+    const dir = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    const targetPos = bossRig.root.position.clone().addScaledVector(dir, 2.4);
+    targetPos.y = BOSS_POS.y;
+    strike = { startedAt, targetId: null, targetPos, hitDone: false };
+  };
 
   const disposeGroup = (group: THREE.Group) => {
     group.traverse((obj) => {
@@ -1149,7 +1634,29 @@ function createOffice3D(
     bots: ReadonlyArray<BotRecord>,
     selectedBotId: string | null,
     reviewCounts: Readonly<Record<string, number>> = {},
+    bossName?: string,
   ) => {
+    if (bossName !== undefined) {
+      const clean = bossName.trim() || BOSS_NAME;
+      if (clean !== currentBossName) {
+        currentBossName = clean;
+        const oldIndex = bossClickables.indexOf(bossNameplate);
+        if (oldIndex >= 0) bossClickables.splice(oldIndex, 1);
+        scene.remove(bossNameplate);
+        bossNameplate.material.map?.dispose();
+        bossNameplate.material.dispose();
+        bossNameplate = createBossNameplateSprite(clean);
+        bossNameplate.position.set(
+          bossRig.root.position.x,
+          bossRig.root.position.y + 2.5,
+          bossRig.root.position.z,
+        );
+        bossNameplate.userData.isBoss = true;
+        bossClickables.push(bossNameplate);
+        scene.add(bossNameplate);
+      }
+    }
+
     disposeGroup(worldGroup);
     worldGroup.clear();
     desks.clear();
@@ -1261,15 +1768,19 @@ function createOffice3D(
     }
   };
 
-  const hitTestBot = (clientX: number, clientY: number): string | null => {
+  const hitTestAt = (
+    clientX: number,
+    clientY: number,
+  ): { readonly kind: "bot"; readonly botId: string } | { readonly kind: "boss" } | null => {
     const rect = renderer.domElement.getBoundingClientRect();
     pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointer, camera);
-    const hits = raycaster.intersectObjects(worldGroup.children, true);
+    const hits = raycaster.intersectObjects([worldGroup, ...bossClickables], true);
     for (const hit of hits) {
+      if (hit.object.userData?.isBoss === true) return { kind: "boss" };
       const botId = hit.object.userData?.botId;
-      if (typeof botId === "string") return botId;
+      if (typeof botId === "string") return { kind: "bot", botId };
     }
     return null;
   };
@@ -1279,13 +1790,16 @@ function createOffice3D(
   };
 
   const onPointerMove = (ev: PointerEvent) => {
-    const hitId = hitTestBot(ev.clientX, ev.clientY);
-    if (hitId !== hoveredBotId) {
+    const hit = hitTestAt(ev.clientX, ev.clientY);
+    const hitId = hit?.kind === "bot" ? hit.botId : null;
+    const bossHover = hit?.kind === "boss";
+    if (hitId !== hoveredBotId || bossHover !== hoveredBoss) {
       hoveredBotId = hitId;
+      hoveredBoss = bossHover;
       for (const entry of desks.values()) {
         entry.hovered = entry.botId === hitId;
       }
-      container.style.cursor = hitId ? "pointer" : "grab";
+      container.style.cursor = hitId || bossHover ? "pointer" : "grab";
     }
   };
 
@@ -1293,12 +1807,15 @@ function createOffice3D(
     const dx = ev.clientX - downPos.x;
     const dy = ev.clientY - downPos.y;
     if (dx * dx + dy * dy > 36) return;
-    const hitId = hitTestBot(ev.clientX, ev.clientY);
-    if (hitId) {
-      const entry = desks.get(hitId);
-      if (entry) entry.bounce = 1;
-      onSelectBot(hitId);
+    const hit = hitTestAt(ev.clientX, ev.clientY);
+    if (!hit) return;
+    if (hit.kind === "boss") {
+      startStrikeAt(performance.now() / 1000);
+      return;
     }
+    const entry = desks.get(hit.botId);
+    if (entry) entry.bounce = 1;
+    onSelectBot(hit.botId);
   };
 
   renderer.domElement.addEventListener("pointerdown", onPointerDown);
@@ -1317,6 +1834,168 @@ function createOffice3D(
   const animate = (now: number) => {
     rafId = requestAnimationFrame(animate);
     const t = now * 0.001;
+    const frameDt =
+      lastFrameNow === 0 ? 0.016 : Math.min(0.06, Math.max(0.001, (now - lastFrameNow) / 1000));
+    lastFrameNow = now;
+
+    // === Boss manager: occasionally whips a running bot and scolds them ===
+    for (const [id, until] of scoldedUntil) {
+      if (t >= until) scoldedUntil.delete(id);
+    }
+
+    if (!strike && t >= nextStrikeAt) {
+      const running = Array.from(desks.values()).some((e) => e.status === "running");
+      if (!running) {
+        nextStrikeAt = t + 1.2;
+      } else {
+        startStrikeAt(t);
+      }
+    }
+
+    // Boss wanders the office on patrol when he isn't whipping anyone
+    let walking = false;
+    if (!strike) {
+      if (t >= bossPauseUntil) {
+        const dx = bossPatrolTarget.x - bossRig.root.position.x;
+        const dz = bossPatrolTarget.z - bossRig.root.position.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.12) {
+          bossPatrolIndex = pickNextPatrolIndex(bossPatrolIndex);
+          const next = BOSS_PATROL_POINTS[bossPatrolIndex]!;
+          bossPatrolTarget.set(next[0], BOSS_POS.y, next[1]);
+          bossPauseUntil = t + 0.45 + Math.random() * 1.6;
+        } else {
+          const step = Math.min(dist, 1.7 * frameDt);
+          bossRig.root.position.x += (dx / dist) * step;
+          bossRig.root.position.z += (dz / dist) * step;
+          bossYaw = Math.atan2(dx, dz);
+          bossWalkPhase += frameDt * 9.5;
+          walking = true;
+        }
+      }
+    }
+    bossRig.root.position.y =
+      BOSS_POS.y + (walking ? Math.abs(Math.sin(bossWalkPhase)) * 0.045 : 0);
+
+    const REST_ARM_X = 0.08;
+    let armX = REST_ARM_X + Math.sin(t * 1.6) * 0.045;
+    let leanX = Math.sin(t * 1.6) * 0.012;
+    if (walking) {
+      armX += Math.sin(bossWalkPhase * 2) * 0.14;
+      leanX += 0.03;
+    }
+    let lashT = -1;
+    let desiredYaw = bossYaw;
+
+    if (strike) {
+      const dt = t - strike.startedAt;
+      desiredYaw = Math.atan2(
+        strike.targetPos.x - bossRig.root.position.x,
+        strike.targetPos.z - bossRig.root.position.z,
+      );
+      if (dt < 0.26) {
+        const k = dt / 0.26;
+        const ease = 1 - (1 - k) * (1 - k);
+        armX = REST_ARM_X + (2.35 - REST_ARM_X) * ease;
+        leanX = -0.1 * ease;
+      } else if (dt < 0.4) {
+        const k = (dt - 0.26) / 0.14;
+        armX = 2.35 + (-1.2 - 2.35) * k;
+        leanX = -0.1 + 0.22 * k;
+        lashT = k;
+      } else if (dt < 0.56) {
+        armX = -1.2;
+        leanX = 0.12;
+        lashT = 1 - (dt - 0.4) / 0.16;
+      } else if (dt < 1.0) {
+        const k = (dt - 0.56) / 0.44;
+        const ease = k * k * (3 - 2 * k);
+        armX = -1.2 + (REST_ARM_X + 1.2) * ease;
+        leanX = 0.12 * (1 - ease);
+      } else {
+        strike = null;
+        nextStrikeAt = t + 3.4 + Math.random() * 4.2;
+      }
+
+      if (strike && !strike.hitDone && dt >= 0.4) {
+        strike.hitDone = true;
+        const entry = strike.targetId ? desks.get(strike.targetId) : undefined;
+        if (entry && entry.status === "running") {
+          const hitPos = entry.root.getWorldPosition(new THREE.Vector3());
+          entry.bounce = 1;
+          scoldedUntil.set(entry.botId, t + 3.4);
+          spawnWhipEffect(hitPos, t, true);
+        } else if (strike.targetId === null) {
+          spawnWhipEffect(strike.targetPos, t, false);
+        }
+      }
+    }
+
+    bossRig.whipArm.rotation.x = armX;
+    bossRig.root.rotation.x = leanX;
+    bossRig.root.rotation.z = walking ? Math.sin(bossWalkPhase) * 0.03 : 0;
+    const yawDiff = Math.atan2(
+      Math.sin(desiredYaw - bossRig.root.rotation.y),
+      Math.cos(desiredYaw - bossRig.root.rotation.y),
+    );
+    bossRig.root.rotation.y += yawDiff * Math.min(1, frameDt * 12);
+    bossNameplate.position.set(
+      bossRig.root.position.x,
+      bossRig.root.position.y + 2.5,
+      bossRig.root.position.z,
+    );
+
+    if (strike && lashT >= 0 && lashT <= 1) {
+      const entry = strike.targetId ? desks.get(strike.targetId) : undefined;
+      const basePoint = entry
+        ? entry.root.getWorldPosition(tmpVec2)
+        : tmpVec2.copy(strike.targetPos);
+      const targetTip = tmpVec3.copy(basePoint);
+      targetTip.y += 1.2;
+      const origin = bossRig.lashOrigin.getWorldPosition(tmpVec).clone();
+      const currentTip = origin.clone().lerp(targetTip, lashT);
+      const control = origin.clone().lerp(currentTip, 0.5);
+      control.y += 1.1 + 0.5 * lashT;
+      const curve = new THREE.QuadraticBezierCurve3(origin, control, currentTip);
+      lashMesh.geometry.dispose();
+      lashMesh.geometry = new THREE.TubeGeometry(curve, 24, 0.028, 6, false);
+      lashMesh.visible = true;
+      bossRig.restLash.visible = false;
+    } else {
+      lashMesh.visible = false;
+      bossRig.restLash.visible = true;
+    }
+
+    if (impactSprite.visible) {
+      const impactAge = t - impactStartedAt;
+      if (impactAge >= 0.42) {
+        impactSprite.visible = false;
+      } else {
+        const k = Math.max(0, impactAge) / 0.42;
+        const pop = 0.65 + Math.sin(Math.min(1, k * 1.6) * Math.PI * 0.5) * 0.75;
+        impactSprite.scale.set(1.6 * pop, 1.6 * pop, 1);
+        impactMat.opacity = 1 - k * k;
+        impactMat.rotation = (k - 0.5) * 0.35;
+      }
+    }
+
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const bubble = bubbles[i]!;
+      const remain = bubble.expiresAt - t;
+      if (remain <= 0) {
+        effectsGroup.remove(bubble.sprite);
+        bubble.sprite.material.map?.dispose();
+        bubble.sprite.material.dispose();
+        bubbles.splice(i, 1);
+        continue;
+      }
+      const age = 1.8 - remain;
+      const pop = Math.min(1, age / 0.12);
+      const scale = 0.82 + 0.18 * pop;
+      bubble.sprite.scale.set(2.75 * scale, 0.82 * scale, 1);
+      bubble.sprite.material.opacity = Math.min(1, remain / 0.25);
+      bubble.sprite.position.y = bubble.baseY + age * 0.18;
+    }
 
     studio.rackLeds.forEach((mat, i) => {
       const on = Math.sin(t * (2.5 + i * 0.7) + i) > -0.2;
@@ -1338,14 +2017,23 @@ function createOffice3D(
       }
       const bounceOffset = Math.sin(entry.bounce * Math.PI) * 0.16;
 
+      const scoldUntil = scoldedUntil.get(entry.botId) ?? 0;
+      const isScolded = entry.status === "running" && t < scoldUntil;
+
       if (entry.status === "running") {
-        entry.character.position.y = 0.54 + Math.sin(p * 10) * 0.025 + bounceOffset;
-        entry.leftArm.rotation.x = Math.PI / 2.6 + Math.sin(p * 18) * 0.22;
-        entry.rightArm.rotation.x = Math.PI / 2.6 + Math.cos(p * 18) * 0.22;
-        entry.screenMat.emissiveIntensity = 0.8 + Math.sin(p * 8) * 0.25;
+        const armSpeed = isScolded ? 30 : 18;
+        const armAmp = isScolded ? 0.44 : 0.22;
+        entry.character.position.y =
+          0.54 + Math.sin(p * (isScolded ? 16 : 10)) * (isScolded ? 0.045 : 0.025) + bounceOffset;
+        entry.character.rotation.z = isScolded ? Math.sin(p * 46) * 0.03 : 0;
+        entry.leftArm.rotation.x = Math.PI / 2.6 + Math.sin(p * armSpeed) * armAmp;
+        entry.rightArm.rotation.x = Math.PI / 2.6 + Math.cos(p * armSpeed) * armAmp;
+        entry.screenMat.emissiveIntensity =
+          (isScolded ? 1.25 : 0.8) + Math.sin(p * (isScolded ? 22 : 8)) * 0.25;
         entry.ringMat.opacity = 0.65 + Math.sin(p * 5) * 0.25;
       } else if (entry.status === "waiting_approval") {
         entry.character.position.y = 0.54 + Math.sin(p * 4) * 0.02 + bounceOffset;
+        entry.character.rotation.z = 0;
         entry.ringMat.opacity = 0.55 + Math.sin(p * 6) * 0.35;
       } else if (entry.status === "error") {
         entry.character.position.y = 0.54 + bounceOffset;
@@ -1385,6 +2073,19 @@ function createOffice3D(
       renderer.domElement.removeEventListener("pointermove", onPointerMove);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       controls.dispose();
+      for (const bubble of bubbles) {
+        effectsGroup.remove(bubble.sprite);
+        bubble.sprite.material.map?.dispose();
+        bubble.sprite.material.dispose();
+      }
+      bubbles.length = 0;
+      lashMesh.geometry.dispose();
+      (lashMesh.material as THREE.Material).dispose();
+      impactMat.map?.dispose();
+      impactMat.dispose();
+      disposeGroup(bossRig.root);
+      bossNameplate.material.map?.dispose();
+      bossNameplate.material.dispose();
       disposeGroup(worldGroup);
       renderer.dispose();
       renderer.domElement.remove();
@@ -1399,6 +2100,7 @@ export const Office3DMount = Mount.makeStream(
       bots: Schema.Any,
       selectedBotId: Schema.NullOr(Schema.String),
       reviewCounts: Schema.Any,
+      bossName: Schema.String,
     },
   },
   (container: HTMLElement, initialArgs, changes) =>
@@ -1417,6 +2119,7 @@ export const Office3DMount = Mount.makeStream(
           initialArgs.bots as ReadonlyArray<BotRecord>,
           initialArgs.selectedBotId,
           (initialArgs.reviewCounts as Readonly<Record<string, number>> | undefined) ?? {},
+          initialArgs.bossName,
         );
 
         yield* Stream.runForEach(changes, (next) =>
@@ -1425,6 +2128,7 @@ export const Office3DMount = Mount.makeStream(
               next.bots as ReadonlyArray<BotRecord>,
               next.selectedBotId,
               (next.reviewCounts as Readonly<Record<string, number>> | undefined) ?? {},
+              next.bossName,
             );
           }),
         ).pipe(Effect.forkScoped);

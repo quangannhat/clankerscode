@@ -24,11 +24,13 @@ import {
   importClaudeSessionApi,
   listClaudeSessionsApi,
   loadAppMode,
+  loadBossName,
   resetBotApi,
   resolveApprovalApi,
   reviewTaskApi,
   runTaskApi,
   saveAppMode,
+  saveBossName,
   searchJiraIssuesApi,
   sendMessageApi,
   stopBotApi,
@@ -330,6 +332,7 @@ export const CommandsLayer = Layer.mergeAll(
 
 interface AppModel {
   readonly appMode: "minimum" | "office";
+  readonly bossName: string;
   readonly bots: ReadonlyArray<BotRecord>;
   readonly tasks: ReadonlyArray<TaskRecord>;
   readonly harnesses: ReadonlyArray<HarnessStatus>;
@@ -380,6 +383,7 @@ const Msg = UiSchema.TaggedEnum({
   OpenHelpModal: {},
   CloseHelpModal: {},
   SetAppMode: { mode: Schema.Literals(["minimum", "office"]) },
+  SetBossName: { name: Schema.String },
   SetViewMode: { mode: Schema.Literals(["tasks", "chat", "office"]) },
   SetOfficeMode: { mode: Schema.Literals(["3d", "2d"]) },
   SetTaskFilter: { filter: Schema.Literals(["needs_review", "running", "all", "done"]) },
@@ -512,6 +516,7 @@ export const App = Html.component({
     const initialAppMode = loadAppMode();
     return $.set({
       appMode: initialAppMode,
+      bossName: loadBossName(),
       bots: [],
       tasks: [],
       harnesses: [],
@@ -860,6 +865,10 @@ export const App = Html.component({
                 : $.model.viewMode,
           drawerOpen: mode === "minimum" ? false : $.model.drawerOpen,
         });
+      },
+      SetBossName: ({ name }) => {
+        saveBossName(name);
+        return $.set({ ...$.model, bossName: name });
       },
       SetViewMode: ({ mode }) => $.set({ ...$.model, viewMode: mode }),
       SetOfficeMode: ({ mode }) => $.set({ ...$.model, officeMode: mode }),
@@ -1679,6 +1688,18 @@ export const App = Html.component({
                               .children(`${approvalCount} Needs Sign-off`)
                           : null,
                         h.span.class("stat-chip").children(`${idleCount} Idle`),
+                        h.div
+                          .class("boss-name-field")
+                          .attr("title", "Rename the boss")
+                          .children(
+                            h.span("Boss"),
+                            h.input
+                              .class("boss-name-input")
+                              .attr("placeholder", "TrungDo")
+                              .attr("maxlength", "20")
+                              .prop("value", model.bossName)
+                              .on("input", (ev) => Msg.SetBossName({ name: ev.value })),
+                          ),
                         h.div.class("mode-toggle").children(
                           h.button
                             .class("mode-toggle-btn", model.officeMode === "3d" && "active")
@@ -1706,12 +1727,13 @@ export const App = Html.component({
                               bots: visibleBots,
                               selectedBotId: model.drawerOpen ? model.selectedBotId : null,
                               reviewCounts: reviewCountsByBot,
+                              bossName: model.bossName,
                             }).pipe(Mount.map((botId) => Msg.SelectBot({ botId }))),
                           ),
                           h.div
                             .class("office-3d-hint")
                             .children(
-                              "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat",
+                              "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat · Click the boss or his nameplate to whip",
                             ),
                         )
                       : h.div.class("office-floor").children(
