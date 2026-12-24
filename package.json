@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev:server": "bun --watch src/server/main.ts",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "check": "effect-tsgo vp check",
