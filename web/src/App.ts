@@ -1711,7 +1711,7 @@ export const App = Html.component({
                           h.div
                             .class("office-3d-hint")
                             .children(
-                              "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat",
+                              "Drag to orbit · Right-drag to pan · Scroll to zoom · Click any bot to chat · Click the boss to whip",
                             ),
                         )
                       : h.div.class("office-floor").children(

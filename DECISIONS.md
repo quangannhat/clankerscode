@@ -79,3 +79,8 @@ This file logs the deliberate engineering decisions made for the web-first Orca-
 
 - **Decision:** Add a global `keyboardStream()` Effect `Subscription` implementing modal Vim keybindings (`NORMAL`, `INSERT`, and `PENDING_G` for `gg`/`gi`/`gc`/`go` chords), a Neovim-style bottom statusline, and a `?` keybinding reference modal.
 - **Why:** Lets keyboard-centric users navigate tasks/bots (`j`/`k`/`gg`/`G`), switch views (`gi`/`gc`/`go`), toggle global mode (`m`), mark tasks done (`x`), focus search (`/`), and jump straight into chat (`i` → `Escape`) without touching the mouse.
+
+### 16. Whip-Cracking Boss Manager in 3D Office (`web/src/office3d.ts`)
+
+- **Decision:** Add a standing suit-and-tie boss character (`BOSS_NAME = "TrungDo"`, gold-bordered nameplate) on a red dais in the 3D office holding a coiled whip. Every ~3.5–7.5s while any bot is `running`, he turns to a random running bot, winds up, cracks a red whip lash arc onto their desk (`BỐP!` impact sprite), and shouts a Vietnamese scold bubble (`LÀM NHANH LÊN!`, `TĂNG TỐC ĐI!`, …); the scolded bot jolts and types with visibly faster/trembling arm animation for ~3.4s. Clicking the boss triggers an immediate whip strike (or an air crack + shout if no bot is running).
+- **Why:** Adds playful manager pressure and legibility to the 3D office without affecting real orchestration state, and keeps scold timers/effects outside the rebuilt `worldGroup` so they survive high-frequency SSE re-syncs during streaming.
