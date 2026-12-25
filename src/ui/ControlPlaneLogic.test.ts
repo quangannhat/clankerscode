@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
@@ -22,15 +22,24 @@ import {
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
+  LocalTaskSource,
+  UserActor,
+  WorkTask,
+  WorkTaskCreatedActivity,
+  WorkTaskDispatchedActivity,
+  WorkTaskId,
+  WorkTaskUpdated,
 } from "../orchestrator/schema.ts";
 import {
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
+  CreateWorkTask,
   DelegateTask,
   LoadSnapshot,
   RegisterBot,
   RegisterProject,
+  DispatchWorkTask,
   ResolveApproval,
 } from "./ControlPlaneLogic.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
@@ -38,6 +47,7 @@ import { OrchestratorClient } from "./OrchestratorClient.ts";
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
 const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
+const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
@@ -79,6 +89,7 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            workTasks: [],
             tasks: [],
           }),
         );
@@ -129,6 +140,7 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            workTasks: [],
             tasks: [],
           }),
         );
@@ -165,6 +177,7 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            workTasks: [],
             tasks: [],
           }),
         );
@@ -214,11 +227,12 @@ describe("ControlPlaneLogic", () => {
         s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" })).send(
           ControlPlaneMessage.OpenedTask({ taskId }),
         );
-        expect(s.model.sidebarTab).toBe("tasks");
-        expect(s.model.selectedTaskId).toBe(taskId);
+        // Runs belong to a bot's session, so opening one leaves the Tasks tab
+        expect(s.model.sidebarTab).toBe("sessions");
+        expect(s.model.drawer._tag).toBe("RunDetail");
 
-        s.send(ControlPlaneMessage.ClosedTask());
-        expect(s.model.selectedTaskId).toBeNull();
+        s.send(ControlPlaneMessage.ClosedDrawer());
+        expect(s.model.drawer._tag).toBe("Closed");
 
         // Invalid project form shows validation error
         s.send(ControlPlaneMessage.ToggledNewProjectForm()).send(
@@ -246,8 +260,22 @@ describe("ControlPlaneLogic", () => {
         expect(s.model.error).toContain("Invalid bot configuration");
         expect(s.pending).toHaveLength(0);
 
-        s.send(ControlPlaneMessage.ChangedNewBotField({ field: "name", value: "@reviewer" }))
-          .send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
+        // Applying a role preset fills default name, mode, and instructions
+        s.send(ControlPlaneMessage.AppliedBotRolePreset({ presetId: "reviewer" }));
+        expect(s.model.newBotForm._tag).toBe("Open");
+        if (s.model.newBotForm._tag === "Open") {
+          expect(s.model.newBotForm.name).toBe("@reviewer");
+          expect(s.model.newBotForm.mode).toBe("plan");
+          expect(s.model.newBotForm.systemPrompt).toContain("read-only");
+        }
+
+        s.send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
+          .send(
+            ControlPlaneMessage.ChangedNewBotField({
+              field: "systemPrompt",
+              value: "Review Effect v4 code strictly.",
+            }),
+          )
           .send(ControlPlaneMessage.SubmittedNewBot())
           .expectExact(RegisterBot);
 
@@ -255,11 +283,127 @@ describe("ControlPlaneLogic", () => {
         expect(registered.name).toBe("@reviewer");
         expect(registered.projectId).toBe(newProj.id);
         expect(String(registered.id)).toBe(`${newProj.id}-reviewer`);
+        expect(registered.systemPrompt).toBe("Review Effect v4 code strictly.");
         expect(registered.target._tag).toBe("Gemini");
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: registered }));
         expect(s.model.bots).toHaveLength(2);
         expect(s.model.newBotForm._tag).toBe("Closed");
         expect(s.model.selectedBotId).toBe(registered.id);
+
+        // Create independent WorkTask under newProj
+        s.send(ControlPlaneMessage.OpenedNewWorkTaskForm({ projectId: newProj.id }))
+          .send(ControlPlaneMessage.ChangedNewWorkTaskField({ field: "title", value: "Jira sync" }))
+          .send(
+            ControlPlaneMessage.ChangedNewWorkTaskField({
+              field: "description",
+              value: "Import issues from Jira",
+            }),
+          )
+          .send(ControlPlaneMessage.SubmittedNewWorkTask())
+          .expectExact(CreateWorkTask);
+
+        const createdWorkTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-1"),
+          projectId: newProj.id,
+          title: "Jira sync",
+          description: "Import issues from Jira",
+          status: "todo",
+          source: LocalTaskSource.make({}),
+          details: "",
+          activity: [WorkTaskCreatedActivity.make({ at: 1000, actor: UserActor.make({}) })],
+          updatedAt: 1000,
+        });
+        expect(s.pending[0]?.command.args).toMatchObject({ delegateTo: null });
+        s.resolve(
+          CreateWorkTask,
+          ControlPlaneMessage.WorkTaskCreated({ workTask: createdWorkTask, delegateTo: null }),
+        );
+        expect(s.model.workTasks).toHaveLength(1);
+        expect(s.model.drawer._tag).toBe("WorkTaskDetail");
+
+        // Delegating without picking a bot is rejected locally
+        s.send(ControlPlaneMessage.SubmittedDelegate({ workTaskId: createdWorkTask.id }));
+        expect(s.model.error).toBe("Pick a bot to delegate this task to.");
+
+        s.send(ControlPlaneMessage.ChangedDelegateDraft({ field: "botId", value: registered.id }))
+          .send(ControlPlaneMessage.ChangedDelegateDraft({ field: "note", value: "  be brief " }))
+          .send(ControlPlaneMessage.SubmittedDelegate({ workTaskId: createdWorkTask.id }))
+          .expectExact(DispatchWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { workTaskId: createdWorkTask.id, botId: registered.id, note: "be brief" },
+        });
+
+        const runId = decodeTaskId("task-7");
+        s.resolve(
+          DispatchWorkTask,
+          ControlPlaneMessage.WorkTaskDispatched({
+            workTask: WorkTask.make({
+              ...createdWorkTask,
+              status: "in_progress",
+              assignedBotId: registered.id,
+              activity: [
+                ...createdWorkTask.activity,
+                WorkTaskDispatchedActivity.make({
+                  at: 2000,
+                  actor: UserActor.make({}),
+                  botId: registered.id,
+                  runId,
+                }),
+              ],
+              updatedAt: 2000,
+            }),
+            taskId: runId,
+          }),
+        );
+        expect(s.model.workTasks[0]?.status).toBe("in_progress");
+        expect(s.model.workTasks[0]?.assignedBotId).toBe(registered.id);
+        expect(s.model.delegateDraft).toEqual({ botId: "", note: "" });
+
+        // Opening the run from the task's activity jumps to the Sessions tab
+        s.send(ControlPlaneMessage.OpenedTask({ taskId: runId }));
+        expect(s.model.sidebarTab).toBe("sessions");
+        expect(s.model.drawer._tag).toBe("RunDetail");
+
+        // A late, older copy of the task (e.g. an RPC reply after newer SSE) never wins
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: WorkTaskUpdated.make({ workTask: createdWorkTask }),
+          }),
+        );
+        expect(s.model.workTasks[0]?.status).toBe("in_progress");
+
+        // "+ Task" with a bot creates first, then dispatches as its own step
+        s.send(ControlPlaneMessage.OpenedNewWorkTaskForm({ projectId: newProj.id }))
+          .send(ControlPlaneMessage.ChangedNewWorkTaskField({ field: "title", value: "Review" }))
+          .send(
+            ControlPlaneMessage.ChangedNewWorkTaskField({
+              field: "delegateToBotId",
+              value: registered.id,
+            }),
+          )
+          .send(ControlPlaneMessage.SubmittedNewWorkTask())
+          .expectExact(CreateWorkTask);
+        expect(s.pending[0]?.command.args).toMatchObject({ delegateTo: registered.id });
+        const second = WorkTask.make({
+          ...createdWorkTask,
+          id: decodeWorkTaskId("wt-2"),
+          title: "Review",
+          status: "todo",
+          activity: [WorkTaskCreatedActivity.make({ at: 3000, actor: UserActor.make({}) })],
+          updatedAt: 3000,
+        });
+        s.resolve(
+          CreateWorkTask,
+          ControlPlaneMessage.WorkTaskCreated({ workTask: second, delegateTo: registered.id }),
+        ).expectExact(DispatchWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { workTaskId: second.id, botId: registered.id },
+        });
+        // A failed dispatch keeps the created task and the closed form: no duplicate on retry
+        s.resolve(DispatchWorkTask, ControlPlaneMessage.CommandFailed({ message: "Bot is busy" }));
+        expect(s.model.workTasks).toHaveLength(2);
+        expect(s.model.newWorkTaskForm._tag).toBe("Closed");
+        expect(s.model.error).toBe("Bot is busy");
       }).pipe(Effect.scoped),
     );
   });

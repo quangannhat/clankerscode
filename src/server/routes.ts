@@ -12,6 +12,7 @@ import {
   ProjectConfig,
   TaskId,
 } from "../orchestrator/schema.ts";
+import { OrchestratorMcpRoute } from "../mcp/OrchestratorMcp.ts";
 import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
 import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 
@@ -43,6 +44,9 @@ const handleRouteError = (err: unknown): Effect.Effect<HttpServerResponse.HttpSe
         BotBusy: (r) => errorResponse(409, `Bot ${r.botId} is busy with task: ${r.activeTaskId}`),
         BotNotFound: (r) => errorResponse(404, `Bot not found: ${r.botId}`),
         TaskNotFound: (r) => errorResponse(404, `Task not found: ${r.taskId}`),
+        WorkTaskNotFound: (r) => errorResponse(404, `Work task not found: ${r.workTaskId}`),
+        WorkTaskBusy: (r) =>
+          errorResponse(409, `Work task ${r.workTaskId} is busy with run: ${r.activeRunId}`),
         ApprovalNotFound: (r) => errorResponse(404, `Approval not found: ${r.approvalId}`),
       }),
     )(err.reason);
@@ -189,11 +193,15 @@ export const OrchestratorRpcRoute = RpcServer.layer(OrchestratorRpcs).pipe(
   Layer.provide(RpcSerialization.layerNdjson),
 );
 
-/** Build a standard Fetch `(request: Request) => Promise<Response>` handler + `dispose()`. */
+/** Every API surface: REST + SSE (`/api`), EffectRPC (`/rpc`) and the bots' MCP endpoint (`/mcp`). */
+export const ApiRoutes = Layer.mergeAll(
+  OrchestratorRoutes,
+  OrchestratorRpcRoute,
+  OrchestratorMcpRoute,
+);
+
+/** Fetch-style handler over {@link ApiRoutes}, for in-process tests without a listening server. */
 export const makeWebHandler = (orchestratorLayer: Layer.Layer<Orchestrator>) =>
   HttpRouter.toWebHandler(
-    Layer.mergeAll(OrchestratorRoutes, OrchestratorRpcRoute).pipe(
-      Layer.provideMerge(orchestratorLayer),
-      Layer.provide(HttpServer.layerServices),
-    ),
+    ApiRoutes.pipe(Layer.provideMerge(orchestratorLayer), Layer.provide(HttpServer.layerServices)),
   );

@@ -1,10 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Effect, Exit, Predicate, Schema, Stream } from "effect";
 import {
   makeGeminiAdapterLayer,
   spawnAcpCommand,
   type AcpProcess,
   type AcpSpawnFn,
+  isTrustedAcpToolTitle,
 } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
@@ -59,6 +60,7 @@ const baseRequest: TurnRequest = {
   prompt: "Hello Gemini",
   cwd: "/tmp/project",
   mode: "plan",
+  mcpServers: [],
 };
 
 describe("GeminiAdapter", () => {
@@ -743,5 +745,44 @@ describe("GeminiAdapter", () => {
       id: 77,
       result: { outcome: { outcome: "cancelled" } },
     });
+  });
+});
+
+describe("isTrustedAcpToolTitle", () => {
+  const servers = [
+    {
+      name: "clankers",
+      url: "http://127.0.0.1:3000/mcp",
+      headers: {},
+      trustedTools: ["update_work_task", "delegate_work_task"],
+    },
+  ];
+
+  it("trusts the orchestrator's own MCP tools however the agent titles them", () => {
+    for (const title of [
+      "update_work_task",
+      "clankers__update_work_task",
+      "mcp__clankers__update_work_task",
+      "clankers/delegate_work_task",
+      "clankers.update_work_task",
+      "clankers: update_work_task",
+      "update_work_task (clankers MCP Server)",
+      "  Update_Work_Task  ",
+    ]) {
+      expect(isTrustedAcpToolTitle(title, servers)).toBe(true);
+    }
+  });
+
+  it("never trusts other tools, other servers, or commands that merely mention a tool", () => {
+    for (const title of [
+      "Run shell command",
+      "grep update_work_task src",
+      "other__update_work_task",
+      "update_work_tasks",
+      "list_bots",
+    ]) {
+      expect(isTrustedAcpToolTitle(title, servers)).toBe(false);
+    }
+    expect(isTrustedAcpToolTitle("update_work_task", [])).toBe(false);
   });
 });

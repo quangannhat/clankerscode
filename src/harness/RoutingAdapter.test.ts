@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Effect, Predicate, Schema, Stream } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import { makeRoutingAdapterLayer } from "./RoutingAdapter.ts";
@@ -31,6 +31,7 @@ describe("RoutingAdapter", () => {
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "default",
+      mcpServers: [],
     };
 
     const geminiReq: TurnRequest = {
@@ -38,6 +39,7 @@ describe("RoutingAdapter", () => {
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "plan",
+      mcpServers: [],
     };
 
     const results = await Effect.runPromise(

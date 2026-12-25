@@ -3,7 +3,7 @@ import type {
   PermissionResult,
   SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Deferred, Effect, Exit, Fiber, Predicate, Schema, Stream } from "effect";
 import {
   makeClaudeAdapterLayer,
@@ -63,6 +63,7 @@ const baseRequest: TurnRequest = {
   prompt: "Hello Claude",
   cwd: "/tmp/project",
   mode: "plan",
+  mcpServers: [],
 };
 
 describe("ClaudeAdapter", () => {
@@ -447,5 +448,77 @@ describe("ClaudeAdapter", () => {
     );
 
     expect(cancelResult).toEqual({ behavior: "deny", message: "Turn cancelled" });
+  });
+
+  it("attaches MCP servers over HTTP and auto-allows their trusted tools, even in plan mode", async () => {
+    let capturedOptions: ClaudeOptions | undefined;
+    const permissionResults: Array<PermissionResult | null | undefined> = [];
+    const queryFn: ClaudeQueryFn = (params) => ({
+      async *[Symbol.asyncIterator]() {
+        capturedOptions = params.options;
+        yield { type: "system", subtype: "init", session_id: "sess-mcp" } as unknown as SDKMessage;
+        for (const toolName of [
+          "mcp__clankers__update_work_task",
+          "mcp__other__update_work_task",
+        ]) {
+          permissionResults.push(
+            await params.options.canUseTool?.(
+              toolName,
+              {},
+              {
+                signal: AbortSignal.any([]),
+                toolUseID: "tu-1",
+                requestId: "req-1",
+              },
+            ),
+          );
+        }
+        yield {
+          type: "result",
+          subtype: "success",
+          total_cost_usd: 0,
+          session_id: "sess-mcp",
+        } as unknown as SDKMessage;
+      },
+      interrupt: async () => {},
+      close: () => {},
+    });
+
+    await runWithAdapter(
+      queryFn,
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn(
+            {
+              ...baseRequest,
+              mode: "plan",
+              mcpServers: [
+                {
+                  name: "clankers",
+                  url: "http://127.0.0.1:3000/mcp",
+                  headers: { "x-clankers-run": "task-1" },
+                  trustedTools: ["update_work_task"],
+                },
+              ],
+            },
+            () => Effect.succeed("allow"),
+          ),
+        );
+      }),
+    );
+
+    expect(capturedOptions?.mcpServers).toEqual({
+      clankers: {
+        type: "http",
+        url: "http://127.0.0.1:3000/mcp",
+        headers: { "x-clankers-run": "task-1" },
+      },
+    });
+    expect(capturedOptions?.allowedTools).toEqual(["mcp__clankers__update_work_task"]);
+    expect(permissionResults).toEqual([
+      { behavior: "allow" },
+      { behavior: "deny", message: "Denied in plan mode" },
+    ]);
   });
 });

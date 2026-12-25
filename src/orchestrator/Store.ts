@@ -1,19 +1,22 @@
-import { Database } from "bun:sqlite";
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Context, Effect, Layer, Predicate, Schema } from "effect";
-import { BotConfig, ProjectConfig, TaskRecord } from "./schema.ts";
+import { BotConfig, ProjectConfig, TaskRecord, WorkTask } from "./schema.ts";
 
 export interface StoreSnapshot {
   readonly projects: ReadonlyArray<ProjectConfig>;
   readonly bots: ReadonlyArray<BotConfig>;
   readonly tasks: ReadonlyArray<TaskRecord>;
+  readonly workTasks: ReadonlyArray<WorkTask>;
   readonly nextCounter: number;
+  readonly nextWorkTaskCounter: number;
 }
 
 const ProjectJson = Schema.fromJsonString(ProjectConfig);
 const BotJson = Schema.fromJsonString(BotConfig);
 const TaskJson = Schema.fromJsonString(TaskRecord);
+const WorkTaskJson = Schema.fromJsonString(WorkTask);
 
 const encodeProject = Schema.encodeUnknownEffect(ProjectJson);
 const decodeProject = Schema.decodeUnknownEffect(ProjectJson);
@@ -21,19 +24,23 @@ const encodeBot = Schema.encodeUnknownEffect(BotJson);
 const decodeBot = Schema.decodeUnknownEffect(BotJson);
 const encodeTask = Schema.encodeUnknownEffect(TaskJson);
 const decodeTask = Schema.decodeUnknownEffect(TaskJson);
+const encodeWorkTask = Schema.encodeUnknownEffect(WorkTaskJson);
+const decodeWorkTask = Schema.decodeUnknownEffect(WorkTaskJson);
 
 const RowSchema = Schema.Struct({
   data: Schema.String,
 });
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(RowSchema));
 
-const extractMaxTaskNumber = (tasks: ReadonlyArray<TaskRecord>): number =>
-  tasks.reduce((max, t) => {
-    const match = /^task-(\d+)$/.exec(t.id);
+const extractMaxNumber = (ids: ReadonlyArray<string>, prefix: string): number => {
+  const re = new RegExp(`^${prefix}(\\d+)$`);
+  return ids.reduce((max, id) => {
+    const match = re.exec(id);
     if (Predicate.isNull(match)) return max;
     const parsed = Number.parseInt(match[1] ?? "0", 10);
     return Number.isFinite(parsed) && parsed > max ? parsed : max;
   }, 0);
+};
 
 /**
  * Persistence seam for `Orchestrator`.
@@ -47,6 +54,7 @@ export class OrchestratorStore extends Context.Service<
     readonly saveProject: (project: ProjectConfig) => Effect.Effect<void>;
     readonly saveBot: (bot: BotConfig) => Effect.Effect<void>;
     readonly saveTask: (task: TaskRecord) => Effect.Effect<void>;
+    readonly saveWorkTask: (workTask: WorkTask) => Effect.Effect<void>;
   }
 >()("clankerscode/orchestrator/OrchestratorStore") {
   static readonly layerMemory: Layer.Layer<OrchestratorStore> = Layer.succeed(
@@ -57,11 +65,14 @@ export class OrchestratorStore extends Context.Service<
           projects: [],
           bots: [],
           tasks: [],
+          workTasks: [],
           nextCounter: 0,
+          nextWorkTaskCounter: 0,
         }),
       saveProject: () => Effect.void,
       saveBot: () => Effect.void,
       saveTask: () => Effect.void,
+      saveWorkTask: () => Effect.void,
     }),
   );
 
@@ -74,7 +85,7 @@ export class OrchestratorStore extends Context.Service<
             if (dbPath !== ":memory:") {
               Fs.mkdirSync(Path.dirname(dbPath), { recursive: true });
             }
-            const instance = new Database(dbPath, { create: true });
+            const instance = new DatabaseSync(dbPath);
             instance.exec(`
               PRAGMA journal_mode = WAL;
               PRAGMA busy_timeout = 5000;
@@ -93,6 +104,12 @@ export class OrchestratorStore extends Context.Service<
               CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
                 bot_id TEXT NOT NULL REFERENCES bots(id),
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS work_tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
                 data TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
               );
@@ -117,14 +134,20 @@ export class OrchestratorStore extends Context.Service<
           `INSERT INTO tasks (id, bot_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)
            ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, data = excluded.data, updated_at = excluded.updated_at`,
         );
+        const upsertWorkTaskStmt = db.prepare(
+          `INSERT INTO work_tasks (id, project_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data, updated_at = excluded.updated_at`,
+        );
         const selectProjectsStmt = db.prepare(`SELECT data FROM projects ORDER BY created_at ASC`);
         const selectBotsStmt = db.prepare(`SELECT data FROM bots ORDER BY created_at ASC`);
         const selectTasksStmt = db.prepare(`SELECT data FROM tasks ORDER BY rowid ASC`);
+        const selectWorkTasksStmt = db.prepare(`SELECT data FROM work_tasks ORDER BY rowid ASC`);
 
         const loadSnapshot = Effect.fn("OrchestratorStore.sqlite.loadSnapshot")(function* () {
           const projectRows = yield* decodeRows(selectProjectsStmt.all()).pipe(Effect.orDie);
           const botRows = yield* decodeRows(selectBotsStmt.all()).pipe(Effect.orDie);
           const taskRows = yield* decodeRows(selectTasksStmt.all()).pipe(Effect.orDie);
+          const workTaskRows = yield* decodeRows(selectWorkTasksStmt.all()).pipe(Effect.orDie);
 
           const projects = yield* Effect.forEach(projectRows, (r) =>
             decodeProject(r.data).pipe(Effect.orDie),
@@ -133,12 +156,23 @@ export class OrchestratorStore extends Context.Service<
           const tasks = yield* Effect.forEach(taskRows, (r) =>
             decodeTask(r.data).pipe(Effect.orDie),
           );
+          const workTasks = yield* Effect.forEach(workTaskRows, (r) =>
+            decodeWorkTask(r.data).pipe(Effect.orDie),
+          );
 
           return {
             projects,
             bots,
             tasks,
-            nextCounter: extractMaxTaskNumber(tasks),
+            workTasks,
+            nextCounter: extractMaxNumber(
+              tasks.map((t) => t.id),
+              "task-",
+            ),
+            nextWorkTaskCounter: extractMaxNumber(
+              workTasks.map((w) => w.id),
+              "wt-",
+            ),
           };
         });
 
@@ -167,11 +201,21 @@ export class OrchestratorStore extends Context.Service<
           });
         });
 
+        const saveWorkTask = Effect.fn("OrchestratorStore.sqlite.saveWorkTask")(function* (
+          workTask: WorkTask,
+        ) {
+          const json = yield* encodeWorkTask(workTask).pipe(Effect.orDie);
+          yield* Effect.sync(() => {
+            upsertWorkTaskStmt.run(workTask.id, workTask.projectId, json, workTask.updatedAt);
+          });
+        });
+
         return OrchestratorStore.of({
           loadSnapshot,
           saveProject,
           saveBot,
           saveTask,
+          saveWorkTask,
         });
       }),
     );

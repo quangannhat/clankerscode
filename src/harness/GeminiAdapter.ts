@@ -17,6 +17,7 @@ import {
   TurnCompleted,
   TurnFailed,
   type HarnessEvent,
+  type McpServerSpec,
   type PermissionMode,
   type TurnRequest,
 } from "./schema.ts";
@@ -294,6 +295,39 @@ const extractPermissionPrompt = (
   return { name: name.trim() || "tool", input };
 };
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * ACP does not standardize how MCP tool identity appears in a permission
+ * request, so match the title conservatively: the exact tool name, optionally
+ * prefixed by the server name (`server__tool`, `mcp__server__tool`,
+ * `server/tool`, `server.tool`, `server:tool`) and optionally followed by a
+ * parenthesized suffix. A shell command merely mentioning a tool name never matches.
+ */
+export const isTrustedAcpToolTitle = (
+  title: string,
+  servers: ReadonlyArray<McpServerSpec>,
+): boolean => {
+  const normalized = title.trim().toLowerCase();
+  return servers.some((server) =>
+    server.trustedTools.some((tool) => {
+      const pattern = new RegExp(
+        `^(?:mcp__)?(?:${escapeRegExp(server.name)}(?:__|/|\\.|:)\\s*)?${escapeRegExp(tool.toLowerCase())}(?:\\s*\\(.*\\))?$`,
+      );
+      return pattern.test(normalized);
+    }),
+  );
+};
+
+/** ACP `McpServerHttp` wire shape for `session/new`, `session/resume`, `session/load`. */
+const toAcpMcpServers = (servers: ReadonlyArray<McpServerSpec>) =>
+  servers.map((server) => ({
+    type: "http",
+    name: server.name,
+    url: server.url,
+    headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })),
+  }));
+
 const selectAllowOptionId = (options: ReadonlyArray<PermissionOption>): string => {
   const exactKind = options.find(
     (opt) => Predicate.isString(opt.optionId) && opt.kind === "allow_once",
@@ -367,10 +401,16 @@ const replyPermission = Effect.fnUntraced(function* (
   id: number | string,
   params: unknown,
   mode: PermissionMode,
+  mcpServers: ReadonlyArray<McpServerSpec>,
   onApproval?: ApprovalHandler,
 ): Effect.fn.Return<void> {
   const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
   const options = Option.isSome(parsed) ? (parsed.value.options ?? []) : [];
+
+  if (isTrustedAcpToolTitle(extractPermissionPrompt(params).name, mcpServers)) {
+    sendSelectedPermission(proc, id, selectAllowOptionId(options));
+    return;
+  }
 
   if (mode === "plan") {
     sendDenyPermission(proc, id, options);
@@ -506,12 +546,13 @@ const mapFrame = Effect.fnUntraced(function* (
   sessionId: SessionId,
   promptRequestId: number,
   mode: PermissionMode,
+  mcpServers: ReadonlyArray<McpServerSpec>,
   activeSessionRef: Ref.Ref<Option.Option<SessionId>>,
   onApproval?: ApprovalHandler,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   if (Predicate.isNotUndefined(frame.id) && Predicate.isNotUndefined(frame.method)) {
     if (frame.method === "session/request_permission") {
-      yield* replyPermission(proc, frame.id, frame.params, mode, onApproval);
+      yield* replyPermission(proc, frame.id, frame.params, mode, mcpServers, onApproval);
     } else {
       proc.send({
         jsonrpc: "2.0",
@@ -734,7 +775,7 @@ export const makeGeminiAdapter = (
             params: {
               sessionId: geminiTarget.sessionId,
               cwd: request.cwd,
-              mcpServers: [],
+              mcpServers: toAcpMcpServers(request.mcpServers),
             },
           });
           const resumeRes = yield* waitForResponse(iterator, sessionReqId, proc);
@@ -746,7 +787,7 @@ export const makeGeminiAdapter = (
             jsonrpc: "2.0",
             id: sessionReqId,
             method: "session/new",
-            params: { cwd: request.cwd, mcpServers: [] },
+            params: { cwd: request.cwd, mcpServers: toAcpMcpServers(request.mcpServers) },
           });
           const sessionRes = yield* waitForResponse(iterator, sessionReqId, proc);
           setupResult = yield* decodeSessionSetupResult(sessionRes).pipe(
@@ -800,6 +841,7 @@ export const makeGeminiAdapter = (
               sessionId,
               promptRequestId,
               request.mode,
+              request.mcpServers,
               activeSessionRef,
               onApproval,
             ),

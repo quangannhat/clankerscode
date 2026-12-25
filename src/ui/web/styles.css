@@ -274,7 +274,8 @@ body {
 }
 
 .new-bot-form input,
-.new-bot-form select {
+.new-bot-form select,
+.new-bot-form textarea {
   width: 100%;
   padding: 6px 8px;
   border-radius: 6px;
@@ -283,6 +284,7 @@ body {
   color: var(--fg);
   font-family: inherit;
   font-size: 12px;
+  resize: vertical;
 }
 
 .form-row {
@@ -292,6 +294,23 @@ body {
 }
 
 /* Main Chat Pane */
+.task-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.task-view-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .chat {
   display: flex;
   flex-direction: column;
@@ -307,12 +326,37 @@ body {
   flex-shrink: 0;
 }
 
+.chat-header-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 .chat-header-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.bot-role-bar {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drawer-select {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12.5px;
 }
 
 .chat-title {
@@ -756,4 +800,68 @@ body {
 
 .btn-link:hover {
   text-decoration: underline;
+}
+
+/* --- Work task: origin card in sessions, delegate bar, activity log --- */
+.task-origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.task-origin:hover {
+  border-color: var(--primary);
+}
+.task-origin-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.delegate-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.delegate-bar .delegate-note {
+  flex: 1;
+  min-width: 0;
+}
+.activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.activity-item {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.activity-note {
+  padding: 6px 8px;
+  border-left: 2px solid var(--primary);
+  background: var(--surface-elevated);
+  border-radius: 4px;
+}
+.activity-time {
+  flex: none;
+  min-width: 96px;
+  color: var(--fg-muted);
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
 }

@@ -4,12 +4,15 @@ import { ApprovalDecision } from "../harness/schema.ts";
 import {
   ApprovalId,
   BotConfig,
+  CreateWorkTaskInput,
   DelegateTaskInput,
+  DispatchWorkTaskInput,
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
   TaskId,
   TaskRecord,
+  WorkTask,
 } from "../orchestrator/schema.ts";
 
 /**
@@ -29,6 +32,19 @@ export class OrchestratorRpcs extends RpcGroup.make(
   }),
   Rpc.make("RegisterBot", {
     payload: BotConfig,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ListWorkTasks", {
+    success: Schema.Array(WorkTask),
+  }),
+  Rpc.make("CreateWorkTask", {
+    payload: CreateWorkTaskInput,
+    success: WorkTask,
+    error: OrchestratorError,
+  }),
+  Rpc.make("DispatchWorkTask", {
+    payload: DispatchWorkTaskInput,
+    success: Schema.Struct({ workTask: WorkTask, taskId: TaskId }),
     error: OrchestratorError,
   }),
   Rpc.make("ListTasks", {

@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   ApprovalDecision,
@@ -17,8 +18,115 @@ export type BotId = typeof BotId.Type;
 export const TaskId = Schema.NonEmptyString.pipe(Schema.brand("TaskId"));
 export type TaskId = typeof TaskId.Type;
 
+export const WorkTaskId = Schema.NonEmptyString.pipe(Schema.brand("WorkTaskId"));
+export type WorkTaskId = typeof WorkTaskId.Type;
+
 export const ApprovalId = Schema.NonEmptyString.pipe(Schema.brand("ApprovalId"));
 export type ApprovalId = typeof ApprovalId.Type;
+
+export const WorkTaskStatus = Schema.Literals([
+  "todo",
+  "in_progress",
+  "in_review",
+  "blocked",
+  "done",
+]);
+export type WorkTaskStatus = typeof WorkTaskStatus.Type;
+
+export const ExternalTaskProvider = Schema.Literals(["jira", "linear", "github"]);
+export type ExternalTaskProvider = typeof ExternalTaskProvider.Type;
+
+export const LocalTaskSource = Schema.TaggedStruct("Local", {});
+export const ExternalTaskSource = Schema.TaggedStruct("External", {
+  provider: ExternalTaskProvider,
+  externalKey: NonBlankString,
+  url: Schema.optionalKey(NonBlankString),
+  syncedAt: Schema.optionalKey(Schema.Finite),
+});
+export const TaskSource = Schema.Union([LocalTaskSource, ExternalTaskSource]);
+export type TaskSource = typeof TaskSource.Type;
+
+/**
+ * Who caused a work-task change: the human in the UI, a bot through its MCP
+ * tools, or the orchestrator itself (e.g. a run ended without a report).
+ */
+export const UserActor = Schema.TaggedStruct("User", {});
+export const BotActor = Schema.TaggedStruct("Bot", { botId: BotId });
+export const SystemActor = Schema.TaggedStruct("System", {});
+export const WorkTaskActor = Schema.Union([UserActor, BotActor, SystemActor]);
+export type WorkTaskActor = typeof WorkTaskActor.Type;
+
+export const WorkTaskCreatedActivity = Schema.TaggedStruct("Created", {
+  at: Schema.Finite,
+  actor: WorkTaskActor,
+});
+export const WorkTaskStatusChangedActivity = Schema.TaggedStruct("StatusChanged", {
+  at: Schema.Finite,
+  actor: WorkTaskActor,
+  from: WorkTaskStatus,
+  to: WorkTaskStatus,
+});
+export const WorkTaskNoteActivity = Schema.TaggedStruct("Note", {
+  at: Schema.Finite,
+  actor: WorkTaskActor,
+  text: NonBlankString,
+});
+export const WorkTaskDispatchedActivity = Schema.TaggedStruct("Dispatched", {
+  at: Schema.Finite,
+  actor: WorkTaskActor,
+  botId: BotId,
+  runId: TaskId,
+});
+export const WorkTaskActivity = Schema.Union([
+  WorkTaskCreatedActivity,
+  WorkTaskStatusChangedActivity,
+  WorkTaskNoteActivity,
+  WorkTaskDispatchedActivity,
+]);
+export type WorkTaskActivity = typeof WorkTaskActivity.Type;
+
+export const WorkTask = Schema.Struct({
+  id: WorkTaskId,
+  projectId: ProjectId,
+  title: NonBlankString,
+  description: Schema.String,
+  status: WorkTaskStatus,
+  source: TaskSource,
+  assignedBotId: Schema.optionalKey(BotId),
+  /** Latest report written by the working bot (replaced on each update). */
+  details: Schema.String,
+  /** Append-only history; rows persisted before it existed decode to `[]`. */
+  activity: Schema.Array(WorkTaskActivity).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  updatedAt: Schema.Finite,
+});
+export type WorkTask = typeof WorkTask.Type;
+
+/** New tasks start as `todo` and unassigned; a bot is assigned only by dispatching it. */
+export const CreateWorkTaskInput = Schema.Struct({
+  projectId: ProjectId,
+  title: NonBlankString,
+  description: Schema.optionalKey(Schema.String),
+  source: Schema.optionalKey(TaskSource),
+});
+export type CreateWorkTaskInput = typeof CreateWorkTaskInput.Type;
+
+/** A progress report on a work task (what bots send through `update_work_task`). */
+export const UpdateWorkTaskInput = Schema.Struct({
+  id: WorkTaskId,
+  status: Schema.optionalKey(WorkTaskStatus),
+  /** Replaces the current report. */
+  details: Schema.optionalKey(Schema.String),
+  /** Appended to the activity log as a `Note`. */
+  note: Schema.optionalKey(NonBlankString),
+});
+export type UpdateWorkTaskInput = typeof UpdateWorkTaskInput.Type;
+
+export const DispatchWorkTaskInput = Schema.Struct({
+  workTaskId: WorkTaskId,
+  botId: BotId,
+  note: Schema.optionalKey(NonBlankString),
+});
+export type DispatchWorkTaskInput = typeof DispatchWorkTaskInput.Type;
 
 export const DelegateTaskInput = Schema.Struct({
   botId: BotId,
@@ -134,8 +242,13 @@ export const ApprovalResolved = Schema.TaggedStruct("ApprovalResolved", {
   decision: ApprovalDecision,
 });
 
+export const WorkTaskUpdated = Schema.TaggedStruct("WorkTaskUpdated", {
+  workTask: WorkTask,
+});
+
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
+  WorkTaskUpdated,
   TaskTextDelta,
   TaskToolStarted,
   TaskToolFinished,
@@ -169,6 +282,16 @@ export class TaskNotFound extends Schema.TaggedError<TaskNotFound>()("TaskNotFou
   taskId: TaskId,
 }) {}
 
+export class WorkTaskNotFound extends Schema.TaggedError<WorkTaskNotFound>()("WorkTaskNotFound", {
+  workTaskId: WorkTaskId,
+}) {}
+
+/** The task already has a run in progress (by a bot other than the one handing it off). */
+export class WorkTaskBusy extends Schema.TaggedError<WorkTaskBusy>()("WorkTaskBusy", {
+  workTaskId: WorkTaskId,
+  activeRunId: TaskId,
+}) {}
+
 export class ApprovalNotFound extends Schema.TaggedError<ApprovalNotFound>()("ApprovalNotFound", {
   approvalId: ApprovalId,
 }) {}
@@ -183,6 +306,8 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       DuplicateBot,
       BotBusy,
       TaskNotFound,
+      WorkTaskNotFound,
+      WorkTaskBusy,
       ApprovalNotFound,
     ]),
   },

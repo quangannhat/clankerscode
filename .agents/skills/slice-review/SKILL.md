@@ -6,12 +6,12 @@ description: Post-slice self-review checklist and workflow for clankerscode. Run
 # Post-Slice Self-Review
 
 ## When to Run
-Run this review **after** `bun run fmt && bun run check && bun run typecheck && bun test` passes on a slice, and **before** reporting the slice as complete to the user.
+Run this review **after** `bun run fmt && bun run check && bun run typecheck && bun run test` passes on a slice, and **before** reporting the slice as complete to the user.
 
 ## How to Run
 1. Spawn a fresh read-only `research` subagent (`Role: "Slice Code Reviewer"`) to inspect `git diff` and any new files in `src/` against the checklist below.
 2. Fix any valid findings reported by the reviewer.
-3. Re-run `bun run fmt && bun run check && bun run typecheck && bun test` so every check is green after the final edit.
+3. Re-run `bun run fmt && bun run check && bun run typecheck && bun run test` so every check is green after the final edit.
 
 ## Review Checklist
 

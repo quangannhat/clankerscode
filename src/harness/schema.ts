@@ -53,12 +53,27 @@ export const ApprovalPrompt = Schema.Struct({
 });
 export type ApprovalPrompt = typeof ApprovalPrompt.Type;
 
+/**
+ * A Streamable-HTTP MCP server attached to a single turn. Tools listed in
+ * `trustedTools` are auto-approved by adapters, even in `plan` mode, because
+ * they are the orchestrator's own control-plane tools (status reports, delegation).
+ */
+export const McpServerSpec = Schema.Struct({
+  name: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]*$/)),
+  url: NonBlankString,
+  headers: Schema.Record(Schema.String, Schema.String),
+  trustedTools: Schema.Array(NonBlankString),
+});
+export type McpServerSpec = typeof McpServerSpec.Type;
+
 export const TurnRequest = Schema.Struct({
   target: HarnessTarget,
   prompt: NonBlankString,
   cwd: NonBlankString,
   mode: PermissionMode,
   systemPrompt: Schema.optionalKey(NonBlankString),
+  /** Empty when the turn gets no MCP servers. */
+  mcpServers: Schema.Array(McpServerSpec),
 });
 export type TurnRequest = typeof TurnRequest.Type;
 

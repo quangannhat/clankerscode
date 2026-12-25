@@ -6,7 +6,7 @@ This repository is a clean-slate workspace for designing and building a minimal,
 
 - **Core idea:** A lightweight "bring-your-own-subscription" control plane where agents running on different CLI harnesses/subscriptions (starting with **Claude Code** + **Google Antigravity (`agy acp` / Gemini 4 Neon, Carbon, Hydrogen)**, and optionally Codex) can hand off tasks to each other, run in parallel, and share a unified interface.
 - **Stack direction:**
-  - **Runtime:** Effect-TS (v4)
+  - **Runtime:** Effect-TS (v4) on **Node ≥ 24** (`@effect/platform-node`, native type stripping, `node:sqlite`). Bun is only the package manager / script runner; never use `Bun.*` or `bun:*` APIs. Tests run on Node via `vitest` (`bun run test`).
   - **UI:** Effect UI (`effect/ui`, `effect/ui/html` — no React)
   - **Tooling (when code begins):** `vite-plus` (`vp fmt`, `vp check`) + `@effect/tsgo` (`effecttsgo/*` rules)
 
@@ -96,4 +96,4 @@ Two open-source orchestrators are cloned under `.repos/` (gitignored) for archit
 
 ## Post-Slice Self-Review
 
-Every implementation slice must end with a fresh read-only review pass (using the `research` subagent) against [.agents/skills/slice-review/SKILL.md](.agents/skills/slice-review/SKILL.md) **after** `bun run fmt && bun run check && bun run typecheck && bun test` passes and before reporting back to the user. Any valid findings are fixed and re-verified before handoff.
+Every implementation slice must end with a fresh read-only review pass (using the `research` subagent) against [.agents/skills/slice-review/SKILL.md](.agents/skills/slice-review/SKILL.md) **after** `bun run fmt && bun run check && bun run typecheck && bun run test` passes and before reporting back to the user. Any valid findings are fixed and re-verified before handoff.

@@ -3,21 +3,28 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev:server": "bun --watch src/server/main.ts",
+    "dev:server": "node --watch src/server/main.ts",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "check": "effect-tsgo vp check",
     "typecheck": "effect-tsgo tsc -p tsconfig.json",
-    "test": "bun test src"
+    "test": "vitest run",
+    "start": "node src/server/main.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.358",
-    "effect": "4.2.1"
+    "@effect/platform-node": "4.2.1",
+    "effect": "4.2.1",
+    "rolldown": "1.5.1"
   },
   "devDependencies": {
     "@effect/tsgo": "0.79.0",
-    "@types/bun": "^1.5.0",
+    "@types/node": "^24",
     "typescript": "^5.8.0",
-    "vite-plus": "1.11.1"
+    "vite-plus": "1.11.1",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=24"
   }
 }

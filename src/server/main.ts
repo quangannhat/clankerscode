@@ -1,13 +1,21 @@
+import * as Fs from "node:fs/promises";
+import { createServer } from "node:http";
 import * as Path from "node:path";
-import { Cause, Effect, Fiber, Layer, Predicate, Schema } from "effect";
+import { fileURLToPath } from "node:url";
+import { NodeHttpServer, NodeRuntime } from "@effect/platform-node";
+import { Config, Effect, Layer, Predicate, Schema } from "effect";
+import { HttpRouter, HttpServerResponse } from "effect/http";
+import { rolldown } from "rolldown";
 import { RoutingAdapterLayer } from "../harness/RoutingAdapter.ts";
-import { Orchestrator } from "../orchestrator/Orchestrator.ts";
+import { NonBlankString } from "../harness/schema.ts";
+import { ORCHESTRATOR_MCP_PATH } from "../mcp/names.ts";
+import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
-import { makeWebHandler } from "./routes.ts";
+import { ApiRoutes } from "./routes.ts";
 
-const entryPath = new URL("../ui/web/entry.ts", import.meta.url).pathname;
-const stylesPath = new URL("../ui/web/styles.css", import.meta.url).pathname;
+const entryPath = fileURLToPath(new URL("../ui/web/entry.ts", import.meta.url));
+const stylesPath = fileURLToPath(new URL("../ui/web/styles.css", import.meta.url));
 
 const indexHtml = `<!doctype html>
 <html lang="en">
@@ -23,26 +31,53 @@ const indexHtml = `<!doctype html>
 </body>
 </html>`;
 
+class WebBundleError extends Schema.TaggedError<WebBundleError>()("WebBundleError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
+/** Bundles the browser entry into a single ESM chunk, in memory. */
 const loadWebAssets = Effect.gen(function* () {
-  const buildResult = yield* Effect.tryPromise(() =>
-    Bun.build({
-      entrypoints: [entryPath],
-      target: "browser",
-      minify: false,
+  const bundle = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => rolldown({ input: entryPath, platform: "browser" }),
+      catch: (cause) => new WebBundleError({ message: "Failed to bundle web UI", cause }),
     }),
+    (b) => Effect.promise(() => b.close()),
   );
-  if (!buildResult.success) {
-    const details = buildResult.logs.map((log) => log.message).join("\n");
-    return yield* Effect.fail(new Error(`Failed to bundle web UI:\n${details}`));
+  const { output } = yield* Effect.tryPromise({
+    try: () => bundle.generate({ format: "esm", codeSplitting: false }),
+    catch: (cause) => new WebBundleError({ message: "Failed to generate web UI bundle", cause }),
+  });
+  const chunk = output.find((item) => item.type === "chunk");
+  if (Predicate.isUndefined(chunk)) {
+    return yield* new WebBundleError({ message: "Web UI bundle produced no chunk", cause: null });
   }
-  const bundleOutput = buildResult.outputs[0];
-  if (Predicate.isUndefined(bundleOutput)) {
-    return yield* Effect.fail(new Error("Failed to bundle web UI: no output produced."));
-  }
-  const appJs = yield* Effect.tryPromise(() => bundleOutput.text());
-  const appCss = yield* Effect.tryPromise(() => Bun.file(stylesPath).text());
-  return { appJs, appCss };
-});
+  const appCss = yield* Effect.tryPromise({
+    try: () => Fs.readFile(stylesPath, "utf8"),
+    catch: (cause) => new WebBundleError({ message: "Failed to read styles.css", cause }),
+  });
+  return { appJs: chunk.code, appCss };
+}).pipe(Effect.scoped);
+
+/** Bundles the browser app once at startup and serves it next to the API. */
+const WebUiRoutes = Layer.unwrap(
+  Effect.map(loadWebAssets, ({ appJs, appCss }) =>
+    Layer.mergeAll(
+      HttpRouter.add("GET", "/", HttpServerResponse.html(indexHtml)),
+      HttpRouter.add(
+        "GET",
+        "/app.js",
+        HttpServerResponse.text(appJs, { contentType: "application/javascript; charset=utf-8" }),
+      ),
+      HttpRouter.add(
+        "GET",
+        "/app.css",
+        HttpServerResponse.text(appCss, { contentType: "text/css; charset=utf-8" }),
+      ),
+    ),
+  ),
+);
 
 const seedDefaultProject = Effect.gen(function* () {
   const orch = yield* Orchestrator;
@@ -61,81 +96,53 @@ const seedDefaultProject = Effect.gen(function* () {
   yield* orch.registerProject(project).pipe(Effect.ignore);
 });
 
-const program = Effect.scoped(
-  Effect.gen(function* () {
-    const { appJs, appCss } = yield* loadWebAssets;
+const ServerConfig = Config.all({
+  hostname: Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
+  port: Config.Port("PORT").pipe(Config.withDefault(3000)),
+  dbPath: Config.String("DB_PATH").pipe(
+    Config.withDefault(Path.join(process.cwd(), ".data", "clankerscode.sqlite")),
+  ),
+});
 
-    const dbPath = process.env.DB_PATH ?? Path.join(process.cwd(), ".data", "clankerscode.sqlite");
-    const orchestratorLayer = Orchestrator.layer.pipe(
-      Layer.tap((ctx) => seedDefaultProject.pipe(Effect.provide(ctx))),
+/**
+ * The URL harness subprocesses on this machine dial to reach `/mcp`. A wildcard
+ * bind address is not dialable, so use loopback; bracket IPv6 literals.
+ */
+const localMcpUrl = (hostname: string, port: number): string => {
+  const dialable =
+    hostname === "0.0.0.0"
+      ? "127.0.0.1"
+      : hostname === "::" || hostname === "[::]"
+        ? "::1"
+        : hostname;
+  const host = dialable.includes(":") && !dialable.startsWith("[") ? `[${dialable}]` : dialable;
+  return `http://${host}:${port}${ORCHESTRATOR_MCP_PATH}`;
+};
+
+const ServerLive = Layer.unwrap(
+  Effect.gen(function* () {
+    const { hostname, port, dbPath } = yield* ServerConfig;
+    const mcpUrl = yield* Schema.decodeUnknownEffect(NonBlankString)(
+      localMcpUrl(hostname, port),
+    ).pipe(Effect.orDie);
+
+    const OrchestratorLive = Orchestrator.layer.pipe(
+      Layer.tap((ctx) =>
+        Effect.gen(function* () {
+          yield* seedDefaultProject;
+          yield* Effect.logInfo(`sqlite: ${dbPath} · bots' MCP endpoint: ${mcpUrl}`);
+        }).pipe(Effect.provide(ctx)),
+      ),
       Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
       Layer.provide(RoutingAdapterLayer),
+      Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
     );
 
-    const { handler } = yield* Effect.acquireRelease(
-      Effect.sync(() => makeWebHandler(orchestratorLayer)),
-      ({ dispose }) => Effect.promise(() => dispose().catch(() => undefined)),
+    return HttpRouter.serve(Layer.mergeAll(ApiRoutes, WebUiRoutes)).pipe(
+      Layer.provide(OrchestratorLive),
+      Layer.provide(NodeHttpServer.layer(createServer, { host: hostname, port })),
     );
-
-    const hostname = process.env.HOST ?? "127.0.0.1";
-    const port = Number(process.env.PORT ?? 3000);
-
-    const server = yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        Bun.serve({
-          hostname,
-          port,
-          idleTimeout: 0,
-          fetch: (req) => {
-            const pathname = new URL(req.url).pathname;
-            if (req.method === "GET" && pathname === "/") {
-              return new Response(indexHtml, {
-                headers: { "content-type": "text/html; charset=utf-8" },
-              });
-            }
-            if (req.method === "GET" && pathname === "/app.js") {
-              return new Response(appJs, {
-                headers: { "content-type": "application/javascript; charset=utf-8" },
-              });
-            }
-            if (req.method === "GET" && pathname === "/app.css") {
-              return new Response(appCss, {
-                headers: { "content-type": "text/css; charset=utf-8" },
-              });
-            }
-            return handler(req);
-          },
-        }),
-      ),
-      (srv) =>
-        Effect.sync(() => {
-          srv.stop(true);
-        }),
-    );
-
-    yield* Effect.logInfo(`clankerscode server listening on ${server.url} (sqlite: ${dbPath})`);
-    yield* Effect.never;
   }),
 );
 
-// Single program edge
-const mainFiber = Effect.runFork(
-  program.pipe(
-    Effect.tapCause((cause) =>
-      Cause.hasInterruptsOnly(cause)
-        ? Effect.void
-        : Effect.logError(Cause.pretty(cause)).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                process.exitCode = 1;
-              }),
-            ),
-          ),
-    ),
-  ),
-);
-const shutdown = () => {
-  void Effect.runPromise(Fiber.interrupt(mainFiber));
-};
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+NodeRuntime.runMain(Layer.launch(ServerLive));

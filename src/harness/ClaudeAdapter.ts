@@ -22,6 +22,7 @@ import {
   TurnCompleted,
   TurnFailed,
   type HarnessEvent,
+  type McpServerSpec,
   type PermissionMode,
   type TurnRequest,
 } from "./schema.ts";
@@ -60,14 +61,29 @@ const waitForSignalAbort = (signal: AbortSignal): Effect.Effect<void> =>
     });
   });
 
+/** Claude Code names MCP tools `mcp__<server>__<tool>`. */
+export const claudeMcpToolName = (server: string, tool: string): string =>
+  `mcp__${server}__${tool}`;
+
+const trustedClaudeToolNames = (servers: ReadonlyArray<McpServerSpec>): ReadonlySet<string> =>
+  new Set(
+    servers.flatMap((server) =>
+      server.trustedTools.map((tool) => claudeMcpToolName(server.name, tool)),
+    ),
+  );
+
 const makeCanUseTool =
   (
     mode: PermissionMode,
+    trustedTools: ReadonlySet<string>,
     onApproval: ApprovalHandler,
     turnClosed: Deferred.Deferred<void>,
     runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
   ): CanUseTool =>
   (toolName, input, { signal }): Promise<PermissionResult> => {
+    if (trustedTools.has(toolName)) {
+      return Promise.resolve({ behavior: "allow" });
+    }
     if (mode === "plan") {
       return Promise.resolve({ behavior: "deny", message: "Denied in plan mode" });
     }
@@ -127,8 +143,25 @@ const buildClaudeOptions = (
   if (Predicate.isNotUndefined(request.target.sessionId)) {
     options.resume = request.target.sessionId;
   }
+  const mcpServers = request.mcpServers;
+  const trustedTools = trustedClaudeToolNames(mcpServers);
+  if (mcpServers.length > 0) {
+    options.mcpServers = Object.fromEntries(
+      mcpServers.map((server) => [
+        server.name,
+        { type: "http" as const, url: server.url, headers: { ...server.headers } },
+      ]),
+    );
+    options.allowedTools = Array.from(trustedTools);
+  }
   if (Predicate.isNotUndefined(onApproval)) {
-    options.canUseTool = makeCanUseTool(request.mode, onApproval, turnClosed, runPromise);
+    options.canUseTool = makeCanUseTool(
+      request.mode,
+      trustedTools,
+      onApproval,
+      turnClosed,
+      runPromise,
+    );
   }
   return options;
 };

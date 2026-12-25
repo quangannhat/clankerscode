@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Deferred, Effect, Layer, Predicate, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { SessionId, SessionReady, TextDelta, TurnCompleted } from "../harness/schema.ts";

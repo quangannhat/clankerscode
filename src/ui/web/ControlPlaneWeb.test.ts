@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import { SessionId } from "../../harness/schema.ts";
@@ -58,6 +58,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            workTasks: [],
             tasks: [],
           }),
         );
@@ -111,6 +112,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            workTasks: [],
             tasks: [waitingTask],
           }),
         );
@@ -143,24 +145,32 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            workTasks: [],
             tasks: [doneTask],
           }),
         );
 
-        s.click(HtmlLocator.role("button", { name: "Tasks (1)" }));
         s.click(HtmlLocator.role("button", { name: "View details →" }));
         s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toExist();
         s.click(HtmlLocator.role("button", { name: "Close task details" }));
 
+        s.click(HtmlLocator.role("button", { name: "Tasks (0)" }));
+        s.expect(HtmlLocator.role("textbox", { name: "Prompt" })).toBeAbsent();
+
         s.click(HtmlLocator.role("button", { name: "Sessions (1)" }))
           .click(HtmlLocator.role("button", { name: "+ Bot in clankerscode" }))
           .type(HtmlLocator.role("textbox", { name: "Bot name" }), "@reviewer")
+          .type(
+            HtmlLocator.role("textbox", { name: "Role instructions" }),
+            "Enforce discriminated unions.",
+          )
           .click(HtmlLocator.role("button", { name: "Create Bot" }))
           .expectExact(RegisterBot);
 
         const createdBot = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
         expect(String(createdBot.id)).toBe("proj-main-reviewer");
         expect(createdBot.projectId).toBe(mainProject.id);
+        expect(createdBot.systemPrompt).toBe("Enforce discriminated unions.");
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
       }).pipe(Effect.scoped),
