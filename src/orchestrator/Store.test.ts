@@ -4,11 +4,18 @@ import { describe, expect, it } from "vitest";
 import { Effect, FileSystem, Layer, Path, Schema, Scope, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
-import { SessionId, SessionReady, TextDelta, TurnCompleted } from "../harness/schema.ts";
+import {
+  NonBlankString,
+  SessionId,
+  SessionReady,
+  TextDelta,
+  TurnCompleted,
+} from "../harness/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
 import { STARTER_ROLES } from "./roles.ts";
 import {
   BotConfig,
+  BotId,
   ExternalTaskSource,
   ProjectConfig,
   TaskId,
@@ -25,6 +32,7 @@ const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
+const decodeNonBlank = Schema.decodeUnknownSync(NonBlankString);
 
 const project = decodeProject({
   id: "proj-1",
@@ -36,7 +44,7 @@ const bot = decodeBot({
   id: "bot-1",
   projectId: project.id,
   name: "@lead",
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
@@ -128,7 +136,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const oneOff = yield* orch.createChatSession({
             projectId: project.id,
             title: "Ad-hoc debug",
-            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
             mode: "default",
           });
           const oneOffTaskId = yield* orch.sendToChatSession({
@@ -295,6 +303,86 @@ describe("OrchestratorStore (SQLite)", () => {
       ["role-1", "Scribe"],
     ]);
     expect(second).toBe("role-2");
+  });
+
+  it("keeps deleted bots and one-off chats gone, with their runs, across restarts", async () => {
+    const after = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const layer = () =>
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+            Layer.provide(noopAdapter),
+          );
+        yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          yield* orch.registerBot(bot);
+          const keeper = decodeBot({ ...bot, id: "bot-2", name: "@keeper" });
+          yield* orch.registerBot(keeper);
+          yield* orch.waitTask(yield* orch.delegateTask({ botId: bot.id, prompt: "Go" }));
+          yield* orch.waitTask(yield* orch.delegateTask({ botId: keeper.id, prompt: "Stay" }));
+          const chat = yield* orch.createChatSession({
+            projectId: project.id,
+            title: decodeNonBlank("Scratch"),
+            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            mode: "default",
+          });
+          yield* orch.waitTask(
+            yield* orch.sendToChatSession({
+              chatSessionId: chat.id,
+              prompt: decodeNonBlank("Hi"),
+            }),
+          );
+          const kept = yield* orch.createChatSession({
+            projectId: project.id,
+            title: decodeNonBlank("Kept"),
+            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            mode: "default",
+          });
+          yield* orch.updateChatSession({
+            chatSessionId: kept.id,
+            title: decodeNonBlank("Kept, renamed"),
+            target: { _tag: "Gemini", model: "gemini-4-neon" },
+          });
+          yield* orch.updateBot({
+            botId: keeper.id,
+            name: decodeNonBlank("@keeper2"),
+            target: { _tag: "Claude", model: "claude-opus-5-6" },
+          });
+          yield* orch.removeBot(bot.id);
+          yield* orch.deleteChatSession(chat.id);
+        }).pipe(Effect.provide(layer()));
+        return yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          // The deleted chat had the newest run; its id isn't handed out again.
+          const nextRun = yield* orch.delegateTask({
+            botId: BotId.make("bot-2"),
+            prompt: decodeNonBlank("Again"),
+          });
+          yield* orch.waitTask(nextRun);
+          return {
+            nextRun,
+            bots: (yield* orch.listBots()).map((b) => [b.id, b.name, b.target.model]),
+            sessions: (yield* orch.listChatSessions()).map((cs) => [
+              cs.owner._tag === "OneOff" ? cs.owner.title : cs.owner.botId,
+              cs.target.model,
+            ]),
+            runs: (yield* orch.listTasks()).map((t) =>
+              t.owner._tag === "Bot" ? t.owner.botId : "one-off",
+            ),
+          };
+        }).pipe(Effect.provide(layer()));
+      }),
+    );
+    expect(after.bots).toEqual([["bot-2", "@keeper2", "claude-opus-5-6"]]);
+    // The bot's session took its new model on its next turn
+    expect(after.sessions).toEqual([
+      ["bot-2", "claude-opus-5-6"],
+      ["Kept, renamed", "gemini-4-neon"],
+    ]);
+    expect(after.runs).toEqual(["bot-2", "bot-2"]);
+    expect(after.nextRun).toBe("task-4");
   });
 
   it("migrates legacy v2 tasks through 0003_chat_sessions with chatSessionId undefined", async () => {
@@ -474,5 +562,97 @@ describe("OrchestratorStore (SQLite)", () => {
 
     expect(snapshot.tasks).toHaveLength(1);
     expect(snapshot.tasks[0]?.owner).toEqual({ _tag: "Bot", botId: bot.id });
+  });
+
+  it("rewrites retired model IDs in bots and chat_sessions via 0007_model_catalog while preserving sessionId", async () => {
+    const snapshot = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TABLE effect_sql_migrations (
+              migration_id INTEGER PRIMARY KEY NOT NULL,
+              created_at DATETIME NOT NULL DEFAULT current_timestamp,
+              name VARCHAR(255) NOT NULL
+            )`;
+            yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+              (1, 'create_tables'),
+              (2, 'jira_copy'),
+              (3, 'chat_sessions'),
+              (4, 'routines'),
+              (5, 'rewrite_legacy_tasks'),
+              (6, 'roles')`;
+            yield* sql`CREATE TABLE projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE roles (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE bots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE tasks (id TEXT PRIMARY KEY, bot_id TEXT REFERENCES bots(id), chat_session_id TEXT REFERENCES chat_sessions(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE work_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`INSERT INTO projects ${sql.insert({
+              id: project.id,
+              data: JSON.stringify(project),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: "bot-opus",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "bot-opus",
+                projectId: project.id,
+                name: "@opus",
+                target: { _tag: "Claude", model: "claude-opus-4-6", sessionId: "sess-opus" },
+                role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
+              }),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: "bot-carbon",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "bot-carbon",
+                projectId: project.id,
+                name: "@carbon",
+                target: { _tag: "Gemini", model: "gemini-4-carbon", sessionId: "sess-carbon" },
+                role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
+              }),
+              created_at: 2,
+            })}`;
+            yield* sql`INSERT INTO chat_sessions ${sql.insert({
+              id: "cs-legacy",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "cs-legacy",
+                projectId: project.id,
+                owner: { _tag: "OneOff", title: "Legacy chat" },
+                target: { _tag: "Claude", model: "claude-sonnet-4-6", sessionId: "sess-sonnet" },
+                cwd: project.cwd,
+                mode: "default",
+                archived: false,
+                createdAt: 1,
+                updatedAt: 1,
+              }),
+              updated_at: 1,
+            })}`;
+          }),
+        );
+        return yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          return yield* store.loadSnapshot();
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+      }),
+    );
+
+    expect(snapshot.bots.map((b) => [b.id, b.target])).toEqual([
+      ["bot-opus", { _tag: "Claude", model: "claude-opus-5-6", sessionId: "sess-opus" }],
+      ["bot-carbon", { _tag: "Gemini", model: "gemini-helium", sessionId: "sess-carbon" }],
+    ]);
+    expect(snapshot.chatSessions.map((s) => [s.id, s.target])).toEqual([
+      ["cs-legacy", { _tag: "Claude", model: "claude-sonnet-5-6", sessionId: "sess-sonnet" }],
+    ]);
   });
 });

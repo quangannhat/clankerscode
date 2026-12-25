@@ -53,6 +53,8 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       ChatSessionNotFound: (r) => `Session not found: ${r.chatSessionId}`,
       ChatSessionBusy: (r) => `Session ${r.chatSessionId} is busy with run ${r.activeTaskId}.`,
       ChatSessionArchived: (r) => `Session ${r.chatSessionId} is archived.`,
+      ChatSessionNotOneOff: (r) =>
+        `Session ${r.chatSessionId} belongs to a bot; change or delete the bot instead.`,
       AutoTurnLimitReached: (r) =>
         `Bot ${r.botId} reached its automated turn limit (${r.limit}) without human input.`,
     }),

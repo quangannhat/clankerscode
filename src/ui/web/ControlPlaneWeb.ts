@@ -57,6 +57,16 @@ import {
   LinkJiraProject,
   LoadRoutines,
   ResetBotSession,
+  DeleteChatSession,
+  EditedBot,
+  EditedChatSession,
+  type EditedItem,
+  itemEditFor,
+  ItemEditClosed,
+  RemoveBot,
+  targetChoice,
+  UpdateBot,
+  UpdateChatSession,
   RunRoutine,
   SendToChatSession,
   SetRoutinePaused,
@@ -334,6 +344,113 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const selectedBotMood: ClankerMood = Predicate.isNotUndefined(selectedBot)
       ? botStatus(selectedBot.id).mood
       : "idle";
+
+    /** The bot or one-off chat on screen, which its header can rename, re-model or delete. */
+    const shownItem: EditedItem | undefined = Predicate.isNotUndefined(selectedChatSession)
+      ? EditedChatSession.make({ chatSessionId: selectedChatSession.id })
+      : Predicate.isNotUndefined(selectedBot)
+        ? EditedBot.make({ botId: selectedBot.id })
+        : undefined;
+    const shownEdit = Predicate.isUndefined(shownItem)
+      ? ItemEditClosed.make({})
+      : itemEditFor(model.itemEdit, shownItem);
+
+    const renderItemButtons = (item: EditedItem, label: string) => [
+      h.button
+        .attr("type", "button")
+        .class("btn btn-sm")
+        .attr("aria-label", `Edit ${label}`)
+        .attr("aria-expanded", shownEdit._tag === "Editing" ? "true" : "false")
+        .on(
+          "click",
+          shownEdit._tag === "Editing"
+            ? ControlPlaneMessage.CancelledEdit()
+            : ControlPlaneMessage.StartedEditing({ item }),
+        )
+        .children("Edit"),
+      h.button
+        .attr("type", "button")
+        .class("btn btn-sm btn-danger")
+        .attr("aria-label", `Delete ${label}`)
+        .on("click", ControlPlaneMessage.RequestedDelete({ item }))
+        .children("Delete"),
+    ];
+
+    /** Under the header: the rename and model form, or the delete question. */
+    const renderItemEditPanel = (label: string, current: HarnessTarget) =>
+      Match.value(shownEdit).pipe(
+        Match.tagsExhaustive({
+          Closed: () => false as const,
+          Editing: (edit) =>
+            h.form
+              .class("item-edit")
+              .attr("aria-label", `Edit ${label}`)
+              .on("submit", ControlPlaneMessage.SubmittedEdit())
+              .children(
+                h.input
+                  .attr("aria-label", "Name")
+                  .value(edit.name)
+                  .on("input", ({ value }) => ControlPlaneMessage.ChangedEditName({ value })),
+                h.select
+                  .attr("aria-label", "Model")
+                  .value(targetChoice(edit.target))
+                  .on("change", ({ value }) => ControlPlaneMessage.PickedEditModel({ value }))
+                  .children(
+                    h.optgroup
+                      .attr("label", "Claude")
+                      .children(
+                        ...ClaudeModel.literals.map((m) =>
+                          h.option.key(`Claude/${m}`).attr("value", `Claude/${m}`).children(m),
+                        ),
+                      ),
+                    h.optgroup
+                      .attr("label", "Gemini")
+                      .children(
+                        ...GeminiModel.literals.map((m) =>
+                          h.option.key(`Gemini/${m}`).attr("value", `Gemini/${m}`).children(m),
+                        ),
+                      ),
+                  ),
+                edit.target._tag !== current._tag &&
+                  h.span
+                    .class("item-edit-note")
+                    .children(`${edit.target._tag} starts a fresh context.`),
+                h.button
+                  .attr("type", "submit")
+                  .class("btn btn-sm btn-primary")
+                  .disabled(h.isRunning(UpdateBot) || h.isRunning(UpdateChatSession))
+                  .children("Save"),
+                h.button
+                  .attr("type", "button")
+                  .class("btn btn-sm")
+                  .on("click", ControlPlaneMessage.CancelledEdit())
+                  .children("Cancel"),
+              ),
+          ConfirmingDelete: (edit) =>
+            h.div
+              .class("item-edit item-delete")
+              .attr("role", "group")
+              .attr("aria-label", `Delete ${label}?`)
+              .children(
+                h.span.children(
+                  edit.item._tag === "Bot"
+                    ? `Delete ${label}? Its sessions and run history go with it.`
+                    : `Delete ${label}? Its messages go with it.`,
+                ),
+                h.button
+                  .attr("type", "button")
+                  .class("btn btn-sm btn-danger")
+                  .disabled(h.isRunning(RemoveBot) || h.isRunning(DeleteChatSession))
+                  .on("click", ControlPlaneMessage.ConfirmedDelete())
+                  .children("Delete"),
+                h.button
+                  .attr("type", "button")
+                  .class("btn btn-sm")
+                  .on("click", ControlPlaneMessage.CancelledEdit())
+                  .children("Keep"),
+              ),
+        }),
+      );
 
     /** A bot's card, kept small: avatar, name, status, role and model. */
     const renderBotCard = (bot: BotConfig) => {
@@ -772,16 +889,15 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               h.span.class("bot-name").children(routine.name),
               h.span.class(badge.cls).children(badge.label),
             ),
-          h.div
-            .class("bot-meta")
-            .children(
-              h.span.class("chip").attr("title", routine.cron).children(describeCron(routine.cron)),
-              !routine.paused &&
-                Predicate.isNotNull(routine.nextRunAt) &&
-                h.span
-                  .attr("title", formatTimestamp(routine.nextRunAt))
-                  .children(`Next ${formatTimeUntil(routine.nextRunAt)}`),
-            ),
+          h.div.class("bot-meta routine-schedule-lines").children(
+            h.span.class("chip").attr("title", routine.cron).children(describeCron(routine.cron)),
+            !routine.paused &&
+              Predicate.isNotNull(routine.nextRunAt) &&
+              h.span
+                .class("routine-next-line")
+                .attr("title", formatTimestamp(routine.nextRunAt))
+                .children(`Next ${formatTimeUntil(routine.nextRunAt)}`),
+          ),
         );
     };
 
@@ -882,21 +998,25 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.header.class("chat-header").children(
             h.div.class("chat-header-row").children(
               h.div
-                .class("row-gap")
+                .class("routine-header-info")
                 .children(
                   h.strong.class("chat-title").children(selectedRoutine.name),
-                  h.span
-                    .class("chip")
-                    .attr("title", selectedRoutine.cron)
-                    .children(describeCron(selectedRoutine.cron)),
-                  selectedRoutine.paused
-                    ? h.span.class("badge badge-muted").children("Paused")
-                    : Predicate.isNotNull(selectedRoutine.nextRunAt) &&
-                        h.span
-                          .class("muted-text")
-                          .children(
-                            `Next: ${formatTimeUntil(selectedRoutine.nextRunAt)} (${formatTimestamp(selectedRoutine.nextRunAt)})`,
-                          ),
+                  h.div
+                    .class("routine-schedule-lines")
+                    .children(
+                      h.span
+                        .class("chip")
+                        .attr("title", selectedRoutine.cron)
+                        .children(describeCron(selectedRoutine.cron)),
+                      selectedRoutine.paused
+                        ? h.span.class("badge badge-muted").children("Paused")
+                        : Predicate.isNotNull(selectedRoutine.nextRunAt) &&
+                            h.span
+                              .class("muted-text routine-next-line")
+                              .children(
+                                `Next: ${formatTimeUntil(selectedRoutine.nextRunAt)} (${formatTimestamp(selectedRoutine.nextRunAt)})`,
+                              ),
+                    ),
                 ),
               h.div.class("row-gap").children(
                 h.button
@@ -2988,6 +3108,12 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             ),
                           h.div.class("row-gap").children(
                             renderContextMeter(selectedChatSession.contextUsage),
+                            ...renderItemButtons(
+                              EditedChatSession.make({ chatSessionId: selectedChatSession.id }),
+                              selectedChatSession.owner._tag === "OneOff"
+                                ? selectedChatSession.owner.title
+                                : selectedChatSession.id,
+                            ),
                             h.button
                               .attr("type", "button")
                               .class("btn btn-sm")
@@ -3014,6 +3140,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                               h.span
                                 .class(botStatus(selectedBot.id).badgeClass)
                                 .children(botStatus(selectedBot.id).badgeText),
+                              h.span.class("chip").children(selectedBot.target.model),
                               ...Option.toArray(
                                 Option.map(selectedBotSettings, (settings) =>
                                   h.span
@@ -3040,6 +3167,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                     }),
                                   )
                                   .children("Reset session"),
+                              ...renderItemButtons(
+                                EditedBot.make({ botId: selectedBot.id }),
+                                selectedBot.name,
+                              ),
                             ),
                           )
                         : h.div
@@ -3049,29 +3180,41 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                 .class("muted-text")
                                 .children("Select a bot or start a one-off chat"),
                             ),
+                    Predicate.isNotUndefined(selectedChatSession)
+                      ? renderItemEditPanel(
+                          selectedChatSession.owner._tag === "OneOff"
+                            ? selectedChatSession.owner.title
+                            : selectedChatSession.id,
+                          selectedChatSession.target,
+                        )
+                      : Predicate.isNotUndefined(selectedBot) &&
+                          renderItemEditPanel(selectedBot.name, selectedBot.target),
                   ),
+                  // Scrolls from the bottom (see .messages), so it opens on the latest turn.
                   h.div.class("messages").children(
-                    visibleTurns.length === 0 &&
-                      h.div.class("empty-chat").children(
-                        Predicate.isNotUndefined(selectedBot)
-                          ? clankerAvatar(h, {
-                              seed: avatarSeedOf(selectedBot.id),
-                              gear: gearOf(selectedBot.id),
-                              mood: selectedBotMood,
-                              size: "xl",
-                            })
-                          : h.img
-                              .class("mascot")
-                              .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                        h.p.children(
-                          Predicate.isNotUndefined(selectedChatSession)
-                            ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
-                            : Predicate.isNotUndefined(selectedBot)
-                              ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
-                              : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
+                    h.div.class("messages-inner").children(
+                      visibleTurns.length === 0 &&
+                        h.div.class("empty-chat").children(
+                          Predicate.isNotUndefined(selectedBot)
+                            ? clankerAvatar(h, {
+                                seed: avatarSeedOf(selectedBot.id),
+                                gear: gearOf(selectedBot.id),
+                                mood: selectedBotMood,
+                                size: "xl",
+                              })
+                            : h.img
+                                .class("mascot")
+                                .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                          h.p.children(
+                            Predicate.isNotUndefined(selectedChatSession)
+                              ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
+                              : Predicate.isNotUndefined(selectedBot)
+                                ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
+                                : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
+                          ),
                         ),
-                      ),
-                    ...visibleTurns.map(renderSessionTurn),
+                      ...visibleTurns.map(renderSessionTurn),
+                    ),
                   ),
                   Predicate.isNotNull(model.error) &&
                     h.p.attr("role", "alert").class("error-banner").children(model.error),

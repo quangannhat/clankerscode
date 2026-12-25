@@ -34,6 +34,10 @@ import {
   CopyRoutineOutput,
   CreateChatSession,
   DelegateTask,
+  DeleteChatSession,
+  RemoveBot,
+  UpdateBot,
+  UpdateChatSession,
   ImportJiraIssues,
   LinkJiraProject,
   LoadJiraLinks,
@@ -73,7 +77,7 @@ const claudeBot = decodeBot({
   id: "bot-claude",
   projectId: mainProject.id,
   name: "Claude Bot",
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
@@ -611,7 +615,7 @@ describe("ControlPlaneWeb", () => {
         const builderCard = HtmlLocator.role("button", { name: "@builder (Claude)" });
         s.expect(builderCard).toHaveText(/Builder/);
         s.expect(builderCard).toHaveText(/working/);
-        s.expect(builderCard).toHaveText(/claude-sonnet-4-6/);
+        s.expect(builderCard).toHaveText(/claude-sonnet-5-6/);
         // Small cards: no current work, last message or run stats.
         expect(textWithin(s.get(builderCard))).not.toMatch(
           /Wire the flux capacitor|Wire it|shipped|per task/i,
@@ -682,7 +686,7 @@ describe("ControlPlaneWeb", () => {
           id: ChatSessionId.make("sess-oneoff-1"),
           projectId: mainProject.id,
           owner: { _tag: "OneOff", title: NonBlankString.make("Quick triage") },
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           cwd: mainProject.cwd,
           mode: "default",
           archived: false,
@@ -711,6 +715,96 @@ describe("ControlPlaneWeb", () => {
               session: ChatSession.make({ ...created, archived: true, updatedAt: 3 }),
             }),
           );
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("renames, re-models and deletes a bot or chat from its header", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const chat = ChatSession.make({
+          id: ChatSessionId.make("sess-1"),
+          projectId: mainProject.id,
+          owner: { _tag: "OneOff", title: NonBlankString.make("Scratch") },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          cwd: mainProject.cwd,
+          mode: "default",
+          archived: false,
+          createdAt: 1,
+          updatedAt: 1,
+        });
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            roles: STARTER_ROLES,
+            bots: [claudeBot],
+            chatSessions: [chat],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        s.click(HtmlLocator.role("button", { name: "Claude Bot (Claude)" })).click(
+          HtmlLocator.role("button", { name: "Edit Claude Bot" }),
+        );
+        const form = HtmlLocator.role("form", { name: "Edit Claude Bot" });
+        s.expect(form).toExist();
+        s.type(HtmlLocator.role("textbox", { name: "Name" }), "@renamed").change(
+          HtmlLocator.role("combobox", { name: "Model" }),
+          "Gemini/gemini-helium",
+        );
+        s.expect(form).toHaveText(/Gemini starts a fresh context/);
+        s.click(HtmlLocator.role("button", { name: "Save" })).expectExact(UpdateBot);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: {
+            botId: claudeBot.id,
+            name: "@renamed",
+            target: { _tag: "Gemini", model: "gemini-helium" },
+          },
+        });
+        const renamed = decodeBot({
+          ...claudeBot,
+          name: "@renamed",
+          target: { _tag: "Gemini", model: "gemini-helium" },
+        });
+        s.resolve(UpdateBot, ControlPlaneMessage.BotUpdated({ bot: renamed }));
+        s.expect(form).toBeAbsent();
+        s.expect(HtmlLocator.role("button", { name: "@renamed (Gemini)" })).toExist();
+
+        // Deleting asks first
+        s.click(HtmlLocator.role("button", { name: "Delete @renamed" }));
+        s.expect(HtmlLocator.role("group", { name: "Delete @renamed?" })).toExist();
+        s.click(HtmlLocator.role("button", { name: "Delete" })).expectExact(RemoveBot);
+        s.resolve(RemoveBot, ControlPlaneMessage.BotRemoved({ botId: claudeBot.id }));
+        s.expect(HtmlLocator.role("button", { name: "@renamed (Gemini)" })).toBeAbsent();
+
+        s.click(HtmlLocator.role("button", { name: "Scratch (one-off Claude)" }))
+          .click(HtmlLocator.role("button", { name: "Edit Scratch" }))
+          .type(HtmlLocator.role("textbox", { name: "Name" }), "Triage")
+          .click(HtmlLocator.role("button", { name: "Save" }))
+          .expectExact(UpdateChatSession);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { chatSessionId: chat.id, title: "Triage", target: chat.target },
+        });
+        s.resolve(
+          UpdateChatSession,
+          ControlPlaneMessage.ChatSessionEdited({
+            session: ChatSession.make({
+              ...chat,
+              owner: { _tag: "OneOff", title: NonBlankString.make("Triage") },
+            }),
+          }),
+        );
+        s.click(HtmlLocator.role("button", { name: "Delete Triage" }))
+          .click(HtmlLocator.role("button", { name: "Delete" }))
+          .expectExact(DeleteChatSession);
+        s.resolve(
+          DeleteChatSession,
+          ControlPlaneMessage.ChatSessionDeleted({ chatSessionId: chat.id }),
+        );
+        s.expect(HtmlLocator.role("button", { name: "Triage (one-off Claude)" })).toBeAbsent();
       }).pipe(Effect.scoped),
     );
   });

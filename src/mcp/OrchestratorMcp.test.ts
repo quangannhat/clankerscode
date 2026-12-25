@@ -28,7 +28,7 @@ const lead = Schema.decodeUnknownSync(BotConfig)({
   id: "lead",
   projectId: "proj",
   name: "@lead",
-  target: { _tag: "Claude", model: "claude-opus-4-6" },
+  target: { _tag: "Claude", model: "claude-opus-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 const reviewer = Schema.decodeUnknownSync(BotConfig)({

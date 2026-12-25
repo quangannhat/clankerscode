@@ -54,7 +54,7 @@ export default defineRoutine({
     const llm = yield* RoutineLlm;
     const raw = yield* shell.run("printf 'PROJ-1 shipped\\nPROJ-2 shipped'");
     const formatted = yield* llm.complete({
-      target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
       prompt: "Format as bullets",
       input: raw,
     });

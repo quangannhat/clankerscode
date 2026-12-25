@@ -59,7 +59,7 @@ const runWithAdapter = <A, E>(
 ) => Effect.runPromise(effect.pipe(Effect.provide(makeClaudeAdapterLayer(queryFn))));
 
 const baseRequest: TurnRequest = {
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   prompt: "Hello Claude",
   cwd: "/tmp/project",
   mode: "plan",
@@ -138,7 +138,7 @@ describe("ClaudeAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({
             ...baseRequest,
-            target: { _tag: "Claude", model: "claude-opus-4-6", sessionId: resumeId },
+            target: { _tag: "Claude", model: "claude-opus-5-6", sessionId: resumeId },
             systemPrompt: "Be concise",
           }),
         );
@@ -146,7 +146,7 @@ describe("ClaudeAdapter", () => {
     );
 
     expect(capturedParams?.prompt).toBe("Hello Claude");
-    expect(capturedParams?.options.model).toBe("claude-opus-4-6");
+    expect(capturedParams?.options.model).toBe("claude-opus-5-6");
     expect(capturedParams?.options.cwd).toBe("/tmp/project");
     expect(capturedParams?.options.permissionMode).toBe("plan");
     expect(capturedParams?.options.resume).toBe("sess-prev");

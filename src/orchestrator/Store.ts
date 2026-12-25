@@ -72,6 +72,9 @@ const RowSchema = Schema.Struct({
   data: Schema.String,
 });
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(RowSchema));
+const decodeCounterRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ prefix: Schema.String, value: Schema.Finite })),
+);
 
 /**
  * Idempotently rewrites pre-`TaskOwner` / pre-`ApprovalOwner` task JSON rows:
@@ -292,6 +295,42 @@ const Migrations = SqliteMigrator.layer({
         }),
       );
     }),
+    // Update stored bots and chat sessions from retired 4.x / carbon / hydrogen model IDs
+    // to the current catalog (claude-sonnet-5-6, claude-opus-5-6, gemini-4-neon, gemini-helium).
+    "0007_model_catalog": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rewriteModels = (table: "bots" | "chat_sessions") =>
+        Effect.gen(function* () {
+          const tbl = sql(table);
+          yield* sql`UPDATE ${tbl}
+            SET data = json_set(data, '$.target.model', 'claude-opus-5-6')
+            WHERE json_extract(data, '$.target._tag') = 'Claude'
+              AND json_extract(data, '$.target.model') = 'claude-opus-4-6'`;
+          yield* sql`UPDATE ${tbl}
+            SET data = json_set(data, '$.target.model', 'claude-sonnet-5-6')
+            WHERE json_extract(data, '$.target._tag') = 'Claude'
+              AND json_extract(data, '$.target.model') NOT IN ('claude-sonnet-5-6', 'claude-opus-5-6')`;
+          yield* sql`UPDATE ${tbl}
+            SET data = json_set(data, '$.target.model', 'gemini-helium')
+            WHERE json_extract(data, '$.target._tag') = 'Gemini'
+              AND json_extract(data, '$.target.model') IN ('gemini-4-carbon', 'gemini-4-hydrogen')`;
+          yield* sql`UPDATE ${tbl}
+            SET data = json_set(data, '$.target.model', 'gemini-4-neon')
+            WHERE json_extract(data, '$.target._tag') = 'Gemini'
+              AND json_extract(data, '$.target.model') NOT IN ('gemini-4-neon', 'gemini-helium')`;
+        });
+      yield* rewriteModels("bots");
+      yield* rewriteModels("chat_sessions");
+    }),
+    // The highest run and session numbers handed out, kept when their rows are
+    // deleted, so a new run or chat never takes a deleted one's id.
+    "0008_id_counters": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE id_counters (
+        prefix TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      )`;
+    }),
   }),
 });
 
@@ -417,6 +456,16 @@ export class OrchestratorStore extends Context.Service<
           const workTaskRows = yield* selectData(
             sql`SELECT data FROM work_tasks ORDER BY rowid ASC`,
           );
+          const counterRows = yield* sql`SELECT prefix, value FROM id_counters`.pipe(
+            Effect.flatMap(decodeCounterRows),
+            Effect.orDie,
+          );
+          /** The next number for `prefix`: past every id in use and every one deleted. */
+          const highest = (ids: ReadonlyArray<string>, prefix: string) =>
+            Math.max(
+              extractMaxNumber(ids, prefix),
+              counterRows.find((r) => r.prefix === prefix)?.value ?? 0,
+            );
 
           const projects = yield* Effect.forEach(projectRows, (r) =>
             decodeProject(r.data).pipe(Effect.orDie),
@@ -442,7 +491,7 @@ export class OrchestratorStore extends Context.Service<
             chatSessions,
             tasks,
             workTasks,
-            nextCounter: extractMaxNumber(
+            nextCounter: highest(
               tasks.map((t) => t.id),
               "task-",
             ),
@@ -450,7 +499,7 @@ export class OrchestratorStore extends Context.Service<
               workTasks.map((w) => w.id),
               "wt-",
             ),
-            nextChatSessionCounter: extractMaxNumber(
+            nextChatSessionCounter: highest(
               chatSessions.map((s) => s.id),
               "sess-",
             ),
@@ -503,6 +552,18 @@ export class OrchestratorStore extends Context.Service<
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
+        /** Notes the highest run and session numbers so far, before rows go. */
+        const keepIdCounters = Effect.gen(function* () {
+          yield* sql`INSERT INTO id_counters (prefix, value)
+            SELECT 'task-', COALESCE(MAX(CAST(substr(id, 6) AS INTEGER)), 0)
+              FROM tasks WHERE id GLOB 'task-[0-9]*'
+            ON CONFLICT(prefix) DO UPDATE SET value = max(value, excluded.value)`;
+          yield* sql`INSERT INTO id_counters (prefix, value)
+            SELECT 'sess-', COALESCE(MAX(CAST(substr(id, 6) AS INTEGER)), 0)
+              FROM chat_sessions WHERE id GLOB 'sess-[0-9]*'
+            ON CONFLICT(prefix) DO UPDATE SET value = max(value, excluded.value)`;
+        });
+
         // Runs first: they point at the sessions and the bot.
         const deleteBot = Effect.fn("OrchestratorStore.sql.deleteBot")(function* (
           botId: BotId,
@@ -511,6 +572,7 @@ export class OrchestratorStore extends Context.Service<
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
+                yield* keepIdCounters;
                 yield* sql`DELETE FROM tasks WHERE bot_id = ${botId}`;
                 yield* Effect.forEach(chatSessionIds, (id) =>
                   Effect.gen(function* () {
@@ -530,6 +592,7 @@ export class OrchestratorStore extends Context.Service<
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
+                yield* keepIdCounters;
                 yield* sql`DELETE FROM tasks WHERE chat_session_id = ${chatSessionId}`;
                 yield* sql`DELETE FROM chat_sessions WHERE id = ${chatSessionId}`;
               }),

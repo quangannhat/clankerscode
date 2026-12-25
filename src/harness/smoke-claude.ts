@@ -23,7 +23,7 @@ const logEvent = Match.type<HarnessEvent>().pipe(
 
 const program = Effect.gen(function* () {
   const request = yield* Schema.decodeUnknownEffect(TurnRequest)({
-    target: { _tag: "Claude", model: "claude-haiku-4-5" },
+    target: { _tag: "Claude", model: "claude-sonnet-5-6" },
     prompt: "Reply with the exact word OK and nothing else.",
     cwd: process.cwd(),
     mode: "plan",

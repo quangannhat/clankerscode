@@ -21,6 +21,7 @@ import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts"
 import {
   ApprovalId,
   BotConfig,
+  ChatSession,
   ProjectConfig,
   RoleId,
   TaskId,
@@ -49,6 +50,10 @@ import {
   RemoveRole,
   UpdateRole,
   DelegateTask,
+  DeleteChatSession,
+  RemoveBot,
+  UpdateBot,
+  UpdateChatSession,
   ImportJiraIssues,
   LinkJiraProject,
   LoadJiraLinks,
@@ -89,7 +94,7 @@ const claudeBot = decodeBot({
   id: "bot-claude",
   projectId: mainProject.id,
   name: "Claude Bot",
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
@@ -153,6 +158,158 @@ describe("ControlPlaneLogic", () => {
         );
         expect(s.model.tasks).toHaveLength(1);
         expect(s.model.deltas[taskId]).toBe("Looks good");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("renames, re-models and deletes the bot or chat on screen", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const chat = Schema.decodeUnknownSync(ChatSession)({
+          id: "sess-1",
+          projectId: mainProject.id,
+          owner: { _tag: "OneOff", title: "Scratch" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6", sessionId: "harness-1" },
+          cwd: "/tmp/project",
+          mode: "default",
+          createdAt: 1,
+          updatedAt: 1,
+        });
+        const botRun = TaskRecord.make({
+          id: decodeTaskId("task-1"),
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: { _tag: "Done", prompt: "Go", output: "ok", sessionId: decodeSessionId("h-1") },
+        });
+        const chatRun = TaskRecord.make({
+          id: decodeTaskId("task-2"),
+          owner: { _tag: "OneOff", chatSessionId: chat.id },
+          state: {
+            _tag: "Done",
+            prompt: "Hi",
+            output: "hello",
+            sessionId: decodeSessionId("harness-1"),
+          },
+        });
+        // Done long ago by a bot since deleted
+        const oldWork = WorkTask.make({
+          id: decodeWorkTaskId("wt-1"),
+          projectId: mainProject.id,
+          title: "Old work",
+          description: "",
+          status: "done",
+          source: LocalTaskSource.make({}),
+          details: "",
+          activity: [
+            WorkTaskDispatchedActivity.make({
+              at: 1,
+              actor: UserActor.make({}),
+              botId: decodeBot({ ...claudeBot, id: "proj-main-old" }).id,
+              runId: decodeTaskId("task-0"),
+            }),
+          ],
+          updatedAt: 1,
+        });
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [chat],
+            workTasks: [oldWork],
+            tasks: [botRun, chatRun],
+          }),
+        );
+        const botItem = { _tag: "Bot", botId: claudeBot.id } as const;
+        const chatItem = { _tag: "ChatSession", chatSessionId: chat.id } as const;
+
+        // Starts from the bot as it is; a blank name or an unknown model changes nothing
+        s.send(ControlPlaneMessage.SelectedBot({ botId: claudeBot.id })).send(
+          ControlPlaneMessage.StartedEditing({ item: botItem }),
+        );
+        expect(s.model.itemEdit).toEqual({
+          _tag: "Editing",
+          item: botItem,
+          name: "Claude Bot",
+          target: claudeBot.target,
+        });
+        s.send(ControlPlaneMessage.ChangedEditName({ value: "  " })).send(
+          ControlPlaneMessage.SubmittedEdit(),
+        );
+        expect(s.model.error).toBe("Give it a name.");
+        expect(s.pending).toHaveLength(0);
+        s.send(ControlPlaneMessage.ChangedEditName({ value: " @renamed " }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-helium" }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-9" }))
+          .send(ControlPlaneMessage.SubmittedEdit())
+          .expectExact(UpdateBot);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: {
+            botId: claudeBot.id,
+            name: "@renamed",
+            target: { _tag: "Gemini", model: "gemini-helium" },
+          },
+        });
+        const renamed = decodeBot({
+          ...claudeBot,
+          name: "@renamed",
+          target: { _tag: "Gemini", model: "gemini-helium" },
+        });
+        s.resolve(UpdateBot, ControlPlaneMessage.BotUpdated({ bot: renamed }));
+        expect(s.model.bots).toEqual([renamed]);
+        expect(s.model.itemEdit._tag).toBe("Closed");
+
+        // Moving to another bot or chat drops an edit of the last one
+        s.send(ControlPlaneMessage.StartedEditing({ item: botItem })).send(
+          ControlPlaneMessage.SelectedChatSession({ chatSessionId: chat.id }),
+        );
+        expect(s.model.itemEdit._tag).toBe("Closed");
+
+        s.send(ControlPlaneMessage.StartedEditing({ item: chatItem }))
+          .send(ControlPlaneMessage.ChangedEditName({ value: "Renamed" }))
+          .send(ControlPlaneMessage.SubmittedEdit())
+          .expectExact(UpdateChatSession);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { chatSessionId: chat.id, title: "Renamed", target: chat.target },
+        });
+        s.resolve(
+          UpdateChatSession,
+          ControlPlaneMessage.ChatSessionEdited({
+            session: ChatSession.make({ ...chat, owner: { _tag: "OneOff", title: "Renamed" } }),
+          }),
+        );
+        expect(s.model.chatSessions[0]?.owner).toEqual({ _tag: "OneOff", title: "Renamed" });
+
+        // Deleting asks first, then takes the chat and its runs away
+        s.send(ControlPlaneMessage.RequestedDelete({ item: chatItem }));
+        expect(s.pending).toHaveLength(0);
+        s.send(ControlPlaneMessage.ConfirmedDelete()).expectExact(DeleteChatSession);
+        s.resolve(
+          DeleteChatSession,
+          ControlPlaneMessage.ChatSessionDeleted({ chatSessionId: chat.id }),
+        );
+        expect(s.model.chatSessions).toEqual([]);
+        expect(s.model.tasks).toEqual([botRun]);
+        expect(s.model.selection._tag).toBe("None");
+
+        s.send(ControlPlaneMessage.SelectedBot({ botId: claudeBot.id }))
+          .send(ControlPlaneMessage.RequestedDelete({ item: botItem }))
+          .send(ControlPlaneMessage.ConfirmedDelete())
+          .expectExact(RemoveBot);
+        s.resolve(RemoveBot, ControlPlaneMessage.BotRemoved({ botId: claudeBot.id }));
+        expect(s.model.bots).toEqual([]);
+        expect(s.model.tasks).toEqual([]);
+        expect(s.model.selection._tag).toBe("None");
+
+        // A new bot doesn't take an id the old work still names
+        s.send(ControlPlaneMessage.OpenedCreateDialog({ projectId: mainProject.id }))
+          .send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }))
+          .send(ControlPlaneMessage.ChangedNewBotField({ field: "name", value: "old" }))
+          .send(ControlPlaneMessage.SubmittedNewBot())
+          .expectExact(RegisterBot);
+        expect(s.pending[0]?.command.args).toMatchObject({ bot: { id: "proj-main-old-2" } });
+        s.resolve(RegisterBot, ControlPlaneMessage.CommandSucceeded());
       }).pipe(Effect.scoped),
     );
   });
@@ -626,7 +783,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           id: "bot-side",
           projectId: sideProject.id,
           name: "Side Bot",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
         });
 

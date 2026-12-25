@@ -27,7 +27,7 @@ describe("RoutingAdapter", () => {
     const onApproval: ApprovalHandler = () => Effect.succeed("allow");
 
     const claudeReq: TurnRequest = {
-      target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "default",

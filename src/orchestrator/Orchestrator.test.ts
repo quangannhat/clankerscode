@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { Deferred, Effect, Exit, Fiber, Layer, Queue, Schema, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, Predicate, Queue, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
   HarnessError,
+  NonBlankString,
   SessionId,
   SessionReady,
   StartupFailed,
@@ -31,6 +32,7 @@ const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
+const decodeNonBlank = Schema.decodeUnknownSync(NonBlankString);
 
 const mainProject = decodeProject({
   id: "proj-main",
@@ -42,7 +44,7 @@ const claudeBot = decodeBot({
   id: "bot-claude",
   projectId: mainProject.id,
   name: "Claude Reviewer",
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
@@ -647,21 +649,21 @@ describe("Orchestrator", () => {
           id: "bot-per-task",
           projectId: mainProject.id,
           name: "Builder",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
         });
         const perRunBot = decodeBot({
           id: "bot-per-run",
           projectId: mainProject.id,
           name: "Reviewer",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
         });
         const persistentBot = decodeBot({
           id: "bot-persistent",
           projectId: mainProject.id,
           name: "Lead",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
         });
         yield* orch.registerBot(perTaskBot);
@@ -793,7 +795,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Scratchpad",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           mode: "default",
         });
 
@@ -873,7 +875,7 @@ describe("Orchestrator", () => {
           const session = yield* orch.createChatSession({
             projectId: mainProject.id,
             title: "Busy check",
-            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
             mode: "default",
           });
 
@@ -994,7 +996,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Slow teardown",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           mode: "default",
         });
         const oneOffTask = yield* orch.sendToChatSession({
@@ -1064,14 +1066,14 @@ describe("Orchestrator", () => {
           id: "bot-master",
           projectId: mainProject.id,
           name: "@master",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
         });
         const dev1 = decodeBot({
           id: "bot-dev-1",
           projectId: mainProject.id,
           name: "@dev1",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
         });
         const dev2 = decodeBot({
@@ -1326,7 +1328,7 @@ describe("Orchestrator", () => {
             id: "bot-builder",
             projectId: mainProject.id,
             name: "@builder",
-            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
             role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
           });
           const reviewer = decodeBot({
@@ -1442,7 +1444,7 @@ describe("Orchestrator", () => {
           id: "bot-reviewer",
           projectId: mainProject.id,
           name: "@reviewer",
-          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
           role: { _tag: "Shared", roleId: reviewer.id },
         });
         yield* orch.registerBot(bot);
@@ -1518,5 +1520,143 @@ describe("Orchestrator", () => {
     expect(outcome.made.id).toBe("role-1");
     expect(outcome.afterCreate).toContain("role-1");
     expect(outcome.afterRemove).not.toContain("role-1");
+  });
+
+  it("renames, re-models and deletes bots and one-off chats", async () => {
+    const requests: Array<TurnRequest> = [];
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        requests.push(request);
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: decodeSessionId(`harness-${requests.length}`) }),
+          TurnCompleted.make({ sessionId: decodeSessionId(`harness-${requests.length}`) }),
+        ]);
+      },
+    });
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+    const reasonOf = (exit: Exit.Exit<unknown, { readonly reason: { readonly _tag: string } }>) =>
+      Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail"
+        ? exit.cause.reasons[0].error.reason._tag
+        : undefined;
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        const lead = decodeBot({
+          id: "bot-lead",
+          projectId: mainProject.id,
+          name: "@lead",
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
+        });
+        yield* orch.registerBot(lead);
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "One" }));
+
+        // Another model on the same harness keeps the conversation
+        const renamed = yield* orch.updateBot({
+          botId: lead.id,
+          name: decodeNonBlank("@boss"),
+          target: { _tag: "Claude", model: "claude-opus-5-6" },
+        });
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Two" }));
+        // Another harness starts afresh
+        yield* orch.updateBot({
+          botId: lead.id,
+          name: renamed.name,
+          target: { _tag: "Gemini", model: "gemini-helium" },
+        });
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Three" }));
+
+        const botSession = (yield* orch.listChatSessions()).find(
+          (cs) => cs.owner._tag === "Bot" && cs.owner.botId === lead.id,
+        );
+        if (Predicate.isUndefined(botSession)) return yield* Effect.die("no bot session");
+        const notOneOff = yield* Effect.exit(
+          orch.updateChatSession({
+            chatSessionId: botSession.id,
+            title: decodeNonBlank("Nope"),
+            target: botSession.target,
+          }),
+        );
+
+        const workTask = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: decodeNonBlank("Ship it") },
+          { _tag: "User" },
+        );
+        const dispatched = yield* orch.dispatchWorkTask(
+          { workTaskId: workTask.id, botId: lead.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(dispatched.taskId);
+        yield* orch.removeBot(lead.id);
+        const botsAfter = (yield* orch.listBots()).map((b) => b.id);
+        const sessionsAfter = (yield* orch.listChatSessions()).filter(
+          (cs) => cs.owner._tag !== "OneOff",
+        );
+        const runsAfter = yield* orch.listTasks();
+        const releasedTask = yield* orch.getWorkTask(workTask.id);
+
+        const chat = yield* orch.createChatSession({
+          projectId: mainProject.id,
+          title: decodeNonBlank("Scratch"),
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          mode: "default",
+        });
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: chat.id, prompt: decodeNonBlank("Hi") }),
+        );
+        const editedChat = yield* orch.updateChatSession({
+          chatSessionId: chat.id,
+          title: decodeNonBlank("Renamed"),
+          target: { _tag: "Claude", model: "claude-opus-5-6" },
+        });
+        yield* orch.deleteChatSession(chat.id);
+        const deletedChat = yield* Effect.exit(orch.getChatSession(chat.id));
+        const chatRunsAfter = (yield* orch.listTasks()).filter(
+          (t) => t.owner.chatSessionId === chat.id,
+        );
+        return {
+          renamed,
+          notOneOff,
+          botsAfter,
+          sessionsAfter,
+          runsAfter,
+          releasedTask,
+          editedChat,
+          deletedChat,
+          chatRunsAfter,
+        };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(outcome.renamed.name).toBe("@boss");
+    expect(
+      requests.slice(0, 3).map((r) => [r.target._tag, r.target.model, r.target.sessionId]),
+    ).toEqual([
+      ["Claude", "claude-sonnet-5-6", undefined],
+      ["Claude", "claude-opus-5-6", "harness-1"],
+      ["Gemini", "gemini-helium", undefined],
+    ]);
+    expect(reasonOf(outcome.notOneOff)).toBe("ChatSessionNotOneOff");
+    expect(outcome.botsAfter).not.toContain("bot-lead");
+    expect(outcome.sessionsAfter).toEqual([]);
+    expect(outcome.runsAfter).toEqual([]);
+    expect(outcome.releasedTask.assignedBotId).toBeUndefined();
+    expect(outcome.releasedTask.activity.at(-1)).toMatchObject({
+      _tag: "Note",
+      text: expect.stringContaining("@boss was deleted"),
+    });
+    expect(outcome.editedChat.owner).toEqual({ _tag: "OneOff", title: "Renamed" });
+    // Same harness: the chat keeps its conversation
+    expect(outcome.editedChat.target).toEqual({
+      _tag: "Claude",
+      model: "claude-opus-5-6",
+      sessionId: "harness-5",
+    });
+    expect(reasonOf(outcome.deletedChat)).toBe("ChatSessionNotFound");
+    expect(outcome.chatRunsAfter).toEqual([]);
   });
 });

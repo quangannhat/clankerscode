@@ -19,6 +19,8 @@ import {
   RoleId,
   RoleInput,
   SendToChatSessionInput,
+  UpdateBotInput,
+  UpdateChatSessionInput,
   TaskId,
   TaskRecord,
   WorkTask,
@@ -101,6 +103,24 @@ export class OrchestratorRpcs extends RpcGroup.make(
   }),
   Rpc.make("ResetBotSession", {
     payload: { botId: BotId },
+    error: OrchestratorError,
+  }),
+  Rpc.make("UpdateBot", {
+    payload: UpdateBotInput,
+    success: BotConfig,
+    error: OrchestratorError,
+  }),
+  Rpc.make("RemoveBot", {
+    payload: { botId: BotId },
+    error: OrchestratorError,
+  }),
+  Rpc.make("UpdateChatSession", {
+    payload: UpdateChatSessionInput,
+    success: ChatSession,
+    error: OrchestratorError,
+  }),
+  Rpc.make("DeleteChatSession", {
+    payload: { chatSessionId: ChatSessionId },
     error: OrchestratorError,
   }),
   Rpc.make("ListWorkTasks", {

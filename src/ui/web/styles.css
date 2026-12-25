@@ -285,18 +285,52 @@ body {
   flex-wrap: wrap;
 }
 
+/* Rename / model / delete, under the chat header. */
+.item-edit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  font-size: 12.5px;
+}
+.item-edit input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.item-edit-note {
+  font-size: 11.5px;
+  color: var(--warn);
+}
+.item-delete {
+  color: var(--danger);
+}
+
 .chat-title {
   font-size: 15px;
   font-weight: 700;
 }
 
+/*
+ * Reversed so scrolling starts at the bottom: a chat opens on its latest turn
+ * and stays there as replies stream in. The one inner block keeps the turns in
+ * reading order, and its auto bottom margin keeps a short chat at the top.
+ */
 .messages {
   flex: 1;
   overflow-y: auto;
   padding: 16px;
   display: flex;
+  flex-direction: column-reverse;
+}
+
+.messages-inner {
+  display: flex;
   flex-direction: column;
   gap: 16px;
+  margin-bottom: auto;
 }
 
 .empty-chat {
@@ -1166,6 +1200,20 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.routine-header-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.routine-schedule-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.routine-next-line {
+  font-size: 12px;
 }
 .routine-load-error {
   padding: 10px 12px;

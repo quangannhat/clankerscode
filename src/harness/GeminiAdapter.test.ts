@@ -302,7 +302,7 @@ describe("GeminiAdapter", () => {
         result: {
           sessionId: "gem-prev-1",
           configOptions: [
-            { id: "model", category: "model", currentValue: "gemini-4-carbon" },
+            { id: "model", category: "model", currentValue: "gemini-helium" },
             {
               id: "mode",
               category: "mode",
@@ -360,7 +360,7 @@ describe("GeminiAdapter", () => {
         id: 2,
         result: {
           sessionId: "gem-prev-1",
-          models: { currentModelId: "gemini-4-carbon" },
+          models: { currentModelId: "gemini-helium" },
           modes: { currentModeId: "default", availableModes: [{ id: "read_only" }] },
         },
       }),
@@ -522,7 +522,7 @@ describe("GeminiAdapter", () => {
           Stream.runCollect(
             adapter.runTurn({
               ...baseRequest,
-              target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+              target: { _tag: "Claude", model: "claude-sonnet-5-6" },
             }),
           ),
         );

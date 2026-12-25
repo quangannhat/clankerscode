@@ -12,18 +12,10 @@ export type ToolCallId = typeof ToolCallId.Type;
 export const HarnessId = Schema.Literals(["claude", "gemini"]);
 export type HarnessId = typeof HarnessId.Type;
 
-export const ClaudeModel = Schema.Literals([
-  "claude-sonnet-4-6",
-  "claude-opus-4-6",
-  "claude-haiku-4-5",
-]);
+export const ClaudeModel = Schema.Literals(["claude-sonnet-5-6", "claude-opus-5-6"]);
 export type ClaudeModel = typeof ClaudeModel.Type;
 
-export const GeminiModel = Schema.Literals([
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-4-hydrogen",
-]);
+export const GeminiModel = Schema.Literals(["gemini-4-neon", "gemini-helium"]);
 export type GeminiModel = typeof GeminiModel.Type;
 
 export const ClaudeTarget = Schema.TaggedStruct("Claude", {

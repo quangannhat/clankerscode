@@ -26,7 +26,7 @@ const bot = decodeBot({
   id: "bot-rpc",
   projectId: project.id,
   name: "@lead",
-  target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
   role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 

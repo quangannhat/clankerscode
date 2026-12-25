@@ -33,6 +33,8 @@ import {
   SessionScope,
   TaskId,
   TaskRecord,
+  UpdateBotInput,
+  UpdateChatSessionInput,
   WorkTask,
   WorkTaskId,
   type WorkTaskActor,
@@ -103,6 +105,50 @@ export const SelectionChatSession = Schema.TaggedStruct("ChatSession", {
 });
 export const ActiveSelection = Schema.Union([SelectionNone, SelectionBot, SelectionChatSession]);
 export type ActiveSelection = typeof ActiveSelection.Type;
+
+/** What the header edits: the bot or the one-off chat on screen. */
+export const EditedBot = Schema.TaggedStruct("Bot", { botId: BotId });
+export const EditedChatSession = Schema.TaggedStruct("ChatSession", {
+  chatSessionId: ChatSessionId,
+});
+export const EditedItem = Schema.Union([EditedBot, EditedChatSession]);
+export type EditedItem = typeof EditedItem.Type;
+
+export const ItemEditClosed = Schema.TaggedStruct("Closed", {});
+/** Renaming and picking the model; `name` is the bot's name or the chat's title. */
+export const ItemEditing = Schema.TaggedStruct("Editing", {
+  item: EditedItem,
+  name: Schema.String,
+  target: HarnessTarget,
+});
+/** Asked to delete, waiting for a yes. */
+export const ItemConfirmingDelete = Schema.TaggedStruct("ConfirmingDelete", { item: EditedItem });
+export const ItemEdit = Schema.Union([ItemEditClosed, ItemEditing, ItemConfirmingDelete]);
+export type ItemEdit = typeof ItemEdit.Type;
+
+const sameItem = (a: EditedItem, b: EditedItem): boolean =>
+  Match.value(a).pipe(
+    Match.tagsExhaustive({
+      Bot: ({ botId }) => b._tag === "Bot" && b.botId === botId,
+      ChatSession: ({ chatSessionId }) =>
+        b._tag === "ChatSession" && b.chatSessionId === chatSessionId,
+    }),
+  );
+
+/** The edit in progress for `item`, if that's what the header is editing. */
+export const itemEditFor = (edit: ItemEdit, item: EditedItem): ItemEdit =>
+  edit._tag !== "Closed" && sameItem(edit.item, item) ? edit : ItemEditClosed.make({});
+
+/** A model select's value, e.g. "Claude/claude-sonnet-5-6". */
+export const targetChoice = (target: HarnessTarget): string => `${target._tag}/${target.model}`;
+const decodeTarget = Schema.decodeUnknownOption(HarnessTarget);
+const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
+const targetOfChoice = (value: string): Option.Option<HarnessTarget> => {
+  const slash = value.indexOf("/");
+  return slash < 0
+    ? Option.none()
+    : decodeTarget({ _tag: value.slice(0, slash), model: value.slice(slash + 1) });
+};
 
 export const NewProjectField = Schema.Literals(["name", "cwd"]);
 export type NewProjectField = typeof NewProjectField.Type;
@@ -750,6 +796,35 @@ export const newBotId = (projectId: ProjectId, name: string): string => {
 };
 
 /**
+ * Bot ids taken: by bots now, and by any bot a task's history names. A renamed
+ * bot keeps its id, and a deleted one's stays in that history, so a new bot
+ * with the same name gets a numbered id instead.
+ */
+const botIdsInUse = (model: {
+  readonly bots: ReadonlyArray<BotConfig>;
+  readonly workTasks: ReadonlyArray<WorkTask>;
+}): ReadonlySet<string> =>
+  new Set([
+    ...model.bots.map((b) => b.id),
+    ...model.workTasks.flatMap((w) =>
+      [
+        w.assignedBotId,
+        ...w.activity.flatMap((a) => [
+          a.actor._tag === "Bot" ? a.actor.botId : undefined,
+          a._tag === "Dispatched" ? a.botId : undefined,
+        ]),
+      ].filter(Predicate.isNotUndefined),
+    ),
+  ]);
+
+const unusedBotId = (base: string, taken: ReadonlySet<string>): string => {
+  if (base.length === 0 || !taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+};
+
+/**
  * Candidate faces in a picker batch, from the form's nonce and a round counter so
  * `update` stays pure. Ids never contain ".", so a picked face can't equal another
  * bot's automatic (id-seeded) one.
@@ -808,6 +883,17 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   RequestedArchiveSession: { chatSessionId: ChatSessionId },
   ChatSessionArchived: { session: ChatSession },
   RequestedResetBotSession: { botId: BotId },
+  StartedEditing: { item: EditedItem },
+  ChangedEditName: { value: Schema.String },
+  PickedEditModel: { value: Schema.String },
+  CancelledEdit: {},
+  SubmittedEdit: {},
+  BotUpdated: { bot: BotConfig },
+  ChatSessionEdited: { session: ChatSession },
+  RequestedDelete: { item: EditedItem },
+  ConfirmedDelete: {},
+  BotRemoved: { botId: BotId },
+  ChatSessionDeleted: { chatSessionId: ChatSessionId },
   OpenedNewWorkTaskForm: { projectId: ProjectId },
   ClosedNewWorkTaskForm: {},
   ChangedNewWorkTaskField: { field: NewWorkTaskField, value: Schema.String },
@@ -1086,6 +1172,68 @@ export class ResetBotSession extends Command.Service<ResetBotSession>()(
     Effect.gen(function* () {
       const client = yield* OrchestratorClient;
       return ({ botId }) => mapUnitCommand(client.resetBotSession(botId));
+    }),
+  );
+}
+
+export class UpdateBot extends Command.Service<UpdateBot>()("clankerscode/ui/UpdateBot", {
+  args: { input: UpdateBotInput },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) =>
+        mapCommand(client.updateBot(input), (bot) => ControlPlaneMessage.BotUpdated({ bot }));
+    }),
+  );
+}
+
+export class RemoveBot extends Command.Service<RemoveBot>()("clankerscode/ui/RemoveBot", {
+  args: { botId: BotId },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ botId }) =>
+        mapCommand(client.removeBot(botId), () => ControlPlaneMessage.BotRemoved({ botId }));
+    }),
+  );
+}
+
+export class UpdateChatSession extends Command.Service<UpdateChatSession>()(
+  "clankerscode/ui/UpdateChatSession",
+  {
+    args: { input: UpdateChatSessionInput },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) =>
+        mapCommand(client.updateChatSession(input), (session) =>
+          ControlPlaneMessage.ChatSessionEdited({ session }),
+        );
+    }),
+  );
+}
+
+export class DeleteChatSession extends Command.Service<DeleteChatSession>()(
+  "clankerscode/ui/DeleteChatSession",
+  {
+    args: { chatSessionId: ChatSessionId },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ chatSessionId }) =>
+        mapCommand(client.deleteChatSession(chatSessionId), () =>
+          ControlPlaneMessage.ChatSessionDeleted({ chatSessionId }),
+        );
     }),
   );
 }
@@ -1454,6 +1602,10 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   SendToChatSession.layer,
   ArchiveChatSession.layer,
   ResetBotSession.layer,
+  UpdateBot.layer,
+  RemoveBot.layer,
+  UpdateChatSession.layer,
+  DeleteChatSession.layer,
   CreateWorkTask.layer,
   DispatchWorkTask.layer,
   DelegateTask.layer,
@@ -1465,6 +1617,8 @@ export const ControlPlaneModel = Schema.Struct({
   workspaceArea: WorkspaceArea,
   sidebarTab: SidebarTab,
   collapsedSidebarGroups: Schema.Array(SidebarGroup),
+  /** Renaming, re-modelling or deleting the bot or chat on screen. */
+  itemEdit: ItemEdit,
   /** Everything on screen is scoped to this project. */
   selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
@@ -1626,6 +1780,7 @@ export const ControlPlaneLogic = Component.define({
       workspaceArea: "projects",
       sidebarTab: "sessions",
       collapsedSidebarGroups: [],
+      itemEdit: ItemEditClosed.make({}),
       selectedProjectId: null,
       projects: [],
       roles: [],
@@ -1679,6 +1834,7 @@ export const ControlPlaneLogic = Component.define({
       return $.evolve({
         ...switchProject($.model, bot.projectId),
         selection: SelectionBot.make({ botId }),
+        itemEdit: itemEditFor($.model.itemEdit, EditedBot.make({ botId })),
         error: null,
       });
     },
@@ -1691,6 +1847,7 @@ export const ControlPlaneLogic = Component.define({
         ...switchProject($.model, session.projectId),
         selection: SelectionChatSession.make({ chatSessionId }),
         sidebarTab: "sessions",
+        itemEdit: itemEditFor($.model.itemEdit, EditedChatSession.make({ chatSessionId })),
         error: null,
       });
     },
@@ -2138,7 +2295,7 @@ export const ControlPlaneLogic = Component.define({
       const dialog = $.model.createDialog;
       if (dialog._tag !== "Bot") return $.model;
       const form = dialog.form;
-      const rawId = newBotId(form.projectId, form.name);
+      const rawId = unusedBotId(newBotId(form.projectId, form.name), botIdsInUse($.model));
       const avatarSeed = newBotAvatarSeed(form);
       const role = Match.value(form.role).pipe(
         Match.tagsExhaustive({
@@ -2267,6 +2424,134 @@ export const ControlPlaneLogic = Component.define({
     ChatSessionArchived: ($, { session }) =>
       $.evolve({ ...applyChatSessionUpdate($.model, session), error: null }),
     RequestedResetBotSession: ($, { botId }) => $.run(ResetBotSession.make({ botId })),
+    StartedEditing: ($, { item }) => {
+      const current = Match.value(item).pipe(
+        Match.tagsExhaustive({
+          Bot: ({ botId }) =>
+            Option.map(Option.fromUndefinedOr($.model.bots.find((b) => b.id === botId)), (bot) => ({
+              name: bot.name,
+              target: bot.target,
+            })),
+          ChatSession: ({ chatSessionId }) =>
+            Option.flatMap(
+              Option.fromUndefinedOr($.model.chatSessions.find((cs) => cs.id === chatSessionId)),
+              (session) =>
+                session.owner._tag === "OneOff"
+                  ? Option.some({ name: session.owner.title, target: session.target })
+                  : Option.none(),
+            ),
+        }),
+      );
+      return Option.match(current, {
+        onNone: () => $.model,
+        onSome: ({ name, target }) =>
+          $.evolve({ itemEdit: ItemEditing.make({ item, name, target }), error: null }),
+      });
+    },
+    ChangedEditName: ($, { value }) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "Editing") return $.model;
+      return $.evolve({ itemEdit: ItemEditing.make({ ...edit, name: value }) });
+    },
+    PickedEditModel: ($, { value }) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "Editing") return $.model;
+      return Option.match(targetOfChoice(value), {
+        onNone: () => $.model,
+        onSome: (target) => $.evolve({ itemEdit: ItemEditing.make({ ...edit, target }) }),
+      });
+    },
+    CancelledEdit: ($) => $.evolve({ itemEdit: ItemEditClosed.make({}), error: null }),
+    SubmittedEdit: ($) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "Editing") return $.model;
+      return Option.match(decodeNonBlankOption(edit.name.trim()), {
+        onNone: () => $.evolve({ error: "Give it a name." }),
+        onSome: (name) =>
+          Match.value(edit.item).pipe(
+            Match.tagsExhaustive({
+              Bot: ({ botId }) =>
+                $.evolve({ error: null }).run(
+                  UpdateBot.make({
+                    input: UpdateBotInput.make({ botId, name, target: edit.target }),
+                  }),
+                ),
+              ChatSession: ({ chatSessionId }) =>
+                $.evolve({ error: null }).run(
+                  UpdateChatSession.make({
+                    input: UpdateChatSessionInput.make({
+                      chatSessionId,
+                      title: name,
+                      target: edit.target,
+                    }),
+                  }),
+                ),
+            }),
+          ),
+      });
+    },
+    BotUpdated: ($, { bot }) =>
+      $.evolve({
+        bots: upsertById($.model.bots, bot),
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      }),
+    ChatSessionEdited: ($, { session }) =>
+      $.evolve({
+        ...applyChatSessionUpdate($.model, session),
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      }),
+    RequestedDelete: ($, { item }) =>
+      $.evolve({ itemEdit: ItemConfirmingDelete.make({ item }), error: null }),
+    ConfirmedDelete: ($) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "ConfirmingDelete") return $.model;
+      return Match.value(edit.item).pipe(
+        Match.tagsExhaustive({
+          Bot: ({ botId }) => $.evolve({ error: null }).run(RemoveBot.make({ botId })),
+          ChatSession: ({ chatSessionId }) =>
+            $.evolve({ error: null }).run(DeleteChatSession.make({ chatSessionId })),
+        }),
+      );
+    },
+    BotRemoved: ($, { botId }) => {
+      const sessionIds = new Set(
+        $.model.chatSessions
+          .filter((cs) => cs.owner._tag !== "OneOff" && cs.owner.botId === botId)
+          .map((cs) => cs.id),
+      );
+      return $.evolve({
+        bots: $.model.bots.filter((b) => b.id !== botId),
+        chatSessions: $.model.chatSessions.filter((cs) => !sessionIds.has(cs.id)),
+        tasks: $.model.tasks.filter(
+          (t) =>
+            !(t.owner._tag === "Bot" && t.owner.botId === botId) &&
+            !(
+              Predicate.isNotUndefined(t.owner.chatSessionId) &&
+              sessionIds.has(t.owner.chatSessionId)
+            ),
+        ),
+        selection:
+          $.model.selection._tag === "Bot" && $.model.selection.botId === botId
+            ? SelectionNone.make({})
+            : $.model.selection,
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      });
+    },
+    ChatSessionDeleted: ($, { chatSessionId }) =>
+      $.evolve({
+        chatSessions: $.model.chatSessions.filter((cs) => cs.id !== chatSessionId),
+        tasks: $.model.tasks.filter((t) => t.owner.chatSessionId !== chatSessionId),
+        selection:
+          $.model.selection._tag === "ChatSession" &&
+          $.model.selection.chatSessionId === chatSessionId
+            ? SelectionNone.make({})
+            : $.model.selection,
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      }),
     OpenedNewWorkTaskForm: ($, { projectId }) =>
       $.evolve({
         newWorkTaskForm:

@@ -20,6 +20,8 @@ import {
   type RoleInput,
   type ProjectId,
   SendToChatSessionInput,
+  type UpdateBotInput,
+  type UpdateChatSessionInput,
   TaskId,
   TaskRecord,
   WorkTask,
@@ -94,6 +96,12 @@ export class OrchestratorClient extends Context.Service<
       chatSessionId: ChatSessionId,
     ) => Effect.Effect<ChatSession, ClientError>;
     readonly resetBotSession: (botId: BotId) => Effect.Effect<void, ClientError>;
+    readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotConfig, ClientError>;
+    readonly removeBot: (botId: BotId) => Effect.Effect<void, ClientError>;
+    readonly updateChatSession: (
+      input: UpdateChatSessionInput,
+    ) => Effect.Effect<ChatSession, ClientError>;
+    readonly deleteChatSession: (chatSessionId: ChatSessionId) => Effect.Effect<void, ClientError>;
     readonly listWorkTasks: () => Effect.Effect<ReadonlyArray<WorkTask>, ClientError>;
     readonly createWorkTask: (input: CreateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
     readonly dispatchWorkTask: (
@@ -160,6 +168,12 @@ export class OrchestratorClient extends Context.Service<
         rpc.ArchiveChatSession({ chatSessionId }).pipe(Effect.mapError(toClientError)),
       resetBotSession: (botId) =>
         rpc.ResetBotSession({ botId }).pipe(Effect.mapError(toClientError)),
+      updateBot: (input) => rpc.UpdateBot(input).pipe(Effect.mapError(toClientError)),
+      removeBot: (botId) => rpc.RemoveBot({ botId }).pipe(Effect.mapError(toClientError)),
+      updateChatSession: (input) =>
+        rpc.UpdateChatSession(input).pipe(Effect.mapError(toClientError)),
+      deleteChatSession: (chatSessionId) =>
+        rpc.DeleteChatSession({ chatSessionId }).pipe(Effect.mapError(toClientError)),
       listWorkTasks: () => rpc.ListWorkTasks().pipe(Effect.mapError(toClientError)),
       createWorkTask: (input) => rpc.CreateWorkTask(input).pipe(Effect.mapError(toClientError)),
       dispatchWorkTask: (input) => rpc.DispatchWorkTask(input).pipe(Effect.mapError(toClientError)),
