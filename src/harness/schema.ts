@@ -9,6 +9,9 @@ export type SessionId = typeof SessionId.Type;
 export const ToolCallId = Schema.NonEmptyString.pipe(Schema.brand("ToolCallId"));
 export type ToolCallId = typeof ToolCallId.Type;
 
+export const SubagentId = Schema.NonEmptyString.pipe(Schema.brand("SubagentId"));
+export type SubagentId = typeof SubagentId.Type;
+
 export const HarnessId = Schema.Literals(["claude", "gemini"]);
 export type HarnessId = typeof HarnessId.Type;
 
@@ -58,11 +61,23 @@ export const McpServerSpec = Schema.Struct({
 });
 export type McpServerSpec = typeof McpServerSpec.Type;
 
+/**
+ * How much a session loads at startup. Settings, permission rules and project
+ * instructions always apply.
+ * - `slim`: core coding tools only and no personal connectors, for delegated workers.
+ * - `full`: every tool and connector the user has.
+ *
+ * Only Claude honours it; `agy` has no equivalent.
+ */
+export const SessionSetup = Schema.Literals(["slim", "full"]);
+export type SessionSetup = typeof SessionSetup.Type;
+
 export const TurnRequest = Schema.Struct({
   target: HarnessTarget,
   prompt: NonBlankString,
   cwd: NonBlankString,
   mode: PermissionMode,
+  setup: SessionSetup,
   systemPrompt: Schema.optionalKey(NonBlankString),
   /** Empty when the turn gets no MCP servers. */
   mcpServers: Schema.Array(McpServerSpec),
@@ -98,6 +113,18 @@ export const ToolFailed = Schema.TaggedStruct("ToolFailed", {
 });
 export type ToolFailed = typeof ToolFailed.Type;
 
+/** A helper the harness runs natively inside a turn, as last reported by the harness. */
+export const Subagent = Schema.Struct({
+  id: SubagentId,
+  description: Schema.NonEmptyString,
+  status: Schema.Literals(["running", "completed", "failed", "stopped"]),
+  totalTokens: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type Subagent = typeof Subagent.Type;
+
+export const SubagentUpdated = Schema.TaggedStruct("SubagentUpdated", { subagent: Subagent });
+export type SubagentUpdated = typeof SubagentUpdated.Type;
+
 export const ContextUsage = Schema.Struct({
   usedTokens: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   maxTokens: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
@@ -109,6 +136,7 @@ export const ContextUsageUpdated = Schema.TaggedStruct("ContextUsageUpdated", {
 });
 export type ContextUsageUpdated = typeof ContextUsageUpdated.Type;
 
+/** The last event of a turn, once any background subagents have reported back too. */
 export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
   sessionId: SessionId,
   costUsd: Schema.optionalKey(Schema.Finite),
@@ -121,6 +149,7 @@ export const HarnessEvent = Schema.Union([
   ToolStarted,
   ToolSucceeded,
   ToolFailed,
+  SubagentUpdated,
   ContextUsageUpdated,
   TurnCompleted,
 ]);

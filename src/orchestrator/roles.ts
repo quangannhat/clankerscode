@@ -21,7 +21,7 @@ export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schem
     shortName: "Lead",
     botName: "@lead",
     mode: "default",
-    sessionScope: "persistent",
+    workerSetup: "slim",
     systemPrompt:
       "You are the technical lead and coordinator. Break goals into clear, minimal tasks, keep session chat replies concise (1-3 lines), and put detailed plans, progress notes, and summaries into task details.",
     gear: { hat: "crown", face: "none", prop: "pointer", back: "none" },
@@ -32,7 +32,7 @@ export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schem
     shortName: "Builder",
     botName: "@builder",
     mode: "auto",
-    sessionScope: "per_task",
+    workerSetup: "slim",
     systemPrompt:
       "You are an implementation engineer. Build small, clean vertical slices using strict types and discriminated unions (zero casts). Verify formatting, lint, typecheck, and tests before reporting completion.",
     gear: { hat: "hardhat", face: "none", prop: "hammer", back: "none" },
@@ -43,7 +43,7 @@ export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schem
     shortName: "Reviewer",
     botName: "@reviewer",
     mode: "plan",
-    sessionScope: "per_run",
+    workerSetup: "slim",
     systemPrompt:
       "You are a strict read-only code and architecture reviewer. Never modify files. Focus on real bugs, race conditions, lifecycle flaws, and illegal representable states, citing exact file paths and line numbers.",
     gear: { hat: "none", face: "monocle", prop: "magnifier", back: "none" },
@@ -54,7 +54,7 @@ export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schem
     shortName: "Researcher",
     botName: "@researcher",
     mode: "plan",
-    sessionScope: "per_run",
+    workerSetup: "slim",
     systemPrompt:
       "You are a read-only codebase researcher. Map modules, interfaces, and architectural trade-offs concisely so the team can decide the simplest design before writing code.",
     gear: { hat: "mortarboard", face: "none", prop: "flask", back: "none" },
@@ -65,7 +65,7 @@ export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schem
     shortName: "QA",
     botName: "@qa",
     mode: "auto",
-    sessionScope: "per_task",
+    workerSetup: "slim",
     systemPrompt:
       "You are a QA and test engineer. Write focused contract, edge-case, and regression tests that prove real behavior across failure, cancellation, and concurrency boundaries.",
     gear: { hat: "none", face: "none", prop: "clipboard", back: "net" },
@@ -83,7 +83,7 @@ export const sharedRoleOf = (
 
 export const settingsOfRole = (role: Role | typeof BotOwnRole.Type): BotSettings => ({
   mode: role.mode,
-  sessionScope: role.sessionScope,
+  workerSetup: role.workerSetup,
   systemPrompt: role.systemPrompt,
 });
 

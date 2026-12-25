@@ -69,6 +69,19 @@ const InitializeResultSchema = Schema.Struct({
 });
 const decodeInitializeResult = Schema.decodeUnknownEffect(InitializeResultSchema);
 
+/** How `agy` says it can append a role to its own system prompt. */
+const advertisesSystemPromptAppend = Schema.is(
+  Schema.Struct({
+    agentCapabilities: Schema.Struct({
+      _meta: Schema.Struct({
+        antigravity: Schema.Struct({
+          systemPrompt: Schema.Struct({ append: Schema.Literal(true) }),
+        }),
+      }),
+    }),
+  }),
+);
+
 const ConfigOptionValueSchema = Schema.Struct({
   value: Schema.optionalKey(Schema.String),
   id: Schema.optionalKey(Schema.String),
@@ -143,7 +156,8 @@ const toTurnFailed = (message: string): HarnessError =>
     reason: new TurnFailed({ harness: "gemini", message }),
   });
 
-const formatAcpPrompt = (request: TurnRequest): string =>
+/** For agents that take no system prompt: the role opens the conversation, once. */
+const promptWithRole = (request: TurnRequest): string =>
   Predicate.isNotUndefined(request.systemPrompt)
     ? `[Role & Instructions]\n${request.systemPrompt}\n\n[User Request]\n${request.prompt}`
     : request.prompt;
@@ -772,6 +786,17 @@ export const makeGeminiAdapter = (
           ? initParsed.value.agentCapabilities
           : undefined;
 
+        const systemPrompt = request.systemPrompt;
+        const appendsSystemPrompt = advertisesSystemPromptAppend(initRes);
+        const sessionParams: Record<string, unknown> = {
+          cwd: request.cwd,
+          mcpServers: toAcpMcpServers(request.mcpServers),
+        };
+        // Sent on resume too: an unchanged role keeps the prompt cache, an edited one takes effect.
+        if (appendsSystemPrompt && Predicate.isNotUndefined(systemPrompt)) {
+          sessionParams._meta = { antigravity: { systemPrompt: { append: systemPrompt } } };
+        }
+
         const sessionReqId = nextId();
         let sessionId: SessionId;
         let setupResult: SessionSetupResult = {};
@@ -792,11 +817,7 @@ export const makeGeminiAdapter = (
             jsonrpc: "2.0",
             id: sessionReqId,
             method,
-            params: {
-              sessionId: geminiTarget.sessionId,
-              cwd: request.cwd,
-              mcpServers: toAcpMcpServers(request.mcpServers),
-            },
+            params: { ...sessionParams, sessionId: geminiTarget.sessionId },
           });
           const resumeRes = yield* waitForResponse(iterator, sessionReqId, proc);
           const decoded = yield* decodeSessionSetupResult(resumeRes ?? {}).pipe(Effect.option);
@@ -807,7 +828,7 @@ export const makeGeminiAdapter = (
             jsonrpc: "2.0",
             id: sessionReqId,
             method: "session/new",
-            params: { cwd: request.cwd, mcpServers: toAcpMcpServers(request.mcpServers) },
+            params: sessionParams,
           });
           const sessionRes = yield* waitForResponse(iterator, sessionReqId, proc);
           setupResult = yield* decodeSessionSetupResult(sessionRes).pipe(
@@ -833,6 +854,10 @@ export const makeGeminiAdapter = (
           nextId,
         );
 
+        const startsConversation = Predicate.isUndefined(geminiTarget.sessionId);
+        const promptText =
+          startsConversation && !appendsSystemPrompt ? promptWithRole(request) : request.prompt;
+
         const promptRequestId = nextId();
         proc.send({
           jsonrpc: "2.0",
@@ -840,7 +865,7 @@ export const makeGeminiAdapter = (
           method: "session/prompt",
           params: {
             sessionId,
-            prompt: [{ type: "text", text: formatAcpPrompt(request) }],
+            prompt: [{ type: "text", text: promptText }],
           },
         });
 
