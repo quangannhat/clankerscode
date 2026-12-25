@@ -1,20 +1,19 @@
 import { Effect, Layer, Match, Schema, Stream } from "effect";
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { ApprovalDecision, NonBlankString } from "../harness/schema.ts";
+import { RpcSerialization, RpcServer } from "effect/rpc";
+import { ApprovalDecision } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import {
   ApprovalId,
   BotConfig,
-  BotId,
+  DelegateTaskInput,
   OrchestratorError,
   OrchestratorEvent,
+  ProjectConfig,
   TaskId,
 } from "../orchestrator/schema.ts";
-
-const DelegateTaskBody = Schema.Struct({
-  botId: BotId,
-  prompt: NonBlankString,
-});
+import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
+import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 
 const ResolveApprovalBody = Schema.Struct({
   decision: ApprovalDecision,
@@ -38,7 +37,10 @@ const handleRouteError = (err: unknown): Effect.Effect<HttpServerResponse.HttpSe
   if (Schema.is(OrchestratorError)(err)) {
     return Match.type<OrchestratorError["reason"]>().pipe(
       Match.tagsExhaustive({
+        DuplicateProject: (r) => errorResponse(409, `Project already exists: ${r.projectId}`),
+        ProjectNotFound: (r) => errorResponse(404, `Project not found: ${r.projectId}`),
         DuplicateBot: (r) => errorResponse(409, `Bot already exists: ${r.botId}`),
+        BotBusy: (r) => errorResponse(409, `Bot ${r.botId} is busy with task: ${r.activeTaskId}`),
         BotNotFound: (r) => errorResponse(404, `Bot not found: ${r.botId}`),
         TaskNotFound: (r) => errorResponse(404, `Task not found: ${r.taskId}`),
         ApprovalNotFound: (r) => errorResponse(404, `Approval not found: ${r.approvalId}`),
@@ -58,6 +60,29 @@ const withErrorHandling = <R>(
 
 export const OrchestratorRoutes = Layer.mergeAll(
   HttpRouter.add("GET", "/health", HttpServerResponse.json({ ok: true }).pipe(Effect.orDie)),
+  HttpRouter.add(
+    "GET",
+    "/api/projects",
+    withErrorHandling(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        const projects = yield* orch.listProjects();
+        return yield* HttpServerResponse.json(projects);
+      }),
+    ),
+  ),
+  HttpRouter.add(
+    "POST",
+    "/api/projects",
+    withErrorHandling(
+      Effect.gen(function* () {
+        const body = yield* HttpServerRequest.schemaBodyJson(ProjectConfig);
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(body);
+        return yield* HttpServerResponse.json({ id: body.id }, { status: 201 });
+      }),
+    ),
+  ),
   HttpRouter.add(
     "GET",
     "/api/bots",
@@ -97,7 +122,7 @@ export const OrchestratorRoutes = Layer.mergeAll(
     "/api/tasks",
     withErrorHandling(
       Effect.gen(function* () {
-        const body = yield* HttpServerRequest.schemaBodyJson(DelegateTaskBody);
+        const body = yield* HttpServerRequest.schemaBodyJson(DelegateTaskInput);
         const orch = yield* Orchestrator;
         const taskId = yield* orch.delegateTask(body);
         return yield* HttpServerResponse.json({ taskId }, { status: 201 });
@@ -158,10 +183,16 @@ export const OrchestratorRoutes = Layer.mergeAll(
   ),
 );
 
+export const OrchestratorRpcRoute = RpcServer.layer(OrchestratorRpcs).pipe(
+  Layer.provide(RpcServer.layerProtocolHttp({ path: "/rpc" })),
+  Layer.provide(OrchestratorRpcHandlersLayer),
+  Layer.provide(RpcSerialization.layerNdjson),
+);
+
 /** Build a standard Fetch `(request: Request) => Promise<Response>` handler + `dispose()`. */
 export const makeWebHandler = (orchestratorLayer: Layer.Layer<Orchestrator>) =>
   HttpRouter.toWebHandler(
-    OrchestratorRoutes.pipe(
+    Layer.mergeAll(OrchestratorRoutes, OrchestratorRpcRoute).pipe(
       Layer.provideMerge(orchestratorLayer),
       Layer.provide(HttpServer.layerServices),
     ),

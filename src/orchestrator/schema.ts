@@ -8,6 +8,9 @@ import {
   ToolCallId,
 } from "../harness/schema.ts";
 
+export const ProjectId = Schema.NonEmptyString.pipe(Schema.brand("ProjectId"));
+export type ProjectId = typeof ProjectId.Type;
+
 export const BotId = Schema.NonEmptyString.pipe(Schema.brand("BotId"));
 export type BotId = typeof BotId.Type;
 
@@ -17,11 +20,25 @@ export type TaskId = typeof TaskId.Type;
 export const ApprovalId = Schema.NonEmptyString.pipe(Schema.brand("ApprovalId"));
 export type ApprovalId = typeof ApprovalId.Type;
 
+export const DelegateTaskInput = Schema.Struct({
+  botId: BotId,
+  prompt: NonBlankString,
+});
+export type DelegateTaskInput = typeof DelegateTaskInput.Type;
+
+export const ProjectConfig = Schema.Struct({
+  id: ProjectId,
+  name: NonBlankString,
+  cwd: NonBlankString,
+});
+export type ProjectConfig = typeof ProjectConfig.Type;
+
 export const BotConfig = Schema.Struct({
   id: BotId,
+  projectId: ProjectId,
   name: NonBlankString,
   target: HarnessTarget,
-  cwd: NonBlankString,
+  cwd: Schema.optionalKey(NonBlankString),
   mode: PermissionMode,
   systemPrompt: Schema.optionalKey(NonBlankString),
 });
@@ -45,7 +62,7 @@ export const TaskRunning = Schema.TaggedStruct("Running", {
 export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
   assignedBotId: BotId,
   prompt: NonBlankString,
-  approval: PendingApproval,
+  approvals: Schema.NonEmptyArray(PendingApproval),
   sessionId: Schema.optionalKey(SessionId),
 });
 
@@ -61,11 +78,15 @@ export const TaskFailed = Schema.TaggedStruct("Failed", {
   assignedBotId: BotId,
   prompt: NonBlankString,
   error: Schema.String,
+  output: Schema.String,
+  sessionId: Schema.optionalKey(SessionId),
 });
 
 export const TaskCancelled = Schema.TaggedStruct("Cancelled", {
   assignedBotId: BotId,
   prompt: NonBlankString,
+  output: Schema.String,
+  sessionId: Schema.optionalKey(SessionId),
 });
 
 export const TaskState = Schema.Union([
@@ -123,12 +144,25 @@ export const OrchestratorEvent = Schema.Union([
 ]);
 export type OrchestratorEvent = typeof OrchestratorEvent.Type;
 
+export class ProjectNotFound extends Schema.TaggedError<ProjectNotFound>()("ProjectNotFound", {
+  projectId: ProjectId,
+}) {}
+
+export class DuplicateProject extends Schema.TaggedError<DuplicateProject>()("DuplicateProject", {
+  projectId: ProjectId,
+}) {}
+
 export class BotNotFound extends Schema.TaggedError<BotNotFound>()("BotNotFound", {
   botId: BotId,
 }) {}
 
 export class DuplicateBot extends Schema.TaggedError<DuplicateBot>()("DuplicateBot", {
   botId: BotId,
+}) {}
+
+export class BotBusy extends Schema.TaggedError<BotBusy>()("BotBusy", {
+  botId: BotId,
+  activeTaskId: TaskId,
 }) {}
 
 export class TaskNotFound extends Schema.TaggedError<TaskNotFound>()("TaskNotFound", {
@@ -142,6 +176,14 @@ export class ApprovalNotFound extends Schema.TaggedError<ApprovalNotFound>()("Ap
 export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
   "OrchestratorError",
   {
-    reason: Schema.Union([BotNotFound, DuplicateBot, TaskNotFound, ApprovalNotFound]),
+    reason: Schema.Union([
+      ProjectNotFound,
+      DuplicateProject,
+      BotNotFound,
+      DuplicateBot,
+      BotBusy,
+      TaskNotFound,
+      ApprovalNotFound,
+    ]),
   },
 ) {}

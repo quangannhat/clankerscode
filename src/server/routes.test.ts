@@ -3,12 +3,24 @@ import { Deferred, Effect, Layer, Predicate, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { SessionId, SessionReady, TextDelta, TurnCompleted } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
-import { BotConfig, BotId, OrchestratorEvent, TaskId, TaskRecord } from "../orchestrator/schema.ts";
+import { OrchestratorStore } from "../orchestrator/Store.ts";
+import {
+  BotConfig,
+  BotId,
+  OrchestratorEvent,
+  ProjectConfig,
+  ProjectId,
+  TaskId,
+  TaskRecord,
+} from "../orchestrator/schema.ts";
 import { makeWebHandler } from "./routes.ts";
 
 const makeTestApp = (adapterImpl: HarnessAdapter["Service"]) =>
   makeWebHandler(
-    Orchestrator.layer.pipe(Layer.provide(Layer.succeed(HarnessAdapter, adapterImpl))),
+    Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(Layer.succeed(HarnessAdapter, adapterImpl)),
+    ),
   );
 
 const jsonReq = (path: string, body: unknown) =>
@@ -27,11 +39,17 @@ const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeSseEvent = Schema.decodeUnknownSync(Schema.fromJsonString(OrchestratorEvent));
 const TaskCreatedBody = Schema.Struct({ taskId: TaskId });
 
+const projectPayload = {
+  id: "proj-1",
+  name: "clankerscode",
+  cwd: "/tmp/project",
+};
+
 const botPayload = {
   id: "bot-1",
+  projectId: "proj-1",
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  cwd: "/tmp/project",
   mode: "default",
 };
 
@@ -42,6 +60,23 @@ describe("Orchestrator HTTP + SSE routes", () => {
       const healthRes = await handler(new Request("http://localhost/health"));
       expect(healthRes.status).toBe(200);
       expect(await healthRes.json()).toEqual({ ok: true });
+
+      const projRes = await handler(jsonReq("/api/projects", projectPayload));
+      expect(projRes.status).toBe(201);
+      expect(await projRes.json()).toEqual({ id: "proj-1" });
+
+      const dupProjRes = await handler(jsonReq("/api/projects", projectPayload));
+      expect(dupProjRes.status).toBe(409);
+
+      const listProjRes = await handler(new Request("http://localhost/api/projects"));
+      expect(listProjRes.status).toBe(200);
+      const projects = await decodeJson(listProjRes, Schema.Array(ProjectConfig));
+      expect(projects.map((p) => p.id)).toEqual([Schema.decodeUnknownSync(ProjectId)("proj-1")]);
+
+      const unknownProjBotRes = await handler(
+        jsonReq("/api/bots", { ...botPayload, id: "bot-orphan", projectId: "nope" }),
+      );
+      expect(unknownProjBotRes.status).toBe(404);
 
       const createRes = await handler(jsonReq("/api/bots", botPayload));
       expect(createRes.status).toBe(201);
@@ -81,6 +116,7 @@ describe("Orchestrator HTTP + SSE routes", () => {
       const missingTask = await handler(new Request("http://localhost/api/tasks/nope"));
       expect(missingTask.status).toBe(404);
 
+      await handler(jsonReq("/api/projects", projectPayload));
       await handler(jsonReq("/api/bots", botPayload));
       const delegateRes = await handler(jsonReq("/api/tasks", { botId: "bot-1", prompt: "hello" }));
       expect(delegateRes.status).toBe(201);
@@ -118,6 +154,7 @@ describe("Orchestrator HTTP + SSE routes", () => {
     });
 
     try {
+      await handler(jsonReq("/api/projects", projectPayload));
       await handler(jsonReq("/api/bots", botPayload));
       const sseRes = await handler(new Request("http://localhost/api/events"));
       expect(sseRes.status).toBe(200);
@@ -178,6 +215,7 @@ describe("Orchestrator HTTP + SSE routes", () => {
     });
 
     try {
+      await handler(jsonReq("/api/projects", projectPayload));
       await handler(jsonReq("/api/bots", botPayload));
       const taskRes = await handler(jsonReq("/api/tasks", { botId: "bot-1", prompt: "wait" }));
       const { taskId } = await decodeJson(taskRes, TaskCreatedBody);
@@ -191,6 +229,31 @@ describe("Orchestrator HTTP + SSE routes", () => {
       const getRes = await handler(new Request(`http://localhost/api/tasks/${taskId}`));
       const task = await decodeJson(getRes, TaskRecord);
       expect(task.state._tag).toBe("Cancelled");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("returns 409 when delegating a second concurrent task to a busy bot", async () => {
+    const { handler, dispose } = makeTestApp({
+      runTurn: () =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const gate = yield* Deferred.make<void>();
+            yield* Deferred.await(gate);
+            return Stream.empty;
+          }),
+        ),
+    });
+
+    try {
+      await handler(jsonReq("/api/projects", projectPayload));
+      await handler(jsonReq("/api/bots", botPayload));
+      const first = await handler(jsonReq("/api/tasks", { botId: "bot-1", prompt: "first" }));
+      expect(first.status).toBe(201);
+
+      const second = await handler(jsonReq("/api/tasks", { botId: "bot-1", prompt: "second" }));
+      expect(second.status).toBe(409);
     } finally {
       await dispose();
     }

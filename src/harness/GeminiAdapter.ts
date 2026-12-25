@@ -26,9 +26,13 @@ export interface AcpProcess {
   readonly lines: AsyncIterable<string>;
   readonly send: (message: Record<string, unknown>) => void;
   readonly close: () => void;
+  readonly ready?: Effect.Effect<void, unknown>;
+  readonly getStderr?: () => string;
 }
 
 export type AcpSpawnFn = (cwd: string) => AcpProcess;
+
+const MAX_STDERR_BYTES = 8192;
 
 const JsonRpcErrorSchema = Schema.Struct({
   code: Schema.optionalKey(Schema.Number),
@@ -48,10 +52,62 @@ type JsonRpcFrame = typeof JsonRpcFrameSchema.Type;
 
 const decodeJsonRpcLine = Schema.decodeUnknownEffect(Schema.fromJsonString(JsonRpcFrameSchema));
 
-const SessionNewResultSchema = Schema.Struct({
-  sessionId: SessionId,
+const InitializeResultSchema = Schema.Struct({
+  agentCapabilities: Schema.optionalKey(
+    Schema.Struct({
+      loadSession: Schema.optionalKey(Schema.Boolean),
+      sessionCapabilities: Schema.optionalKey(
+        Schema.Struct({
+          resume: Schema.optionalKey(Schema.Unknown),
+        }),
+      ),
+    }),
+  ),
 });
-const decodeSessionNewResult = Schema.decodeUnknownEffect(SessionNewResultSchema);
+const decodeInitializeResult = Schema.decodeUnknownEffect(InitializeResultSchema);
+
+const ConfigOptionValueSchema = Schema.Struct({
+  value: Schema.optionalKey(Schema.String),
+  id: Schema.optionalKey(Schema.String),
+});
+
+const SessionConfigOptionSchema = Schema.Struct({
+  id: Schema.String,
+  category: Schema.optionalKey(Schema.String),
+  currentValue: Schema.optionalKey(Schema.String),
+  options: Schema.optionalKey(Schema.Array(ConfigOptionValueSchema)),
+});
+
+const SessionModelsSchema = Schema.Struct({
+  currentModelId: Schema.optionalKey(Schema.String),
+  availableModels: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        modelId: Schema.String,
+      }),
+    ),
+  ),
+});
+
+const SessionModesSchema = Schema.Struct({
+  currentModeId: Schema.optionalKey(Schema.String),
+  availableModes: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+      }),
+    ),
+  ),
+});
+
+const SessionSetupResultSchema = Schema.Struct({
+  sessionId: Schema.optionalKey(SessionId),
+  models: Schema.optionalKey(SessionModelsSchema),
+  modes: Schema.optionalKey(SessionModesSchema),
+  configOptions: Schema.optionalKey(Schema.Array(SessionConfigOptionSchema)),
+});
+type SessionSetupResult = typeof SessionSetupResultSchema.Type;
+const decodeSessionSetupResult = Schema.decodeUnknownEffect(SessionSetupResultSchema);
 
 const SessionPromptResultSchema = Schema.Struct({
   stopReason: Schema.optionalKey(Schema.String),
@@ -62,6 +118,7 @@ const PermissionOptionSchema = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
   kind: Schema.optionalKey(Schema.String),
 });
+type PermissionOption = typeof PermissionOptionSchema.Type;
 
 const PermissionParamsSchema = Schema.Struct({
   options: Schema.optionalKey(Schema.Array(PermissionOptionSchema)),
@@ -76,6 +133,7 @@ const decodeTextContent = Schema.decodeUnknownEffect(TextContentSchema);
 
 const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
+const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 
 const toTurnFailed = (message: string): HarnessError =>
   new HarnessError({
@@ -87,15 +145,78 @@ const formatAcpPrompt = (request: TurnRequest): string =>
     ? `[Role & Instructions]\n${request.systemPrompt}\n\n[User Request]\n${request.prompt}`
     : request.prompt;
 
-export const spawnAcpProcess: AcpSpawnFn = (cwd) => {
-  const child = spawn("agy", ["acp"], {
+export const spawnAcpCommand = (
+  command: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+): AcpProcess => {
+  const child = spawn(command, args, {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],
   });
+
+  let stderrTail = "";
+  const appendStderr = (chunk: Buffer | string) => {
+    const text = Predicate.isString(chunk) ? chunk : chunk.toString("utf8");
+    stderrTail += text;
+    if (stderrTail.length > MAX_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(stderrTail.length - MAX_STDERR_BYTES);
+    }
+  };
+  child.stderr.on("data", appendStderr);
+  child.stderr.on("error", () => {});
+  child.stdin.on("error", () => {});
+
+  let spawnState:
+    | { readonly _tag: "Pending" }
+    | { readonly _tag: "Spawned" }
+    | { readonly _tag: "Failed"; readonly error: Error } = { _tag: "Pending" };
+
+  const onSpawn = () => {
+    if (spawnState._tag === "Pending") {
+      spawnState = { _tag: "Spawned" };
+    }
+  };
+  const onError = (err: Error) => {
+    if (spawnState._tag === "Pending") {
+      spawnState = { _tag: "Failed", error: err };
+    }
+  };
+  child.once("spawn", onSpawn);
+  // Keep a persistent listener so async child errors never crash the runtime.
+  child.on("error", onError);
+
+  const ready: Effect.Effect<void, Error> = Effect.callback<void, Error>((resume) => {
+    if (spawnState._tag === "Spawned") {
+      resume(Effect.void);
+      return;
+    }
+    if (spawnState._tag === "Failed") {
+      resume(Effect.fail(spawnState.error));
+      return;
+    }
+    const handleSpawn = () => {
+      child.off("error", handleError);
+      resume(Effect.void);
+    };
+    const handleError = (err: Error) => {
+      child.off("spawn", handleSpawn);
+      resume(Effect.fail(err));
+    };
+    child.once("spawn", handleSpawn);
+    child.once("error", handleError);
+    return Effect.sync(() => {
+      child.off("spawn", handleSpawn);
+      child.off("error", handleError);
+    });
+  });
+
   const rl = createInterface({ input: child.stdout });
 
   return {
     lines: rl,
+    ready,
+    getStderr: () => stderrTail.trim(),
     send: (message) => {
       if (child.stdin.writable) {
         child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -110,6 +231,13 @@ export const spawnAcpProcess: AcpSpawnFn = (cwd) => {
       }
     },
   };
+};
+
+export const spawnAcpProcess: AcpSpawnFn = (cwd) => spawnAcpCommand("agy", ["acp"], cwd);
+
+const appendStderrDetail = (message: string, proc: AcpProcess): string => {
+  const stderr = proc.getStderr?.() ?? "";
+  return stderr.length > 0 ? `${message} (stderr: ${stderr})` : message;
 };
 
 const nextParsedFrame = Effect.fnUntraced(function* (
@@ -133,11 +261,14 @@ const nextParsedFrame = Effect.fnUntraced(function* (
 const waitForResponse = Effect.fnUntraced(function* (
   iterator: AsyncIterator<string>,
   expectedId: number,
+  proc: AcpProcess,
 ): Effect.fn.Return<unknown, HarnessError> {
   while (true) {
     const next = yield* nextParsedFrame(iterator);
     if (Option.isNone(next)) {
-      return yield* toTurnFailed(`ACP stream ended before response for request ${expectedId}`);
+      return yield* toTurnFailed(
+        appendStderrDetail(`ACP stream ended before response for request ${expectedId}`, proc),
+      );
     }
     const frame = next.value;
     if (frame.id === expectedId && Predicate.isUndefined(frame.method)) {
@@ -148,8 +279,6 @@ const waitForResponse = Effect.fnUntraced(function* (
     }
   }
 });
-
-const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 
 const extractPermissionPrompt = (
   params: unknown,
@@ -165,7 +294,67 @@ const extractPermissionPrompt = (
   return { name: name.trim() || "tool", input };
 };
 
-const sendCancelledPermission = (proc: AcpProcess, id: number | string): void => {
+const selectAllowOptionId = (options: ReadonlyArray<PermissionOption>): string => {
+  const exactKind = options.find(
+    (opt) => Predicate.isString(opt.optionId) && opt.kind === "allow_once",
+  );
+  if (Predicate.isString(exactKind?.optionId)) return exactKind.optionId;
+
+  const exactId = options.find((opt) => opt.optionId === "allow_once");
+  if (Predicate.isString(exactId?.optionId)) return exactId.optionId;
+
+  const fallback = options.find(
+    (opt) =>
+      Predicate.isString(opt.optionId) &&
+      ((Predicate.isString(opt.kind) && opt.kind.startsWith("allow")) ||
+        opt.optionId.startsWith("allow")),
+  );
+  return fallback?.optionId ?? "allow_once";
+};
+
+const selectRejectOptionId = (options: ReadonlyArray<PermissionOption>): Option.Option<string> => {
+  const exactKind = options.find(
+    (opt) => Predicate.isString(opt.optionId) && opt.kind === "reject_once",
+  );
+  if (Predicate.isString(exactKind?.optionId)) return Option.some(exactKind.optionId);
+
+  const exactId = options.find(
+    (opt) => opt.optionId === "reject_once" || opt.optionId === "deny_once",
+  );
+  if (Predicate.isString(exactId?.optionId)) return Option.some(exactId.optionId);
+
+  const fallback = options.find(
+    (opt) =>
+      Predicate.isString(opt.optionId) &&
+      Predicate.isString(opt.kind) &&
+      opt.kind.startsWith("reject"),
+  );
+  return Predicate.isString(fallback?.optionId) ? Option.some(fallback.optionId) : Option.none();
+};
+
+const sendSelectedPermission = (proc: AcpProcess, id: number | string, optionId: string): void => {
+  proc.send({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      outcome: {
+        outcome: "selected",
+        optionId,
+      },
+    },
+  });
+};
+
+const sendDenyPermission = (
+  proc: AcpProcess,
+  id: number | string,
+  options: ReadonlyArray<PermissionOption>,
+): void => {
+  const rejectOptionId = selectRejectOptionId(options);
+  if (Option.isSome(rejectOptionId)) {
+    sendSelectedPermission(proc, id, rejectOptionId.value);
+    return;
+  }
   proc.send({
     jsonrpc: "2.0",
     id,
@@ -180,8 +369,11 @@ const replyPermission = Effect.fnUntraced(function* (
   mode: PermissionMode,
   onApproval?: ApprovalHandler,
 ): Effect.fn.Return<void> {
+  const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
+  const options = Option.isSome(parsed) ? (parsed.value.options ?? []) : [];
+
   if (mode === "plan") {
-    sendCancelledPermission(proc, id);
+    sendDenyPermission(proc, id, options);
     return;
   }
 
@@ -190,31 +382,36 @@ const replyPermission = Effect.fnUntraced(function* (
     const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);
     const decision = yield* onApproval({ toolName, input: prompt.input });
     if (decision === "deny") {
-      sendCancelledPermission(proc, id);
+      sendDenyPermission(proc, id, options);
       return;
     }
   }
 
-  const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
-  const options = Option.isSome(parsed) ? (parsed.value.options ?? []) : [];
-  const allowOption = options.find(
-    (opt) =>
-      Predicate.isString(opt.optionId) &&
-      ((Predicate.isString(opt.kind) && opt.kind.startsWith("allow")) ||
-        opt.optionId.startsWith("allow")),
-  );
-
-  proc.send({
-    jsonrpc: "2.0",
-    id,
-    result: {
-      outcome: {
-        outcome: "selected",
-        optionId: allowOption?.optionId ?? "allow_once",
-      },
-    },
-  });
+  sendSelectedPermission(proc, id, selectAllowOptionId(options));
 });
+
+const extractAcpContentText = (content: unknown): string => {
+  if (Predicate.isString(content)) return content;
+  if (Array.isArray(content)) {
+    const parts: Array<string> = [];
+    for (const item of content) {
+      const text = extractAcpContentText(item);
+      if (text.length > 0) parts.push(text);
+    }
+    return parts.join("\n");
+  }
+  if (!Predicate.isObject(content)) return "";
+  if (content.type === "text" && Predicate.isString(content.text)) {
+    return content.text;
+  }
+  if (content.type === "content" && Predicate.isNotUndefined(content.content)) {
+    return extractAcpContentText(content.content);
+  }
+  if (Predicate.isString(content.text)) {
+    return content.text;
+  }
+  return "";
+};
 
 const resolveToolName = (update: Record<string, unknown>): Effect.Effect<string, HarnessError> => {
   const candidate = Predicate.isString(update.title)
@@ -256,13 +453,26 @@ const mapSessionUpdate = Effect.fnUntraced(function* (
     const toolCallId = yield* decodeToolCallId(update.toolCallId).pipe(
       Effect.mapError((err) => toTurnFailed(`Invalid ACP toolCallId: ${String(err)}`)),
     );
+    const contentText = extractAcpContentText(update.content).trim();
     if (update.status === "failed") {
-      const error = Predicate.isString(update.error) ? update.error : "Tool execution failed";
+      const error =
+        Predicate.isString(update.error) && update.error.length > 0
+          ? update.error
+          : contentText.length > 0
+            ? contentText
+            : Predicate.isString(update.detail) && update.detail.length > 0
+              ? update.detail
+              : "Tool execution failed";
       return [ToolFailed.make({ toolCallId, error })];
     }
-    const detail = Predicate.isString(update.detail) ? update.detail : undefined;
+    const detail =
+      Predicate.isString(update.detail) && update.detail.length > 0
+        ? update.detail
+        : contentText.length > 0
+          ? contentText
+          : undefined;
     return [
-      Predicate.isNotUndefined(detail) && detail.length > 0
+      Predicate.isNotUndefined(detail)
         ? ToolSucceeded.make({ toolCallId, detail })
         : ToolSucceeded.make({ toolCallId }),
     ];
@@ -270,6 +480,25 @@ const mapSessionUpdate = Effect.fnUntraced(function* (
 
   return [];
 });
+
+const mapPromptStopReason = (
+  stopReason: string | undefined,
+  sessionId: SessionId,
+): Effect.Effect<ReadonlyArray<HarnessEvent>, HarnessError> => {
+  if (Predicate.isUndefined(stopReason) || stopReason === "end_turn") {
+    return Effect.succeed([TurnCompleted.make({ sessionId })]);
+  }
+  if (stopReason === "cancelled") {
+    return Effect.fail(toTurnFailed("Turn cancelled"));
+  }
+  if (stopReason === "refusal") {
+    return Effect.fail(toTurnFailed("Turn refused by agent"));
+  }
+  if (stopReason === "error") {
+    return Effect.fail(toTurnFailed("Turn failed with error stop reason"));
+  }
+  return Effect.fail(toTurnFailed(`Turn ended with stopReason: ${stopReason}`));
+};
 
 const mapFrame = Effect.fnUntraced(function* (
   frame: JsonRpcFrame,
@@ -284,7 +513,14 @@ const mapFrame = Effect.fnUntraced(function* (
     if (frame.method === "session/request_permission") {
       yield* replyPermission(proc, frame.id, frame.params, mode, onApproval);
     } else {
-      proc.send({ jsonrpc: "2.0", id: frame.id, result: {} });
+      proc.send({
+        jsonrpc: "2.0",
+        id: frame.id,
+        error: {
+          code: -32601,
+          message: `Method not found: ${frame.method}`,
+        },
+      });
     }
     return [];
   }
@@ -294,18 +530,100 @@ const mapFrame = Effect.fnUntraced(function* (
   }
 
   if (frame.id === promptRequestId && Predicate.isUndefined(frame.method)) {
+    yield* Ref.set(activeSessionRef, Option.none());
     if (Predicate.isNotUndefined(frame.error)) {
       return yield* toTurnFailed(frame.error.message ?? "Gemini ACP prompt failed");
     }
     const parsed = yield* decodeSessionPromptResult(frame.result ?? {}).pipe(Effect.option);
-    if (Option.isSome(parsed) && parsed.value.stopReason === "cancelled") {
-      return yield* toTurnFailed("Turn cancelled");
-    }
-    yield* Ref.set(activeSessionRef, Option.none());
-    return [TurnCompleted.make({ sessionId })];
+    const stopReason = Option.isSome(parsed) ? parsed.value.stopReason : undefined;
+    return yield* mapPromptStopReason(stopReason, sessionId);
   }
 
   return [];
+});
+
+const PLAN_MODE_IDS = ["plan", "read_only", "read-only"] as const;
+
+const pickPlanModeId = (ids: ReadonlyArray<string | undefined>): string | undefined => {
+  for (const preferred of PLAN_MODE_IDS) {
+    if (ids.includes(preferred)) return preferred;
+  }
+  return undefined;
+};
+
+const configureSessionModelAndMode = Effect.fnUntraced(function* (
+  proc: AcpProcess,
+  iterator: AsyncIterator<string>,
+  sessionId: SessionId,
+  setupResult: SessionSetupResult,
+  requestedModel: string,
+  requestedMode: PermissionMode,
+  nextId: () => number,
+): Effect.fn.Return<void, HarnessError> {
+  const configOptions = setupResult.configOptions ?? [];
+
+  const modelConfigOption = configOptions.find(
+    (opt) => opt.category === "model" || opt.id === "model",
+  );
+  if (Predicate.isNotUndefined(modelConfigOption)) {
+    if (modelConfigOption.currentValue !== requestedModel) {
+      const id = nextId();
+      proc.send({
+        jsonrpc: "2.0",
+        id,
+        method: "session/set_config_option",
+        params: { sessionId, configId: modelConfigOption.id, value: requestedModel },
+      });
+      yield* waitForResponse(iterator, id, proc);
+    }
+  } else if (
+    Predicate.isNotUndefined(setupResult.models) &&
+    setupResult.models.currentModelId !== requestedModel
+  ) {
+    const id = nextId();
+    proc.send({
+      jsonrpc: "2.0",
+      id,
+      method: "session/set_model",
+      params: { sessionId, modelId: requestedModel },
+    });
+    yield* waitForResponse(iterator, id, proc);
+  }
+
+  if (requestedMode === "plan") {
+    const modeConfigOption = configOptions.find(
+      (opt) => opt.category === "mode" || opt.id === "mode",
+    );
+    if (Predicate.isNotUndefined(modeConfigOption)) {
+      const advertisedValues = modeConfigOption.options;
+      const planValue = Predicate.isNotUndefined(advertisedValues)
+        ? pickPlanModeId(advertisedValues.map((v) => v.value ?? v.id))
+        : "plan";
+      if (Predicate.isString(planValue) && modeConfigOption.currentValue !== planValue) {
+        const id = nextId();
+        proc.send({
+          jsonrpc: "2.0",
+          id,
+          method: "session/set_config_option",
+          params: { sessionId, configId: modeConfigOption.id, value: planValue },
+        });
+        yield* waitForResponse(iterator, id, proc);
+      }
+    } else if (Predicate.isNotUndefined(setupResult.modes)) {
+      const availableModes = setupResult.modes.availableModes ?? [];
+      const planModeId = pickPlanModeId(availableModes.map((m) => m.id));
+      if (Predicate.isString(planModeId) && setupResult.modes.currentModeId !== planModeId) {
+        const id = nextId();
+        proc.send({
+          jsonrpc: "2.0",
+          id,
+          method: "session/set_mode",
+          params: { sessionId, modeId: planModeId },
+        });
+        yield* waitForResponse(iterator, id, proc);
+      }
+    }
+  }
 });
 
 /** Build a `HarnessAdapter` backed by the Antigravity `agy acp` JSON-RPC CLI. */
@@ -324,20 +642,40 @@ export const makeGeminiAdapter = (
       );
     }
 
+    const geminiTarget = request.target;
+
     return Stream.unwrap(
       Effect.gen(function* () {
         const activeSessionRef = yield* Ref.make(Option.none<SessionId>());
 
         const proc = yield* Effect.acquireRelease(
-          Effect.try({
-            try: () => spawnFn(request.cwd),
-            catch: (cause) =>
-              new HarnessError({
-                reason: new StartupFailed({
-                  harness: "gemini",
-                  message: `Failed to start agy acp: ${String(cause)}`,
+          Effect.gen(function* () {
+            const spawned = yield* Effect.try({
+              try: () => spawnFn(request.cwd),
+              catch: (cause) =>
+                new HarnessError({
+                  reason: new StartupFailed({
+                    harness: "gemini",
+                    message: `Failed to start agy acp: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+                  }),
                 }),
-              }),
+            });
+            const ready = spawned.ready;
+            if (Predicate.isNotUndefined(ready)) {
+              yield* ready.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new HarnessError({
+                      reason: new StartupFailed({
+                        harness: "gemini",
+                        message: `Failed to start agy acp: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+                      }),
+                    }),
+                ),
+                Effect.tapError(() => Effect.sync(() => spawned.close())),
+              );
+            }
+            return spawned;
           }),
           (p) =>
             Effect.gen(function* () {
@@ -354,30 +692,87 @@ export const makeGeminiAdapter = (
         );
 
         const iterator = proc.lines[Symbol.asyncIterator]();
+        let requestSeq = 0;
+        const nextId = () => {
+          requestSeq += 1;
+          return requestSeq;
+        };
 
+        const initId = nextId();
         proc.send({
           jsonrpc: "2.0",
-          id: 1,
+          id: initId,
           method: "initialize",
           params: { protocolVersion: 1, clientCapabilities: {} },
         });
-        yield* waitForResponse(iterator, 1);
+        const initRes = yield* waitForResponse(iterator, initId, proc);
+        const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
+        const agentCapabilities = Option.isSome(initParsed)
+          ? initParsed.value.agentCapabilities
+          : undefined;
 
-        proc.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "session/new",
-          params: { cwd: request.cwd, mcpServers: [] },
-        });
-        const sessionRes = yield* waitForResponse(iterator, 2);
-        const { sessionId } = yield* decodeSessionNewResult(sessionRes).pipe(
-          Effect.mapError((err) =>
-            toTurnFailed(`Invalid session/new response from agy acp: ${String(err)}`),
-          ),
-        );
+        const sessionReqId = nextId();
+        let sessionId: SessionId;
+        let setupResult: SessionSetupResult = {};
+
+        if (Predicate.isNotUndefined(geminiTarget.sessionId)) {
+          const resumeCap = agentCapabilities?.sessionCapabilities?.resume;
+          const supportsResume =
+            Predicate.isNotUndefined(resumeCap) &&
+            Predicate.isNotNull(resumeCap) &&
+            resumeCap !== false;
+          const supportsLoad = agentCapabilities?.loadSession === true;
+          const method = supportsResume
+            ? "session/resume"
+            : supportsLoad
+              ? "session/load"
+              : "session/resume";
+          proc.send({
+            jsonrpc: "2.0",
+            id: sessionReqId,
+            method,
+            params: {
+              sessionId: geminiTarget.sessionId,
+              cwd: request.cwd,
+              mcpServers: [],
+            },
+          });
+          const resumeRes = yield* waitForResponse(iterator, sessionReqId, proc);
+          const decoded = yield* decodeSessionSetupResult(resumeRes ?? {}).pipe(Effect.option);
+          setupResult = Option.isSome(decoded) ? decoded.value : {};
+          sessionId = setupResult.sessionId ?? geminiTarget.sessionId;
+        } else {
+          proc.send({
+            jsonrpc: "2.0",
+            id: sessionReqId,
+            method: "session/new",
+            params: { cwd: request.cwd, mcpServers: [] },
+          });
+          const sessionRes = yield* waitForResponse(iterator, sessionReqId, proc);
+          setupResult = yield* decodeSessionSetupResult(sessionRes).pipe(
+            Effect.mapError((err) =>
+              toTurnFailed(`Invalid session/new response from agy acp: ${String(err)}`),
+            ),
+          );
+          if (Predicate.isUndefined(setupResult.sessionId)) {
+            return yield* toTurnFailed("Missing sessionId in session/new response from agy acp");
+          }
+          sessionId = setupResult.sessionId;
+        }
+
         yield* Ref.set(activeSessionRef, Option.some(sessionId));
 
-        const promptRequestId = 3;
+        yield* configureSessionModelAndMode(
+          proc,
+          iterator,
+          sessionId,
+          setupResult,
+          geminiTarget.model,
+          request.mode,
+          nextId,
+        );
+
+        const promptRequestId = nextId();
         proc.send({
           jsonrpc: "2.0",
           id: promptRequestId,

@@ -2,9 +2,10 @@ import {
   query,
   type CanUseTool,
   type Options as ClaudeOptions,
+  type PermissionResult,
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
+import { Deferred, Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   HarnessError,
@@ -39,33 +40,75 @@ export type ClaudeQueryFn = (params: {
 const decodeSessionId = Schema.decodeUnknownEffect(SessionId);
 const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
+const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 
 const toTurnFailed = (message: string): HarnessError =>
   new HarnessError({
     reason: new TurnFailed({ harness: "claude", message }),
   });
 
-const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
+const waitForSignalAbort = (signal: AbortSignal): Effect.Effect<void> =>
+  Effect.callback<void>((resume) => {
+    if (signal.aborted) {
+      resume(Effect.void);
+      return;
+    }
+    const onAbort = () => resume(Effect.void);
+    signal.addEventListener("abort", onAbort, { once: true });
+    return Effect.sync(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
 
 const makeCanUseTool =
-  (mode: PermissionMode, onApproval: ApprovalHandler): CanUseTool =>
-  async (toolName, input) => {
+  (
+    mode: PermissionMode,
+    onApproval: ApprovalHandler,
+    turnClosed: Deferred.Deferred<void>,
+    runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
+  ): CanUseTool =>
+  (toolName, input, { signal }): Promise<PermissionResult> => {
     if (mode === "plan") {
-      return { behavior: "deny", message: "Denied in plan mode" };
+      return Promise.resolve({ behavior: "deny", message: "Denied in plan mode" });
     }
-    const decision = await Effect.runPromise(
-      decodeNonBlank(toolName.trim() || "tool").pipe(
-        Effect.orDie,
-        Effect.flatMap((name) => onApproval({ toolName: name, input })),
-      ),
+    if (signal.aborted) {
+      return Promise.resolve({ behavior: "deny", message: "Approval aborted" });
+    }
+
+    return runPromise(
+      Effect.gen(function* () {
+        if (yield* Deferred.isDone(turnClosed)) {
+          const denied: PermissionResult = { behavior: "deny", message: "Turn cancelled" };
+          return denied;
+        }
+        const name = yield* decodeNonBlank(toolName.trim() || "tool").pipe(Effect.orDie);
+        const approvalEffect: Effect.Effect<PermissionResult> = onApproval({
+          toolName: name,
+          input,
+        }).pipe(
+          Effect.map((decision): PermissionResult =>
+            decision === "allow"
+              ? { behavior: "allow" }
+              : { behavior: "deny", message: "Denied by approval handler" },
+          ),
+        );
+        const abortEffect: Effect.Effect<PermissionResult> = Effect.raceFirst(
+          Deferred.await(turnClosed).pipe(
+            Effect.as<PermissionResult>({ behavior: "deny", message: "Turn cancelled" }),
+          ),
+          waitForSignalAbort(signal).pipe(
+            Effect.as<PermissionResult>({ behavior: "deny", message: "Approval aborted" }),
+          ),
+        );
+        return yield* Effect.raceFirst(approvalEffect, abortEffect);
+      }),
     );
-    return decision === "allow"
-      ? { behavior: "allow" }
-      : { behavior: "deny", message: "Denied by approval handler" };
   };
 
 const buildClaudeOptions = (
   request: TurnRequest & { target: { _tag: "Claude" } },
+  turnClosed: Deferred.Deferred<void>,
+  runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
   onApproval?: ApprovalHandler,
 ): ClaudeOptions => {
   const options: ClaudeOptions = {
@@ -75,13 +118,17 @@ const buildClaudeOptions = (
     includePartialMessages: true,
   };
   if (Predicate.isNotUndefined(request.systemPrompt)) {
-    options.systemPrompt = request.systemPrompt;
+    options.systemPrompt = {
+      type: "preset",
+      preset: "claude_code",
+      append: request.systemPrompt,
+    };
   }
   if (Predicate.isNotUndefined(request.target.sessionId)) {
     options.resume = request.target.sessionId;
   }
   if (Predicate.isNotUndefined(onApproval)) {
-    options.canUseTool = makeCanUseTool(request.mode, onApproval);
+    options.canUseTool = makeCanUseTool(request.mode, onApproval, turnClosed, runPromise);
   }
   return options;
 };
@@ -168,6 +215,14 @@ const mapSdkMessage = Effect.fnUntraced(function* (
       return yield* toTurnFailed(detail);
     }
 
+    if (msg.is_error === true) {
+      const detail =
+        Predicate.isString(msg.result) && msg.result.trim().length > 0
+          ? msg.result.trim()
+          : "Claude turn ended with error";
+      return yield* toTurnFailed(detail);
+    }
+
     const storedSession = yield* Ref.get(sessionRef);
     const sessionId = Option.isSome(storedSession)
       ? storedSession.value
@@ -201,11 +256,20 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
       );
     }
 
-    const options = buildClaudeOptions({ ...request, target: request.target }, onApproval);
+    const claudeTarget = request.target;
 
     return Stream.unwrap(
       Effect.gen(function* () {
+        const ctx = yield* Effect.context<never>();
+        const runPromise = Effect.runPromiseWith(ctx);
         const sessionRef = yield* Ref.make(Option.none<SessionId>());
+        const turnClosed = yield* Deferred.make<void>();
+        const options = buildClaudeOptions(
+          { ...request, target: claudeTarget },
+          turnClosed,
+          runPromise,
+          onApproval,
+        );
 
         const handle = yield* Effect.acquireRelease(
           Effect.try({
@@ -214,12 +278,13 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
               new HarnessError({
                 reason: new StartupFailed({
                   harness: "claude",
-                  message: `Failed to start Claude query: ${String(cause)}`,
+                  message: `Failed to start Claude query: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
                 }),
               }),
           }),
           (q) =>
-            Effect.promise(() => q.interrupt().catch(() => undefined)).pipe(
+            Deferred.succeed(turnClosed, undefined).pipe(
+              Effect.andThen(Effect.promise(() => q.interrupt().catch(() => undefined))),
               Effect.andThen(Effect.sync(() => q.close())),
             ),
         );

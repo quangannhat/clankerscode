@@ -1,6 +1,10 @@
-import type { Options as ClaudeOptions, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  Options as ClaudeOptions,
+  PermissionResult,
+  SDKMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, it } from "bun:test";
-import { Effect, Exit, Predicate, Schema, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Predicate, Schema, Stream } from "effect";
 import {
   makeClaudeAdapterLayer,
   type ClaudeQueryFn,
@@ -145,7 +149,11 @@ describe("ClaudeAdapter", () => {
     expect(capturedParams?.options.cwd).toBe("/tmp/project");
     expect(capturedParams?.options.permissionMode).toBe("plan");
     expect(capturedParams?.options.resume).toBe("sess-prev");
-    expect(capturedParams?.options.systemPrompt).toBe("Be concise");
+    expect(capturedParams?.options.systemPrompt).toEqual({
+      type: "preset",
+      preset: "claude_code",
+      append: "Be concise",
+    });
 
     const expectedSessionId = Schema.decodeUnknownSync(SessionId)("sess-123");
     const tool1Id = Schema.decodeUnknownSync(ToolCallId)("tool-1");
@@ -310,20 +318,71 @@ describe("ClaudeAdapter", () => {
     expect(closed).toBe(true);
   });
 
-  it("bridges canUseTool to onApproval in default mode and denies in plan mode", async () => {
+  it("maps SDK success result with is_error: true to TurnFailed", async () => {
+    const isErrorResultMessages = [
+      {
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        result: "API overloaded",
+        session_id: "sess-err",
+      },
+    ] as unknown as ReadonlyArray<SDKMessage>;
+
+    const exit = await runWithAdapter(
+      () => makeFakeHandle(isErrorResultMessages),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.exit(Stream.runCollect(adapter.runTurn(baseRequest)));
+      }),
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = exit.cause.reasons[0];
+      expect(err?._tag).toBe("Fail");
+      if (err?._tag === "Fail") {
+        expect(err.error.reason._tag).toBe("TurnFailed");
+        expect(err.error.reason.message).toBe("API overloaded");
+      }
+    }
+  });
+
+  it("bridges canUseTool to onApproval in default mode, denies in plan mode, and aborts on cancel", async () => {
     const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
-    let capturedOptions: ClaudeOptions | undefined;
+    const results: Array<PermissionResult | null | undefined> = [];
 
-    const queryFn: ClaudeQueryFn = (params) => {
-      capturedOptions = params.options;
-      return makeFakeHandle([
-        { type: "system", subtype: "init", session_id: "sess-perm" },
-        { type: "result", subtype: "success", total_cost_usd: 0, session_id: "sess-perm" },
-      ] as unknown as ReadonlyArray<SDKMessage>);
-    };
+    const runWithToolCheck = (
+      mode: "plan" | "default",
+      decision: "allow" | "deny",
+      toolName: string,
+      input: Record<string, unknown>,
+    ) => {
+      const queryFn: ClaudeQueryFn = (params) => ({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: "system",
+            subtype: "init",
+            session_id: "sess-perm",
+          } as unknown as SDKMessage;
+          const res = await params.options.canUseTool?.(toolName, input, {
+            signal: AbortSignal.any([]),
+            toolUseID: "tu-1",
+            requestId: "req-1",
+          });
+          results.push(res);
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-perm",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      });
 
-    const run = (mode: "plan" | "default", decision: "allow" | "deny") =>
-      runWithAdapter(
+      return runWithAdapter(
         queryFn,
         Effect.gen(function* () {
           const adapter = yield* HarnessAdapter;
@@ -335,32 +394,58 @@ describe("ClaudeAdapter", () => {
           );
         }),
       );
+    };
 
-    const signal = AbortSignal.any([]);
-    await run("plan", "allow");
-    const planRes = await capturedOptions?.canUseTool?.(
-      "Edit",
-      { file_path: "a.ts" },
-      { signal, toolUseID: "tu-1", requestId: "req-1" },
-    );
-    expect(planRes).toEqual({ behavior: "deny", message: "Denied in plan mode" });
+    await runWithToolCheck("plan", "allow", "Edit", { file_path: "a.ts" });
+    expect(results[0]).toEqual({ behavior: "deny", message: "Denied in plan mode" });
     expect(prompts).toHaveLength(0);
 
-    await run("default", "allow");
-    const allowRes = await capturedOptions?.canUseTool?.(
-      "Edit",
-      { file_path: "a.ts" },
-      { signal, toolUseID: "tu-2", requestId: "req-2" },
-    );
-    expect(allowRes).toEqual({ behavior: "allow" });
+    await runWithToolCheck("default", "allow", "Edit", { file_path: "a.ts" });
+    expect(results[1]).toEqual({ behavior: "allow" });
     expect(prompts).toEqual([{ toolName: "Edit", input: { file_path: "a.ts" } }]);
 
-    await run("default", "deny");
-    const denyRes = await capturedOptions?.canUseTool?.(
-      "Bash",
-      { command: "rm -rf" },
-      { signal, toolUseID: "tu-3", requestId: "req-3" },
+    await runWithToolCheck("default", "deny", "Bash", { command: "rm -rf" });
+    expect(results[2]).toEqual({ behavior: "deny", message: "Denied by approval handler" });
+
+    // Cancelling the turn fiber aborts a pending canUseTool approval cleanly
+    let cancelResult: PermissionResult | null | undefined;
+    const approvalStarted = await Effect.runPromise(Deferred.make<void>());
+    const blockingQueryFn: ClaudeQueryFn = (params) => ({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "sess-cancel",
+        } as unknown as SDKMessage;
+        cancelResult = await params.options.canUseTool?.(
+          "Bash",
+          { command: "sleep 10" },
+          { signal: AbortSignal.any([]), toolUseID: "tu-cancel", requestId: "req-cancel" },
+        );
+      },
+      interrupt: async () => {},
+      close: () => {},
+    });
+
+    await runWithAdapter(
+      blockingQueryFn,
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        const fiber = yield* Stream.runDrain(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(approvalStarted, undefined);
+              const never = yield* Deferred.make<"allow" | "deny">();
+              return yield* Deferred.await(never);
+            }),
+          ),
+        ).pipe(Effect.forkChild);
+
+        yield* Deferred.await(approvalStarted);
+        yield* Fiber.interrupt(fiber);
+      }),
     );
-    expect(denyRes).toEqual({ behavior: "deny", message: "Denied by approval handler" });
+
+    expect(cancelResult).toEqual({ behavior: "deny", message: "Turn cancelled" });
   });
 });

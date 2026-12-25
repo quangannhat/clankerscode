@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { Effect, Exit, Predicate, Schema, Stream } from "effect";
-import { makeGeminiAdapterLayer, type AcpProcess, type AcpSpawnFn } from "./GeminiAdapter.ts";
+import {
+  makeGeminiAdapterLayer,
+  spawnAcpCommand,
+  type AcpProcess,
+  type AcpSpawnFn,
+} from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
   SessionId,
@@ -213,13 +218,293 @@ describe("GeminiAdapter", () => {
     expect(planSent.find((m) => m.id === 99)).toEqual({
       jsonrpc: "2.0",
       id: 99,
-      result: { outcome: { outcome: "cancelled" } },
+      result: { outcome: { outcome: "selected", optionId: "deny_once" } },
     });
     expect(defaultSent.find((m) => m.id === 99)).toEqual({
       jsonrpc: "2.0",
       id: 99,
       result: { outcome: { outcome: "selected", optionId: "allow_always" } },
     });
+  });
+
+  it("prefers exact allow_once over allow_always and uses reject_once on denial", async () => {
+    const allowSent: Array<Record<string, unknown>> = [];
+    const denySent: Array<Record<string, unknown>> = [];
+
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-exact-perm" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 55,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "Bash", rawInput: { cmd: "ls" } },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "once_ok", kind: "allow_once" },
+            { optionId: "reject_always", kind: "reject_always" },
+            { optionId: "once_no", kind: "reject_once" },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => allowSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("allow")),
+        );
+      }),
+    );
+
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => denySent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+        );
+      }),
+    );
+
+    expect(allowSent.find((m) => m.id === 55)).toEqual({
+      jsonrpc: "2.0",
+      id: 55,
+      result: { outcome: { outcome: "selected", optionId: "once_ok" } },
+    });
+    expect(denySent.find((m) => m.id === 55)).toEqual({
+      jsonrpc: "2.0",
+      id: 55,
+      result: { outcome: { outcome: "selected", optionId: "once_no" } },
+    });
+  });
+
+  it("wires requested model, plan/read_only mode, and session/resume vs session/load", async () => {
+    const resumeSent: Array<Record<string, unknown>> = [];
+    const loadSent: Array<Record<string, unknown>> = [];
+    const prevSession = Schema.decodeUnknownSync(SessionId)("gem-prev-1");
+
+    const resumeLines = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { agentCapabilities: { sessionCapabilities: { resume: {} } } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-prev-1",
+          configOptions: [
+            { id: "model", category: "model", currentValue: "gemini-4-carbon" },
+            {
+              id: "mode",
+              category: "mode",
+              currentValue: "default",
+              options: [{ value: "default" }, { value: "plan" }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(resumeLines, { onSend: (m) => resumeSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({
+            ...baseRequest,
+            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            mode: "plan",
+          }),
+        );
+      }),
+    );
+
+    expect(resumeSent.map((m) => m.method)).toEqual([
+      "initialize",
+      "session/resume",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/prompt",
+    ]);
+    expect(resumeSent[2]?.params).toEqual({
+      sessionId: "gem-prev-1",
+      configId: "model",
+      value: "gemini-4-neon",
+    });
+    expect(resumeSent[3]?.params).toEqual({
+      sessionId: "gem-prev-1",
+      configId: "mode",
+      value: "plan",
+    });
+
+    const loadLines = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { agentCapabilities: { loadSession: true } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-prev-1",
+          models: { currentModelId: "gemini-4-carbon" },
+          modes: { currentModeId: "default", availableModes: [{ id: "read_only" }] },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(loadLines, { onSend: (m) => loadSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({
+            ...baseRequest,
+            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            mode: "plan",
+          }),
+        );
+      }),
+    );
+
+    expect(loadSent.map((m) => m.method)).toEqual([
+      "initialize",
+      "session/load",
+      "session/set_model",
+      "session/set_mode",
+      "session/prompt",
+    ]);
+    expect(loadSent[2]?.params).toEqual({ sessionId: "gem-prev-1", modelId: "gemini-4-neon" });
+    expect(loadSent[3]?.params).toEqual({ sessionId: "gem-prev-1", modeId: "read_only" });
+  });
+
+  it("extracts tool errors from ACP content, replies -32601 to unknown requests, and maps refusal stopReason", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-m4" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 88, method: "fs/read_text_file", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-err",
+            status: "failed",
+            content: [{ type: "content", content: { type: "text", text: "permission denied" } }],
+          },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "refusal" } }),
+    ];
+
+    const collected: Array<unknown> = [];
+    const exit = await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.exit(
+          adapter.runTurn(baseRequest).pipe(
+            Stream.runForEach((e) =>
+              Effect.sync(() => {
+                collected.push(e);
+              }),
+            ),
+          ),
+        );
+      }),
+    );
+
+    expect(sent.find((m) => m.id === 88)).toEqual({
+      jsonrpc: "2.0",
+      id: 88,
+      error: { code: -32601, message: "Method not found: fs/read_text_file" },
+    });
+    expect(collected).toContainEqual(
+      ToolFailed.make({
+        toolCallId: Schema.decodeUnknownSync(ToolCallId)("tc-err"),
+        error: "permission denied",
+      }),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = exit.cause.reasons[0];
+      if (err?._tag === "Fail") {
+        expect(err.error.reason._tag).toBe("TurnFailed");
+        expect(err.error.reason.message).toContain("refused");
+      }
+    }
+  });
+
+  it("maps ChildProcess spawn error to StartupFailed and drains >1MB stderr without deadlock", async () => {
+    const missingExit = await runWithAdapter(
+      (cwd) => spawnAcpCommand("definitely-nonexistent-acp-binary-xyz", [], cwd),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.exit(
+          Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() })),
+        );
+      }),
+    );
+
+    expect(Exit.isFailure(missingExit)).toBe(true);
+    if (Exit.isFailure(missingExit)) {
+      const err = missingExit.cause.reasons[0];
+      expect(err?._tag).toBe("Fail");
+      if (err?._tag === "Fail") {
+        expect(err.error.reason._tag).toBe("StartupFailed");
+      }
+    }
+
+    const script = `
+      const rl = require("node:readline").createInterface({ input: process.stdin });
+      process.stderr.write("E".repeat(1024 * 1024 + 4096));
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "real-sess" } }) + "\\n");
+        } else if (msg.method === "session/prompt") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+          process.exit(0);
+        }
+      });
+    `;
+
+    let procRef: AcpProcess | undefined;
+    const events = await runWithAdapter(
+      (cwd) => {
+        procRef = spawnAcpCommand("bun", ["-e", script], cwd);
+        return procRef;
+      },
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() }));
+      }),
+    );
+
+    const realSessionId = Schema.decodeUnknownSync(SessionId)("real-sess");
+    expect(events).toEqual([
+      SessionReady.make({ sessionId: realSessionId }),
+      TurnCompleted.make({ sessionId: realSessionId }),
+    ]);
+    expect((procRef?.getStderr?.() ?? "").length).toBeLessThanOrEqual(8192);
   });
 
   it("rejects non-Gemini target with InvalidConfig without spawning", async () => {

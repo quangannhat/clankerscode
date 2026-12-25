@@ -1,32 +1,49 @@
 import { describe, expect, it } from "bun:test";
 import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
-import { ApprovalId, BotConfig, TaskId, TaskRecord } from "../../orchestrator/schema.ts";
+import { SessionId } from "../../harness/schema.ts";
+import {
+  ApprovalId,
+  BotConfig,
+  ProjectConfig,
+  TaskId,
+  TaskRecord,
+} from "../../orchestrator/schema.ts";
 import {
   ControlPlaneMessage,
   DelegateTask,
   LoadSnapshot,
+  RegisterBot,
   ResolveApproval,
 } from "../ControlPlaneLogic.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
 
+const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
 const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
+const decodeSessionId = Schema.decodeUnknownSync(SessionId);
+const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
+
+const mainProject = decodeProject({
+  id: "proj-main",
+  name: "clankerscode",
+  cwd: "/tmp/project",
+});
 
 const claudeBot = decodeBot({
   id: "bot-claude",
+  projectId: mainProject.id,
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  cwd: "/tmp/project",
   mode: "default",
 });
 
 const geminiBot = decodeBot({
   id: "bot-gemini",
+  projectId: mainProject.id,
   name: "Gemini Bot",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  cwd: "/tmp/project",
   mode: "plan",
 });
 
@@ -38,7 +55,11 @@ describe("ControlPlaneWeb", () => {
 
         s.resolve(
           LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({ bots: [claudeBot, geminiBot], tasks: [] }),
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [claudeBot, geminiBot],
+            tasks: [],
+          }),
         );
 
         const promptInput = HtmlLocator.role("textbox", { name: "Prompt" });
@@ -73,24 +94,75 @@ describe("ControlPlaneWeb", () => {
             _tag: "WaitingApproval",
             assignedBotId: claudeBot.id,
             prompt: "Edit file",
-            approval: {
-              id: approvalId,
-              taskId,
-              botId: claudeBot.id,
-              toolName: "Edit",
-              input: {},
-            },
+            approvals: [
+              {
+                id: approvalId,
+                taskId,
+                botId: claudeBot.id,
+                toolName: "Edit",
+                input: {},
+              },
+            ],
           },
         });
 
         s.resolve(
           LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({ bots: [claudeBot], tasks: [waitingTask] }),
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [claudeBot],
+            tasks: [waitingTask],
+          }),
         );
 
         s.click(HtmlLocator.role("button", { name: "Allow" }))
           .expectExact(ResolveApproval)
           .resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("switches to Tasks tab, opens and closes Task Details drawer, and creates a bot", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const taskId = decodeTaskId("task-99");
+        const doneTask = TaskRecord.make({
+          id: taskId,
+          state: {
+            _tag: "Done",
+            assignedBotId: claudeBot.id,
+            prompt: "Build MCP server",
+            output: "Implemented MCP server successfully.",
+            sessionId: decodeSessionId("sess-99"),
+          },
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [claudeBot],
+            tasks: [doneTask],
+          }),
+        );
+
+        s.click(HtmlLocator.role("button", { name: "Tasks (1)" }));
+        s.click(HtmlLocator.role("button", { name: "View details →" }));
+        s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toExist();
+        s.click(HtmlLocator.role("button", { name: "Close task details" }));
+
+        s.click(HtmlLocator.role("button", { name: "Sessions (1)" }))
+          .click(HtmlLocator.role("button", { name: "+ Bot in clankerscode" }))
+          .type(HtmlLocator.role("textbox", { name: "Bot name" }), "@reviewer")
+          .click(HtmlLocator.role("button", { name: "Create Bot" }))
+          .expectExact(RegisterBot);
+
+        const createdBot = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
+        expect(String(createdBot.id)).toBe("proj-main-reviewer");
+        expect(createdBot.projectId).toBe(mainProject.id);
+        s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
+        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
       }).pipe(Effect.scoped),
     );
   });
