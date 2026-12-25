@@ -22,7 +22,7 @@ describe("jiraFilterToJql", () => {
   });
 
   it("maps each choice to its clause", () => {
-    const base = defaultJiraFilter(null);
+    const base = defaultJiraFilter(project);
     expect(
       jiraFilterToJql({
         ...base,
@@ -34,26 +34,20 @@ describe("jiraFilterToJql", () => {
       'project = "ABC" AND assignee = currentUser() AND status in ("In Review", "Say \\"hi\\"") ORDER BY updated DESC',
     );
     expect(jiraFilterToJql({ ...base, assignee: "anyone", status: ANY, text: "x" })).toBe(
-      'text ~ "x" ORDER BY updated DESC',
+      'project = "ABC" AND text ~ "x" ORDER BY updated DESC',
     );
   });
 
   it("searches words, strips JQL operators, and jumps straight to a typed key", () => {
-    const base: JiraFilter = { ...defaultJiraFilter(null), assignee: "anyone", status: ANY };
+    const base: JiraFilter = { ...defaultJiraFilter(project), assignee: "anyone", status: ANY };
     expect(jiraFilterToJql({ ...base, text: '  sync-down "batch" (edge)* ' })).toBe(
-      'text ~ "sync down batch edge" ORDER BY updated DESC',
+      'project = "ABC" AND text ~ "sync down batch edge" ORDER BY updated DESC',
     );
-    // a key finds that item whatever the other filters say
+    // a key finds that item whatever the other filters say, in this project only
     expect(jiraFilterToJql({ ...defaultJiraFilter(project), text: " abc-12 " })).toBe(
-      "key = ABC-12",
+      'project = "ABC" AND key = ABC-12',
     );
-    expect(jiraFilterToJql({ ...base, text: '"' })).toBe("updated >= -90d ORDER BY updated DESC");
-  });
-
-  it("keeps a filter with nothing set bounded, since Jira refuses unbounded searches", () => {
-    expect(jiraFilterToJql({ project: null, assignee: "anyone", status: ANY, text: "" })).toBe(
-      "updated >= -90d ORDER BY updated DESC",
-    );
+    expect(jiraFilterToJql({ ...base, text: '"' })).toBe('project = "ABC" ORDER BY updated DESC');
   });
 });
 

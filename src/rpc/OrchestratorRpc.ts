@@ -30,7 +30,7 @@ import {
   JiraCopyChanged,
   JiraUnavailable,
 } from "./jira.ts";
-import { JiraQuery } from "./jiraFilter.ts";
+import { JiraFilter } from "./jiraFilter.ts";
 
 /**
  * Browser-safe shared EffectRPC contract spanning all control-plane transports
@@ -91,7 +91,7 @@ export class OrchestratorRpcs extends RpcGroup.make(
     error: DirectoryUnreadable,
   }),
   Rpc.make("SearchJira", {
-    payload: { query: JiraQuery },
+    payload: { filter: JiraFilter },
     success: JiraSearchResult,
     error: JiraUnavailable,
   }),

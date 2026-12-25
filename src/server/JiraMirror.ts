@@ -39,7 +39,7 @@ import {
   type JiraCopyChanged,
   type JiraUnavailable,
 } from "../rpc/jira.ts";
-import { type JiraFilter, jiraFilterToJql, type JiraQuery } from "../rpc/jiraFilter.ts";
+import { type JiraFilter, jiraFilterToJql } from "../rpc/jiraFilter.ts";
 import { countKeyPrefixes, rankSuggestions, readGitMentions } from "./gitJiraHints.ts";
 import { JiraCli, JIRA_SEARCH_LIMIT, type JiraCopiedIssue, orderStatuses } from "./JiraCli.ts";
 
@@ -199,7 +199,7 @@ export class JiraMirror extends Context.Service<
     readonly statuses: (
       jiraProject: JiraProjectKey,
     ) => Effect.Effect<ReadonlyArray<JiraStatus>, JiraUnavailable>;
-    readonly find: (query: JiraQuery) => Effect.Effect<JiraSearchResult, JiraUnavailable>;
+    readonly find: (filter: JiraFilter) => Effect.Effect<JiraSearchResult, JiraUnavailable>;
     readonly get: (key: JiraKey) => Effect.Effect<JiraIssueDetail, JiraUnavailable>;
     /** Links the Jira projects of imported keys, unless the project unlinked them before. */
     readonly noteImported: (
@@ -654,12 +654,13 @@ export class JiraMirror extends Context.Service<
           const jql = jiraFilterToJql(filter);
           const text = filter.text.trim();
           const key = asKey(text.toUpperCase());
+          const synced = yield* readSync(filter.project);
+          if (Option.isNone(synced)) return Option.none<JiraSearchResult>();
           if (Option.isSome(key)) {
-            const synced = yield* Option.match(jiraProjectOf(key.value), {
-              onNone: () => Effect.succeedNone,
-              onSome: readSync,
-            });
-            if (Option.isNone(synced)) return Option.none<JiraSearchResult>();
+            // Another project's key finds nothing: searches stay in their project.
+            if (!Option.contains(jiraProjectOf(key.value), filter.project)) {
+              return Option.some(fromCopy(jql, [], synced.value));
+            }
             const found = yield* issueRows(
               sql`SELECT data FROM jira_issues WHERE key = ${key.value}`,
             );
@@ -667,10 +668,6 @@ export class JiraMirror extends Context.Service<
             if (found.length === 0) return Option.none<JiraSearchResult>();
             return Option.some(fromCopy(jql, found, synced.value));
           }
-          // Another project isn't copied.
-          if (Predicate.isNull(filter.project)) return Option.none<JiraSearchResult>();
-          const synced = yield* readSync(filter.project);
-          if (Option.isNone(synced)) return Option.none<JiraSearchResult>();
           // Finished work is only copied for 30 days; older is in Jira alone.
           const copied = yield* copiedStatuses(filter.project);
           const status = Match.value(filter.status).pipe(
@@ -725,21 +722,12 @@ export class JiraMirror extends Context.Service<
           return result;
         });
 
-      const find = Effect.fn("JiraMirror.find")(function* (query: JiraQuery) {
-        return yield* Match.value(query).pipe(
-          Match.tagsExhaustive({
-            Jql: ({ jql }) => searchLive(jql.trim()),
-            Filter: ({ filter }) =>
-              findInCopy(filter).pipe(
-                Effect.flatMap(
-                  Option.match({
-                    onNone: () => searchLive(jiraFilterToJql(filter)),
-                    onSome: Effect.succeed,
-                  }),
-                ),
-              ),
-          }),
-        );
+      const find = Effect.fn("JiraMirror.find")(function* (filter: JiraFilter) {
+        const copied = yield* findInCopy(filter);
+        return yield* Option.match(copied, {
+          onNone: () => searchLive(jiraFilterToJql(filter)),
+          onSome: Effect.succeed,
+        });
       });
 
       const get = Effect.fn("JiraMirror.get")(function* (key: JiraKey) {

@@ -173,32 +173,24 @@ describe("JiraMirror", () => {
         const jira = yield* JiraMirror;
         yield* jira.link(project.id, ABC);
         yield* jira.sync(project.id);
-        const unassigned = yield* jira.find({ _tag: "Filter", filter: filter({}) });
-        const mine = yield* jira.find({ _tag: "Filter", filter: filter({ assignee: "mine" }) });
-        const words = yield* jira.find({
-          _tag: "Filter",
-          filter: filter({ assignee: "anyone", text: "FLUX 100%" }),
-        });
-        const byKey = yield* jira.find({ _tag: "Filter", filter: filter({ text: "abc-4" }) });
+        const unassigned = yield* jira.find(filter({}));
+        const mine = yield* jira.find(filter({ assignee: "mine" }));
+        const words = yield* jira.find(filter({ assignee: "anyone", text: "FLUX 100%" }));
+        const byKey = yield* jira.find(filter({ text: "abc-4" }));
         changed = true;
         yield* jira.sync(project.id);
-        const afterChange = yield* jira.find({ _tag: "Filter", filter: filter({}) });
-        const anyStatus = yield* jira.find({
-          _tag: "Filter",
-          filter: filter({ status: { _tag: "Any" } }),
-        });
-        const named = yield* jira.find({
-          _tag: "Filter",
-          filter: filter({ assignee: "anyone", status: { _tag: "Named", names: ["In Review"] } }),
-        });
-        const namedDone = yield* jira.find({
-          _tag: "Filter",
-          filter: filter({ status: { _tag: "Named", names: ["To Do", "Done"] } }),
-        });
+        const afterChange = yield* jira.find(filter({}));
+        const anyStatus = yield* jira.find(filter({ status: { _tag: "Any" } }));
+        const named = yield* jira.find(
+          filter({ assignee: "anyone", status: { _tag: "Named", names: ["In Review"] } }),
+        );
+        const namedDone = yield* jira.find(
+          filter({ status: { _tag: "Named", names: ["To Do", "Done"] } }),
+        );
         const statuses = yield* jira.statuses(ABC);
-        const jql = yield* jira.find({ _tag: "Jql", jql: "project = ABC" });
-        const jqlAgain = yield* jira.find({ _tag: "Jql", jql: " project = ABC " });
-        const elsewhere = yield* jira.find({ _tag: "Filter", filter: filter({ project: XYZ }) });
+        const anyStatusAgain = yield* jira.find(filter({ status: { _tag: "Any" } }));
+        const otherKey = yield* jira.find(filter({ text: "xyz-1" }));
+        const elsewhere = yield* jira.find(filter({ project: XYZ }));
         const detail = yield* jira.get(key("ABC-2"));
         return {
           unassigned,
@@ -210,8 +202,8 @@ describe("JiraMirror", () => {
           named,
           namedDone,
           statuses,
-          jql,
-          jqlAgain,
+          anyStatusAgain,
+          otherKey,
           elsewhere,
           detail,
         };
@@ -245,12 +237,16 @@ describe("JiraMirror", () => {
     expect(keys(outcome.named)).toEqual(["ABC-5"]);
     expect(outcome.named.source._tag).toBe("Local");
     // finished work is only partly copied, so asking for it goes to Jira
-    for (const live of [outcome.anyStatus, outcome.namedDone, outcome.jql, outcome.elsewhere]) {
+    for (const live of [outcome.anyStatus, outcome.namedDone, outcome.elsewhere]) {
       expect(live.source._tag).toBe("Live");
     }
     // the same live search within a minute is answered from memory
-    expect(state.calls.filter((c) => c === "search project = ABC")).toHaveLength(1);
-    expect(outcome.jqlAgain).toEqual(outcome.jql);
+    const anyStatusJql = 'search project = "ABC" AND assignee is EMPTY ORDER BY updated DESC';
+    expect(state.calls.filter((c) => c === anyStatusJql)).toHaveLength(1);
+    expect(outcome.anyStatusAgain).toEqual(outcome.anyStatus);
+    // another project's key finds nothing, without asking Jira
+    expect(outcome.otherKey).toMatchObject({ issues: [], source: { _tag: "Local" } });
+    expect(state.calls.filter((c) => c.includes("XYZ-1"))).toEqual([]);
     expect(outcome.detail.summary).toBe("Mine");
     expect(state.calls.filter((c) => c.startsWith("view"))).toEqual([]);
   });
@@ -277,7 +273,7 @@ describe("JiraMirror", () => {
         const jira = yield* JiraMirror;
         yield* jira.link(project.id, ABC);
         yield* jira.sync(project.id);
-        return yield* jira.find({ _tag: "Filter", filter: filter({ assignee: "mine" }) });
+        return yield* jira.find(filter({ assignee: "mine" }));
       }),
     );
     expect(outcome.source._tag).toBe("Live");
@@ -308,7 +304,7 @@ describe("JiraMirror", () => {
         yield* jira.sync(project.id);
         state.copyError = "Jira is down";
         const failed = yield* jira.sync(project.id);
-        const found = yield* jira.find({ _tag: "Filter", filter: filter({}) });
+        const found = yield* jira.find(filter({}));
         return { failed, found };
       }),
     );
@@ -354,7 +350,7 @@ describe("JiraMirror", () => {
         state.beforeCopy = Effect.void;
         yield* Deferred.succeed(gate, undefined);
         const afterRace = yield* Fiber.join(syncing);
-        const searched = yield* jira.find({ _tag: "Filter", filter: filter({}) });
+        const searched = yield* jira.find(filter({}));
         const notified = yield* Fiber.join(changes);
         const resynced = yield* jira.sync(project.id);
         return { afterRace, searched, notified, resynced };

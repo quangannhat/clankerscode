@@ -22,6 +22,7 @@ import {
   ControlPlaneMessage,
   DelegateTask,
   ImportJiraIssues,
+  LinkJiraProject,
   LoadJiraLinks,
   LoadJiraProjects,
   LoadJiraStatuses,
@@ -248,6 +249,16 @@ describe("ControlPlaneWeb", () => {
           HtmlLocator.role("button", { name: "Find Jira work for clankerscode" }),
         );
         s.expect(HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" })).toExist();
+        // Without the links nothing is known to be synced: no search, just a retry
+        s.resolve(
+          LoadJiraLinks,
+          ControlPlaneMessage.JiraLinksLoadFailed({ projectId: mainProject.id, message: "db" }),
+        ).keepPending(LoadJiraProjects);
+        expect(textWithin(s.get(HtmlLocator.role("alert")))).toContain("db");
+        s.click(HtmlLocator.role("button", { name: "Retry" })).expectExact(
+          LoadJiraProjects,
+          LoadJiraLinks,
+        );
         s.resolve(
           LoadJiraLinks,
           ControlPlaneMessage.LoadedJiraLinks({
@@ -291,7 +302,13 @@ describe("ControlPlaneWeb", () => {
         const sync = textWithin(s.get(HtmlLocator.role("paragraph", { name: "Sync" })));
         expect(sync).toMatch(/ABC synced .* · 12 items/);
         s.expect(HtmlLocator.role("button", { name: "Refresh" })).toExist();
-        s.expect(HtmlLocator.role("button", { name: "Keep XYZ synced (4×)" })).toExist();
+        // Only synced projects are searched; the rest wait in "Sync another project",
+        // what the repository mentions first
+        const picker = HtmlLocator.role("combobox", { name: "Jira project" });
+        expect(textWithin(s.get(picker))).toBe("Alphabet (ABC)");
+        expect(
+          textWithin(s.get(HtmlLocator.role("combobox", { name: "Sync another project" }))),
+        ).toContain("Last letters (XYZ) · 4×");
         // The project's own statuses, unfinished ones ticked
         s.resolve(
           LoadJiraStatuses,
@@ -338,17 +355,25 @@ describe("ControlPlaneWeb", () => {
               truncated: false,
               source: { _tag: "Local", syncedAt: 0 },
             },
-            query: { _tag: "Jql", jql: "x" },
+            filter: {
+              project: projectKey("ABC"),
+              assignee: "unassigned",
+              status: { _tag: "NotDone" },
+              text: "",
+            },
           }),
         );
         expect(textWithin(s.get(HtmlLocator.role("region", { name: "Results" })))).toContain(
           "From your copy, synced",
         );
         s.click(HtmlLocator.role("button", { name: "Unlink" })).expectExact(UnlinkJiraProject);
-        s.resolve(
-          UnlinkJiraProject,
-          ControlPlaneMessage.JiraLinksLoadFailed({ projectId: mainProject.id, message: "x" }),
+        s.resolve(UnlinkJiraProject, ControlPlaneMessage.JiraLinkChangeFailed({ message: "x" }));
+        s.change(HtmlLocator.role("combobox", { name: "Sync another project" }), "XYZ").expectExact(
+          LinkJiraProject.make({
+            input: { projectId: mainProject.id, jiraProject: projectKey("XYZ") },
+          }),
         );
+        s.resolve(LinkJiraProject, ControlPlaneMessage.JiraLinkChangeFailed({ message: "x" }));
 
         // Already a task here: listed, but nothing to pick
         s.expect(HtmlLocator.role("checkbox", { name: "Pick ABC-1" })).toBeAbsent();

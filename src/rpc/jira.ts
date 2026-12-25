@@ -81,7 +81,7 @@ export const JiraResultSource = Schema.Union([JiraFromCopy, JiraFromJira]);
 export type JiraResultSource = typeof JiraResultSource.Type;
 
 export const JiraSearchResult = Schema.Struct({
-  /** The JQL the search stands for, shown so you can tweak it. */
+  /** The JQL the search stands for in Jira; live searches are cached by it. */
   jql: Schema.String,
   issues: Schema.Array(JiraIssue),
   /** The search hit the result limit, so there may be more. */

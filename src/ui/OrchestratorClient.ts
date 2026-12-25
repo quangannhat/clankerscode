@@ -30,7 +30,7 @@ import type {
   JiraStatus,
   JiraCopyChanged,
 } from "../rpc/jira.ts";
-import type { JiraQuery } from "../rpc/jiraFilter.ts";
+import type { JiraFilter } from "../rpc/jiraFilter.ts";
 import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
 
 export class ClientError extends Schema.TaggedError<ClientError>()("ClientError", {
@@ -71,7 +71,7 @@ export class OrchestratorClient extends Context.Service<
       decision: ApprovalDecision,
     ) => Effect.Effect<void, ClientError>;
     readonly browseDirectory: (path: string | null) => Effect.Effect<DirectoryListing, ClientError>;
-    readonly searchJira: (query: JiraQuery) => Effect.Effect<JiraSearchResult, ClientError>;
+    readonly searchJira: (filter: JiraFilter) => Effect.Effect<JiraSearchResult, ClientError>;
     readonly jiraStatuses: (
       jiraProject: JiraProjectKey,
     ) => Effect.Effect<ReadonlyArray<JiraStatus>, ClientError>;
@@ -110,7 +110,7 @@ export class OrchestratorClient extends Context.Service<
       resolveApproval: (approvalId, decision) =>
         rpc.ResolveApproval({ approvalId, decision }).pipe(Effect.mapError(toClientError)),
       browseDirectory: (path) => rpc.BrowseDirectory({ path }).pipe(Effect.mapError(toClientError)),
-      searchJira: (query) => rpc.SearchJira({ query }).pipe(Effect.mapError(toClientError)),
+      searchJira: (filter) => rpc.SearchJira({ filter }).pipe(Effect.mapError(toClientError)),
       jiraStatuses: (jiraProject) =>
         rpc.JiraStatuses({ jiraProject }).pipe(Effect.mapError(toClientError)),
       jiraLinks: (projectId) => rpc.JiraLinks({ projectId }).pipe(Effect.mapError(toClientError)),

@@ -1432,8 +1432,7 @@ body {
   flex: 1 1 260px;
 }
 .jira-select,
-.jira-search-row input,
-.jira-jql {
+.jira-search-row input {
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -1446,8 +1445,7 @@ body {
   max-width: 280px;
 }
 .jira-select:focus,
-.jira-search-row input:focus,
-.jira-jql:focus {
+.jira-search-row input:focus {
   outline: none;
   border-color: var(--primary);
 }
@@ -1494,24 +1492,6 @@ body {
 .jira-segment:has(input:focus-visible) {
   outline: 2px solid var(--primary);
   outline-offset: -2px;
-}
-.jira-advanced {
-  flex-basis: 100%;
-  font-size: 12px;
-  color: var(--fg-muted);
-}
-.jira-advanced summary {
-  cursor: pointer;
-  width: max-content;
-}
-.jira-advanced[open] {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.jira-jql {
-  font-family: var(--font-mono);
-  font-size: 12px;
 }
 .jira-body {
   display: grid;

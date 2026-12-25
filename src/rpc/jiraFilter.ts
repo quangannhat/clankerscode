@@ -53,10 +53,12 @@ export const toggleStatus = (
 
 const quoted = (text: string) => `"${text.replace(/["\\]/g, (c) => `\\${c}`)}"`;
 
-/** A search a person can set with clicks; `jiraFilterToJql` turns it into JQL. */
+/**
+ * A search a person sets with clicks, always within one Jira project;
+ * `jiraFilterToJql` turns it into JQL.
+ */
 export const JiraFilter = Schema.Struct({
-  /** Null searches every project you can see. */
-  project: Schema.NullOr(JiraProjectKey),
+  project: JiraProjectKey,
   assignee: JiraAssigneeFilter,
   status: JiraStatusFilter,
   /** Words to look for, or a work item key such as `ABC-123`. */
@@ -64,7 +66,7 @@ export const JiraFilter = Schema.Struct({
 });
 export type JiraFilter = typeof JiraFilter.Type;
 
-export const defaultJiraFilter = (project: JiraProjectKey | null): JiraFilter => ({
+export const defaultJiraFilter = (project: JiraProjectKey): JiraFilter => ({
   project,
   assignee: "unassigned",
   status: JiraNotDone.make({}),
@@ -78,16 +80,16 @@ const RESERVED = /[+\-&|!(){}[\]^~*?\\:"']/g;
 
 /**
  * JQL for a filter, newest activity first. A typed key finds that item alone,
- * whoever has it. Jira refuses a search with no restriction at all, so an
- * empty filter looks at the last 90 days.
+ * whoever has it, as long as it's in the filter's project.
  */
 export const jiraFilterToJql = (filter: JiraFilter): string => {
+  const project = `project = ${quoted(filter.project)}`;
   const text = filter.text.trim();
   const key = asKey(text.toUpperCase());
-  if (Option.isSome(key)) return `key = ${key.value}`;
+  if (Option.isSome(key)) return `${project} AND key = ${key.value}`;
   const words = text.replace(RESERVED, " ").replace(/\s+/g, " ").trim();
   const clauses = [
-    Predicate.isNull(filter.project) ? null : `project = "${filter.project}"`,
+    project,
     Match.value(filter.assignee).pipe(
       Match.when("unassigned", () => "assignee is EMPTY"),
       Match.when("mine", () => "assignee = currentUser()"),
@@ -104,12 +106,5 @@ export const jiraFilterToJql = (filter: JiraFilter): string => {
     ),
     words.length > 0 ? `text ~ "${words}"` : null,
   ].filter(Predicate.isNotNull);
-  const where = clauses.length > 0 ? clauses.join(" AND ") : "updated >= -90d";
-  return `${where} ORDER BY updated DESC`;
+  return `${clauses.join(" AND ")} ORDER BY updated DESC`;
 };
-
-/** What to search for: the filters, or JQL typed by hand. */
-export const JiraQueryByFilter = Schema.TaggedStruct("Filter", { filter: JiraFilter });
-export const JiraQueryByJql = Schema.TaggedStruct("Jql", { jql: Schema.String });
-export const JiraQuery = Schema.Union([JiraQueryByFilter, JiraQueryByJql]);
-export type JiraQuery = typeof JiraQuery.Type;
