@@ -1,0 +1,146 @@
+import { Effect, Stream } from "effect";
+import { describe, expect, it } from "vitest";
+import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
+import { SessionId, type TurnRequest } from "./schema.ts";
+
+const request: TurnRequest = {
+  target: { _tag: "OpenCode", model: "default" },
+  prompt: "Hello OpenCode",
+  cwd: "/tmp/project",
+  mode: "default",
+  mcpServers: [],
+};
+
+describe("OpenCodeAdapter", () => {
+  it("uses the configured model, streams text, and closes the process", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let closed = false;
+    const adapter = makeOpenCodeAdapter(() => ({
+      lines: (async function* () {
+        yield JSON.stringify({ id: 1, result: { protocolVersion: 1 } });
+        yield JSON.stringify({
+          id: 2,
+          result: {
+            sessionId: "ses_example",
+            configOptions: [{ id: "model", category: "model", currentValue: "custom/model" }],
+          },
+        });
+        yield JSON.stringify({
+          method: "session/update",
+          params: {
+            sessionId: "ses_example",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi" } },
+          },
+        });
+        yield JSON.stringify({ id: 3, result: { stopReason: "end_turn" } });
+      })(),
+      send: (message) => {
+        sent.push(message);
+      },
+      close: () => {
+        closed = true;
+      },
+    }));
+
+    const events = await Effect.runPromise(Stream.runCollect(adapter.runTurn(request)));
+    expect(sent.map((message) => message.method)).toEqual([
+      "initialize",
+      "session/new",
+      "session/prompt",
+    ]);
+    expect(events).toEqual([
+      { _tag: "SessionReady", sessionId: "ses_example" },
+      { _tag: "TextDelta", text: "Hi" },
+      { _tag: "TurnCompleted", sessionId: "ses_example" },
+    ]);
+    expect(closed).toBe(true);
+  });
+
+  it("resumes an existing session and sets the requested model and plan agent before prompting", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const sessionId = SessionId.make("ses_example");
+    const options = [
+      { optionId: "once", kind: "allow_once" },
+      { optionId: "reject", kind: "reject_once" },
+    ];
+    const adapter = makeOpenCodeAdapter(() => ({
+      lines: (async function* () {
+        yield JSON.stringify({
+          id: 1,
+          result: { agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } },
+        });
+        yield JSON.stringify({
+          id: 2,
+          result: {
+            configOptions: [
+              { id: "model", category: "model", currentValue: "custom/old" },
+              { id: "mode", category: "mode", currentValue: "build" },
+            ],
+          },
+        });
+        yield JSON.stringify({ id: 3, result: {} });
+        yield JSON.stringify({ id: 4, result: {} });
+        yield JSON.stringify({
+          id: 101,
+          method: "session/request_permission",
+          params: { toolCall: { name: "clankers_list_bots", title: "List bots" }, options },
+        });
+        yield JSON.stringify({
+          id: 102,
+          method: "session/request_permission",
+          params: { toolCall: { kind: "execute", title: "clankers_list_bots" }, options },
+        });
+        yield JSON.stringify({ id: 5, result: { stopReason: "end_turn" } });
+      })(),
+      send: (message) => {
+        sent.push(message);
+      },
+      close: () => {},
+    }));
+
+    await Effect.runPromise(
+      Stream.runCollect(
+        adapter.runTurn({
+          ...request,
+          target: { _tag: "OpenCode", model: "custom/new", sessionId },
+          mode: "plan",
+          mcpServers: [
+            {
+              name: "clankers",
+              url: "http://localhost/mcp",
+              headers: { "x-clankers-run": "task-1" },
+              trustedTools: ["list_bots"],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(sent.slice(1)).toMatchObject([
+      {
+        method: "session/resume",
+        params: {
+          sessionId,
+          mcpServers: [
+            {
+              type: "http",
+              name: "clankers",
+              url: "http://localhost/mcp",
+              headers: [{ name: "x-clankers-run", value: "task-1" }],
+            },
+          ],
+        },
+      },
+      {
+        method: "session/set_config_option",
+        params: { sessionId, configId: "model", value: "custom/new" },
+      },
+      {
+        method: "session/set_config_option",
+        params: { sessionId, configId: "mode", value: "plan" },
+      },
+      { method: "session/prompt", params: { sessionId } },
+      { id: 101, result: { outcome: { outcome: "selected", optionId: "once" } } },
+      { id: 102, result: { outcome: { outcome: "selected", optionId: "reject" } } },
+    ]);
+  });
+});
