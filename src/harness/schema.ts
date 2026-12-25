@@ -9,7 +9,7 @@ export type SessionId = typeof SessionId.Type;
 export const ToolCallId = Schema.NonEmptyString.pipe(Schema.brand("ToolCallId"));
 export type ToolCallId = typeof ToolCallId.Type;
 
-export const HarnessId = Schema.Literals(["claude", "gemini"]);
+export const HarnessId = Schema.Literals(["claude", "gemini", "opencode"]);
 export type HarnessId = typeof HarnessId.Type;
 
 export const ClaudeModel = Schema.Literals(["claude-sonnet-5-6", "claude-opus-5-6"]);
@@ -30,7 +30,18 @@ export const GeminiTarget = Schema.TaggedStruct("Gemini", {
 });
 export type GeminiTarget = typeof GeminiTarget.Type;
 
-export const HarnessTarget = Schema.Union([ClaudeTarget, GeminiTarget]);
+export const OpenCodeModel = Schema.Union([
+  Schema.Literal("default"),
+  NonBlankString.check(Schema.isPattern(/^[^/\s]+\/[^/\s]+(?:\/[^/\s]+)*$/)),
+]);
+
+export const OpenCodeTarget = Schema.TaggedStruct("OpenCode", {
+  model: OpenCodeModel,
+  sessionId: Schema.optionalKey(SessionId),
+});
+export type OpenCodeTarget = typeof OpenCodeTarget.Type;
+
+export const HarnessTarget = Schema.Union([ClaudeTarget, GeminiTarget, OpenCodeTarget]);
 export type HarnessTarget = typeof HarnessTarget.Type;
 
 export const PermissionMode = Schema.Literals(["plan", "default", "auto"]);
