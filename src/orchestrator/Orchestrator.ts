@@ -28,6 +28,7 @@ import {
 import {
   ClaudeTarget,
   GeminiTarget,
+  OpenCodeTarget,
   NonBlankString,
   type ApprovalDecision,
   type HarnessError,
@@ -259,6 +260,7 @@ const withSessionId = (target: HarnessTarget, sessionId: SessionId): HarnessTarg
     Match.tagsExhaustive({
       Claude: (t) => ClaudeTarget.make({ model: t.model, sessionId }),
       Gemini: (t) => GeminiTarget.make({ model: t.model, sessionId }),
+      OpenCode: (t) => OpenCodeTarget.make({ model: t.model, sessionId }),
     }),
   )(target);
 
@@ -267,6 +269,7 @@ const withoutSessionId = (target: HarnessTarget): HarnessTarget =>
     Match.tagsExhaustive({
       Claude: (t) => ClaudeTarget.make({ model: t.model }),
       Gemini: (t) => GeminiTarget.make({ model: t.model }),
+      OpenCode: (t) => OpenCodeTarget.make({ model: t.model }),
     }),
   )(target);
 

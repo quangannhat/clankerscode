@@ -6,6 +6,7 @@ import {
   ClaudeTarget,
   GeminiModel,
   GeminiTarget,
+  OpenCodeTarget,
   HarnessId,
   HarnessTarget,
   NonBlankString,
@@ -567,6 +568,7 @@ const defaultTargetForHarness = (harness: HarnessId): HarnessTarget =>
   Match.value(harness).pipe(
     Match.when("claude", () => ClaudeTarget.make({ model: ClaudeModel.literals[0] })),
     Match.when("gemini", () => GeminiTarget.make({ model: GeminiModel.literals[0] })),
+    Match.when("opencode", () => OpenCodeTarget.make({ model: "default" })),
     Match.exhaustive,
   );
 
@@ -1754,8 +1756,6 @@ const routinesSub = Subscription.make(
 );
 
 const decodeHarness = Schema.decodeUnknownOption(HarnessId);
-const decodeClaudeModel = Schema.decodeUnknownOption(ClaudeModel);
-const decodeGeminiModel = Schema.decodeUnknownOption(GeminiModel);
 const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
 const decodeSessionScope = Schema.decodeUnknownOption(SessionScope);
 const decodeProjectConfig = Schema.decodeUnknownOption(ProjectConfig);
@@ -2215,28 +2215,10 @@ export const ControlPlaneLogic = Component.define({
             : form,
         ),
         Match.when("model", () =>
-          Match.type<HarnessTarget>().pipe(
-            Match.tagsExhaustive({
-              Claude: () => {
-                const parsed = decodeClaudeModel(value);
-                return Option.isSome(parsed)
-                  ? NewBotForm.make({
-                      ...form,
-                      target: ClaudeTarget.make({ model: parsed.value }),
-                    })
-                  : form;
-              },
-              Gemini: () => {
-                const parsed = decodeGeminiModel(value);
-                return Option.isSome(parsed)
-                  ? NewBotForm.make({
-                      ...form,
-                      target: GeminiTarget.make({ model: parsed.value }),
-                    })
-                  : form;
-              },
-            }),
-          )(form.target),
+          Option.match(targetOfChoice(`${form.target._tag}/${value}`), {
+            onNone: () => form,
+            onSome: (target) => NewBotForm.make({ ...form, target }),
+          }),
         ),
         Match.when("harness", () => {
           const parsed = decodeHarness(value);
@@ -2351,28 +2333,10 @@ export const ControlPlaneLogic = Component.define({
       const nextForm: NewSessionForm = Match.value(field).pipe(
         Match.when("title", () => NewSessionForm.make({ ...form, title: value })),
         Match.when("model", () =>
-          Match.type<HarnessTarget>().pipe(
-            Match.tagsExhaustive({
-              Claude: () => {
-                const parsed = decodeClaudeModel(value);
-                return Option.isSome(parsed)
-                  ? NewSessionForm.make({
-                      ...form,
-                      target: ClaudeTarget.make({ model: parsed.value }),
-                    })
-                  : form;
-              },
-              Gemini: () => {
-                const parsed = decodeGeminiModel(value);
-                return Option.isSome(parsed)
-                  ? NewSessionForm.make({
-                      ...form,
-                      target: GeminiTarget.make({ model: parsed.value }),
-                    })
-                  : form;
-              },
-            }),
-          )(form.target),
+          Option.match(targetOfChoice(`${form.target._tag}/${value}`), {
+            onNone: () => form,
+            onSome: (target) => NewSessionForm.make({ ...form, target }),
+          }),
         ),
         Match.when("harness", () => {
           const parsed = decodeHarness(value);

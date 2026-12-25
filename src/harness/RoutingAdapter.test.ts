@@ -5,7 +5,7 @@ import { makeRoutingAdapterLayer } from "./RoutingAdapter.ts";
 import { SessionId, SessionReady, TurnCompleted, type TurnRequest } from "./schema.ts";
 
 describe("RoutingAdapter", () => {
-  it("routes Claude and Gemini targets and forwards onApproval", async () => {
+  it("routes all supported targets and forwards onApproval", async () => {
     const calls: Array<{ readonly adapter: string; readonly hasApproval: boolean }> = [];
 
     const makeStub = (name: string): HarnessAdapter["Service"] => ({
@@ -22,6 +22,7 @@ describe("RoutingAdapter", () => {
     const layer = makeRoutingAdapterLayer({
       claude: makeStub("claude"),
       gemini: makeStub("gemini"),
+      opencode: makeStub("opencode"),
     });
 
     const onApproval: ApprovalHandler = () => Effect.succeed("allow");
@@ -42,21 +43,31 @@ describe("RoutingAdapter", () => {
       mcpServers: [],
     };
 
+    const openCodeReq: TurnRequest = {
+      ...claudeReq,
+      target: { _tag: "OpenCode", model: "default" },
+    };
+
     const results = await Effect.runPromise(
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         const c = yield* Stream.runCollect(adapter.runTurn(claudeReq, onApproval));
         const g = yield* Stream.runCollect(adapter.runTurn(geminiReq));
-        return { c, g };
+        const o = yield* Stream.runCollect(adapter.runTurn(openCodeReq, onApproval));
+        return { c, g, o };
       }).pipe(Effect.provide(layer)),
     );
 
     expect(calls).toEqual([
       { adapter: "claude", hasApproval: true },
       { adapter: "gemini", hasApproval: false },
+      { adapter: "opencode", hasApproval: true },
     ]);
     expect(results.c.at(-1)).toEqual(
       TurnCompleted.make({ sessionId: Schema.decodeUnknownSync(SessionId)("claude-sess") }),
+    );
+    expect(results.o.at(-1)).toEqual(
+      TurnCompleted.make({ sessionId: SessionId.make("opencode-sess") }),
     );
     expect(results.g.at(-1)).toEqual(
       TurnCompleted.make({ sessionId: Schema.decodeUnknownSync(SessionId)("gemini-sess") }),

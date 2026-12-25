@@ -376,6 +376,11 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .children("Delete"),
     ];
 
+    const openCodePermissionNote = () =>
+      h.p
+        .class("new-bot-role-summary")
+        .children("OpenCode settings control which tools ask for approval.");
+
     /** Under the header: the rename and model form, or the delete question. */
     const renderItemEditPanel = (label: string, current: HarnessTarget) =>
       Match.value(shownEdit).pipe(
@@ -410,7 +415,16 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                           h.option.key(`Gemini/${m}`).attr("value", `Gemini/${m}`).children(m),
                         ),
                       ),
+                    h.optgroup
+                      .attr("label", "OpenCode")
+                      .children(
+                        h.option.attr("value", "OpenCode/default").children("OpenCode-managed"),
+                        current._tag === "OpenCode" &&
+                          current.model !== "default" &&
+                          h.option.attr("value", targetChoice(current)).children(current.model),
+                      ),
                   ),
+                edit.target._tag === "OpenCode" && openCodePermissionNote(),
                 edit.target._tag !== current._tag &&
                   h.span
                     .class("item-edit-note")
@@ -552,7 +566,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .children(
               h.span.class("chip").children("one-off"),
               h.span.class("chip").children(session.target.model),
-              session.mode === "plan" && h.span.class("chip chip-readonly").children("read-only"),
+              session.mode === "plan" &&
+                (session.target._tag === "OpenCode"
+                  ? h.span.class("chip").children("plan")
+                  : h.span.class("chip chip-readonly").children("read-only")),
               session.mode === "auto" && h.span.class("chip").children("auto"),
             ),
         );
@@ -1993,7 +2010,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               "role-mode",
               "mode",
               draft.mode,
-              { default: "Asks before edits", auto: "Edits on its own", plan: "Read-only" },
+              { default: "Default", auto: "Auto", plan: "Plan" },
               ["default", "auto", "plan"],
             ),
             choice(
@@ -2378,6 +2395,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               harnessValue: "gemini" as const,
               models: GeminiModel.literals,
             }),
+            OpenCode: (): { harnessValue: HarnessId; models: ReadonlyArray<string> } => ({
+              harnessValue: "opencode",
+              models: ["default"],
+            }),
           }),
         )(form.target);
       return h.form
@@ -2405,6 +2426,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .children(
                 h.option.attr("value", "claude").children("Claude"),
                 h.option.attr("value", "gemini").children("Gemini"),
+                h.option.attr("value", "opencode").children("OpenCode"),
               ),
             h.select
               .attr("aria-label", "Model")
@@ -2412,8 +2434,16 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .on("change", ({ value }) =>
                 ControlPlaneMessage.ChangedNewBotField({ field: "model", value }),
               )
-              .children(...models.map((m) => h.option.key(m).attr("value", m).children(m))),
+              .children(
+                ...models.map((m) =>
+                  h.option
+                    .key(m)
+                    .attr("value", m)
+                    .children(m === "default" ? "OpenCode-managed" : m),
+                ),
+              ),
           ),
+          form.target._tag === "OpenCode" && openCodePermissionNote(),
           h.div.class("form-row").children(
             h.select
               .attr("aria-label", "Role")
@@ -2448,7 +2478,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       .attr("aria-label", "Role summary")
                       .class("new-bot-role-summary")
                       .children(
-                        `${sessionScopeLabel(role.sessionScope)} · ${role.mode === "plan" ? "read-only" : "can edit"}. `,
+                        `${sessionScopeLabel(role.sessionScope)} · ${form.target._tag === "OpenCode" ? role.mode : role.mode === "plan" ? "read-only" : "can edit"}. `,
                         role.systemPrompt,
                       ),
                 }),
@@ -2534,6 +2564,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               harnessValue: "gemini" as const,
               models: GeminiModel.literals,
             }),
+            OpenCode: (): { harnessValue: HarnessId; models: ReadonlyArray<string> } => ({
+              harnessValue: "opencode",
+              models: ["default"],
+            }),
           }),
         )(form.target);
       return h.form
@@ -2558,6 +2592,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .children(
                 h.option.attr("value", "claude").children("Claude"),
                 h.option.attr("value", "gemini").children("Gemini"),
+                h.option.attr("value", "opencode").children("OpenCode"),
               ),
             h.select
               .attr("aria-label", "Chat mode")
@@ -2577,7 +2612,15 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .on("change", ({ value }) =>
               ControlPlaneMessage.ChangedNewSessionField({ field: "model", value }),
             )
-            .children(...models.map((m) => h.option.key(m).attr("value", m).children(m))),
+            .children(
+              ...models.map((m) =>
+                h.option
+                  .key(m)
+                  .attr("value", m)
+                  .children(m === "default" ? "OpenCode-managed" : m),
+              ),
+            ),
+          form.target._tag === "OpenCode" && openCodePermissionNote(),
           Predicate.isNotNull(model.error) &&
             h.p.attr("role", "alert").class("jira-error").children(model.error),
           h.footer
