@@ -14,6 +14,16 @@ import {
   TaskRecord,
   WorkTask,
 } from "../orchestrator/schema.ts";
+import { DirectoryListing, DirectoryUnreadable } from "./directories.ts";
+import {
+  ImportJiraIssuesInput,
+  JiraImportResult,
+  JiraIssueDetail,
+  JiraKey,
+  JiraProjectList,
+  JiraSearchResult,
+  JiraUnavailable,
+} from "./jira.ts";
 
 /**
  * Browser-safe shared EffectRPC contract spanning all control-plane transports
@@ -67,6 +77,30 @@ export class OrchestratorRpcs extends RpcGroup.make(
   Rpc.make("ResolveApproval", {
     payload: { approvalId: ApprovalId, decision: ApprovalDecision },
     error: OrchestratorError,
+  }),
+  Rpc.make("BrowseDirectory", {
+    payload: { path: Schema.NullOr(Schema.String) },
+    success: DirectoryListing,
+    error: DirectoryUnreadable,
+  }),
+  Rpc.make("SearchJira", {
+    payload: { jql: Schema.String },
+    success: JiraSearchResult,
+    error: JiraUnavailable,
+  }),
+  Rpc.make("ListJiraProjects", {
+    success: JiraProjectList,
+    error: JiraUnavailable,
+  }),
+  Rpc.make("GetJiraIssue", {
+    payload: { key: JiraKey },
+    success: JiraIssueDetail,
+    error: JiraUnavailable,
+  }),
+  Rpc.make("ImportJiraIssues", {
+    payload: ImportJiraIssuesInput,
+    success: JiraImportResult,
+    error: Schema.Union([JiraUnavailable, OrchestratorError]),
   }),
   Rpc.make("Events", {
     success: OrchestratorEvent,

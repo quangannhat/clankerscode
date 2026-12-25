@@ -7,6 +7,8 @@ export type BotRolePresetId = typeof BotRolePresetId.Type;
 export interface BotRolePreset {
   readonly id: BotRolePresetId;
   readonly label: string;
+  /** One word for tight spots such as a bot card. */
+  readonly shortLabel: string;
   readonly defaultName: string;
   readonly mode: PermissionMode;
   readonly systemPrompt: string;
@@ -15,6 +17,7 @@ export interface BotRolePreset {
 const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
   lead: {
     id: "lead",
+    shortLabel: "Lead",
     label: "Lead / Coordinator",
     defaultName: "@lead",
     mode: "default",
@@ -23,6 +26,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
   },
   builder: {
     id: "builder",
+    shortLabel: "Builder",
     label: "Builder / Implementer",
     defaultName: "@builder",
     mode: "default",
@@ -31,6 +35,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
   },
   reviewer: {
     id: "reviewer",
+    shortLabel: "Reviewer",
     label: "Reviewer (Read-Only)",
     defaultName: "@reviewer",
     mode: "plan",
@@ -39,6 +44,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
   },
   researcher: {
     id: "researcher",
+    shortLabel: "Researcher",
     label: "Researcher / Explorer",
     defaultName: "@researcher",
     mode: "plan",
@@ -47,6 +53,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
   },
   qa: {
     id: "qa",
+    shortLabel: "QA",
     label: "QA / Test Engineer",
     defaultName: "@qa",
     mode: "default",
@@ -63,3 +70,10 @@ export const getBotRolePreset = (id: BotRolePresetId): BotRolePreset => BOT_ROLE
 
 export const isPresetDefaultName = (name: string): boolean =>
   BOT_ROLE_PRESETS.some((preset) => preset.defaultName === name);
+
+/**
+ * The preset a bot was created from. Bots store their role text, not the preset
+ * id, so this matches on the text; an edited role is no longer a preset.
+ */
+export const presetForPrompt = (systemPrompt: string | undefined): BotRolePreset | undefined =>
+  BOT_ROLE_PRESETS.find((preset) => preset.systemPrompt === systemPrompt);

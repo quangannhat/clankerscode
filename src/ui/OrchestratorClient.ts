@@ -15,6 +15,15 @@ import {
   TaskRecord,
   WorkTask,
 } from "../orchestrator/schema.ts";
+import type { DirectoryListing } from "../rpc/directories.ts";
+import type {
+  ImportJiraIssuesInput,
+  JiraImportResult,
+  JiraIssueDetail,
+  JiraKey,
+  JiraProjectList,
+  JiraSearchResult,
+} from "../rpc/jira.ts";
 import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
 
 export class ClientError extends Schema.TaggedError<ClientError>()("ClientError", {
@@ -54,6 +63,13 @@ export class OrchestratorClient extends Context.Service<
       approvalId: ApprovalId,
       decision: ApprovalDecision,
     ) => Effect.Effect<void, ClientError>;
+    readonly browseDirectory: (path: string | null) => Effect.Effect<DirectoryListing, ClientError>;
+    readonly searchJira: (jql: string) => Effect.Effect<JiraSearchResult, ClientError>;
+    readonly listJiraProjects: () => Effect.Effect<JiraProjectList, ClientError>;
+    readonly getJiraIssue: (key: JiraKey) => Effect.Effect<JiraIssueDetail, ClientError>;
+    readonly importJiraIssues: (
+      input: ImportJiraIssuesInput,
+    ) => Effect.Effect<JiraImportResult, ClientError>;
     readonly events: Stream.Stream<OrchestratorEvent, ClientError>;
   }
 >()("clankerscode/ui/OrchestratorClient") {
@@ -73,6 +89,11 @@ export class OrchestratorClient extends Context.Service<
       cancelTask: (taskId) => rpc.CancelTask({ taskId }).pipe(Effect.mapError(toClientError)),
       resolveApproval: (approvalId, decision) =>
         rpc.ResolveApproval({ approvalId, decision }).pipe(Effect.mapError(toClientError)),
+      browseDirectory: (path) => rpc.BrowseDirectory({ path }).pipe(Effect.mapError(toClientError)),
+      searchJira: (jql) => rpc.SearchJira({ jql }).pipe(Effect.mapError(toClientError)),
+      listJiraProjects: () => rpc.ListJiraProjects().pipe(Effect.mapError(toClientError)),
+      getJiraIssue: (key) => rpc.GetJiraIssue({ key }).pipe(Effect.mapError(toClientError)),
+      importJiraIssues: (input) => rpc.ImportJiraIssues(input).pipe(Effect.mapError(toClientError)),
       events: rpc
         .Events()
         .pipe(

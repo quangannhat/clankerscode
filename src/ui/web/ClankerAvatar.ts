@@ -1,4 +1,7 @@
+import { Predicate } from "effect";
+import { absurd } from "effect/Function";
 import type { Html } from "effect/ui/html";
+import type { BotRolePresetId } from "../../orchestrator/roles.ts";
 
 /**
  * Procedural clanker avatars: every bot gets a goofy, slightly broken robot
@@ -431,6 +434,291 @@ const renderExtra = <M>(h: Html.H<M>, t: ClankerTraits) => {
   }
 };
 
+/**
+ * Role gear: a hat that replaces the antenna, and a prop held in the bottom
+ * corner, so a bot's job reads at a glance even at 22px.
+ */
+interface RoleGear {
+  readonly hat: "crown" | "hardhat" | "mortarboard" | "none";
+  readonly face: "monocle" | "none";
+  readonly prop: "pointer" | "hammer" | "magnifier" | "flask" | "clipboard" | "none";
+  readonly back: "net" | "none";
+}
+
+/** Keyed by every preset, so a new role must be dressed before it compiles. */
+const ROLE_GEAR: Record<BotRolePresetId, RoleGear> = {
+  lead: { hat: "crown", face: "none", prop: "pointer", back: "none" },
+  builder: { hat: "hardhat", face: "none", prop: "hammer", back: "none" },
+  reviewer: { hat: "none", face: "monocle", prop: "magnifier", back: "none" },
+  researcher: { hat: "mortarboard", face: "none", prop: "flask", back: "none" },
+  qa: { hat: "none", face: "none", prop: "clipboard", back: "net" },
+};
+
+const NO_GEAR: RoleGear = { hat: "none", face: "none", prop: "none", back: "none" };
+
+export const gearForRole = (role: BotRolePresetId | undefined): RoleGear =>
+  Predicate.isUndefined(role) ? NO_GEAR : ROLE_GEAR[role];
+
+const renderHat = <M>(h: Html.H<M>, hat: RoleGear["hat"]) => {
+  const edge = { stroke: INK, "stroke-width": "2", "stroke-linejoin": "round" } as const;
+  switch (hat) {
+    case "crown":
+      // The boss crown: slightly too small, slightly crooked.
+      return h.g
+        .class("clanker-gear clanker-gear-lead")
+        .attr("transform", "rotate(-8 32 16)")
+        .children(
+          h.polygon.attrs({
+            points: "19,22 17,8 25,15 32,5 39,15 47,8 45,22",
+            fill: "#ffd166",
+            ...edge,
+          }),
+          h.circle.attrs({
+            cx: "32",
+            cy: "17",
+            r: "2.4",
+            fill: "#ff5d8f",
+            ...edge,
+            "stroke-width": "1.2",
+          }),
+          h.circle.attrs({
+            cx: "17",
+            cy: "8",
+            r: "1.6",
+            fill: "#ffd166",
+            stroke: INK,
+            "stroke-width": "1",
+          }),
+          h.circle.attrs({
+            cx: "47",
+            cy: "8",
+            r: "1.6",
+            fill: "#ffd166",
+            stroke: INK,
+            "stroke-width": "1",
+          }),
+        );
+    case "hardhat":
+      return h.g.class("clanker-gear clanker-gear-builder").children(
+        h.path.attrs({ d: "M16 21 a16 13 0 0 1 32 0 Z", fill: "#ffc93c", ...edge }),
+        h.rect.attrs({
+          x: "10",
+          y: "19",
+          width: "44",
+          height: "4.5",
+          rx: "2",
+          fill: "#f4a71d",
+          ...edge,
+        }),
+        h.path.attrs({
+          d: "M32 9 V19",
+          stroke: "#d48a12",
+          "stroke-width": "3",
+          "stroke-linecap": "round",
+        }),
+      );
+    case "mortarboard":
+      return h.g.class("clanker-gear clanker-gear-researcher").children(
+        h.rect.attrs({ x: "22", y: "14", width: "20", height: "8", fill: "#39405a", ...edge }),
+        h.polygon.attrs({ points: "32,4 56,12 32,19 8,12", fill: "#4a5272", ...edge }),
+        h.path.attrs({
+          d: "M32 12 L50 15 V24",
+          stroke: "#ffd166",
+          "stroke-width": "1.8",
+          fill: "none",
+          "stroke-linecap": "round",
+        }),
+        h.circle.attrs({
+          cx: "50",
+          cy: "25",
+          r: "2",
+          fill: "#ffd166",
+          stroke: INK,
+          "stroke-width": "1",
+        }),
+      );
+    case "none":
+      return false;
+    default:
+      return absurd<false>(hat);
+  }
+};
+
+/** Face accessories that sit over the eyes. */
+const renderFaceGear = <M>(h: Html.H<M>, face: RoleGear["face"]) => {
+  if (face === "none") return false;
+  // A judgmental monocle on a little gold chain.
+  return h.g.class("clanker-gear clanker-gear-monocle").children(
+    h.circle.attrs({
+      cx: "41",
+      cy: "34",
+      r: "7.5",
+      fill: "#bfe3ff",
+      "fill-opacity": "0.25",
+      stroke: "#ffd166",
+      "stroke-width": "2.2",
+    }),
+    h.path.attrs({
+      d: "M47 39 q3 8 -2 15",
+      stroke: "#ffd166",
+      "stroke-width": "1.2",
+      fill: "none",
+    }),
+  );
+};
+
+const renderProp = <M>(h: Html.H<M>, prop: RoleGear["prop"]) => {
+  switch (prop) {
+    case "pointer":
+      // Points at things. Delegates.
+      return h.g.class("clanker-gear clanker-gear-pointer").children(
+        h.path.attrs({
+          d: "M44 60 L60 46",
+          stroke: "#8b5a2b",
+          "stroke-width": "3",
+          "stroke-linecap": "round",
+        }),
+        h.circle.attrs({
+          cx: "60.5",
+          cy: "45.5",
+          r: "2.2",
+          fill: "#ff5d8f",
+          stroke: INK,
+          "stroke-width": "1",
+        }),
+      );
+    case "hammer":
+      return h.g
+        .class("clanker-gear clanker-gear-hammer")
+        .attr("transform", "rotate(30 53 52)")
+        .children(
+          h.rect.attrs({
+            x: "51.5",
+            y: "45",
+            width: "4",
+            height: "18",
+            rx: "1.5",
+            fill: "#a86b32",
+            stroke: INK,
+            "stroke-width": "1.4",
+          }),
+          h.rect.attrs({
+            x: "45",
+            y: "40",
+            width: "17",
+            height: "7",
+            rx: "1.5",
+            fill: "#c9cfd9",
+            stroke: INK,
+            "stroke-width": "1.4",
+          }),
+        );
+    case "magnifier":
+      return h.g.class("clanker-gear clanker-gear-magnifier").children(
+        h.path.attrs({
+          d: "M55 55 L62 62",
+          stroke: "#8b5a2b",
+          "stroke-width": "4",
+          "stroke-linecap": "round",
+        }),
+        h.circle.attrs({
+          cx: "50",
+          cy: "50",
+          r: "7",
+          fill: "#bfe3ff",
+          "fill-opacity": "0.35",
+          stroke: METAL,
+          "stroke-width": "2.5",
+        }),
+        h.path.attrs({
+          d: "M46 48 a4 4 0 0 1 3 -3",
+          stroke: "#fff",
+          "stroke-width": "1.4",
+          fill: "none",
+          "stroke-linecap": "round",
+        }),
+      );
+    case "flask":
+      return h.g.class("clanker-gear clanker-gear-flask").children(
+        h.path.attrs({
+          d: "M50 42 h6 v5 l6 11 a2 2 0 0 1 -2 3 h-14 a2 2 0 0 1 -2 -3 l6 -11 Z",
+          fill: "#e8ecf4",
+          stroke: INK,
+          "stroke-width": "1.4",
+          "stroke-linejoin": "round",
+        }),
+        h.path.attrs({
+          d: "M47 55 h12 l2 3.5 a1.5 1.5 0 0 1 -1.5 2 h-13 a1.5 1.5 0 0 1 -1.5 -2 Z",
+          fill: "#b9f18c",
+        }),
+        h.circle.attrs({ cx: "53", cy: "53", r: "1.2", fill: "#b9f18c" }),
+      );
+    case "clipboard":
+      return h.g
+        .class("clanker-gear clanker-gear-clipboard")
+        .attr("transform", "rotate(12 52 51)")
+        .children(
+          h.rect.attrs({
+            x: "43",
+            y: "41",
+            width: "17",
+            height: "21",
+            rx: "2",
+            fill: "#c08a4b",
+            stroke: INK,
+            "stroke-width": "1.4",
+          }),
+          h.rect.attrs({ x: "45.5", y: "45", width: "12", height: "15", fill: "#fff" }),
+          h.rect.attrs({
+            x: "48.5",
+            y: "39.5",
+            width: "6",
+            height: "4",
+            rx: "1",
+            fill: METAL,
+            stroke: INK,
+            "stroke-width": "1",
+          }),
+          h.path.attrs({
+            d: "M47 49 l1.5 1.5 l3 -3 M47 55 l1.5 1.5 l3 -3",
+            stroke: "#2fb36d",
+            "stroke-width": "1.5",
+            fill: "none",
+            "stroke-linecap": "round",
+          }),
+          h.path.attrs({ d: "M53 49.5 h3 M53 55.5 h3", stroke: "#8b95a9", "stroke-width": "1.2" }),
+        );
+    case "none":
+      return false;
+    default:
+      return absurd<false>(prop);
+  }
+};
+
+/** The tester's bug net, swung over the shoulder behind the head. */
+const renderBackGear = <M>(h: Html.H<M>, back: RoleGear["back"]) => {
+  if (back === "none") return false;
+  return h.g.class("clanker-gear clanker-gear-net").children(
+    h.path.attrs({
+      d: "M10 50 L4 12",
+      stroke: "#8b5a2b",
+      "stroke-width": "2.5",
+      "stroke-linecap": "round",
+    }),
+    h.ellipse.attrs({
+      cx: "6",
+      cy: "9",
+      rx: "6",
+      ry: "4.5",
+      fill: "#e8ecf4",
+      "fill-opacity": "0.25",
+      stroke: METAL,
+      "stroke-width": "1.6",
+    }),
+    h.path.attrs({ d: "M2 9 h8 M6 5 v8", stroke: METAL, "stroke-width": "0.8" }),
+  );
+};
+
 /** Steam when working, a sweat drop when waiting, smoke when broken. */
 const renderMoodFx = <M>(h: Html.H<M>, mood: ClankerMood) => {
   switch (mood) {
@@ -469,25 +757,32 @@ export const clankerAvatar = <M>(
   options: {
     readonly seed: string;
     readonly mood?: ClankerMood;
+    /** The bot's role preset, which dresses it in that role's gear. */
+    readonly role?: BotRolePresetId | undefined;
     readonly size?: "sm" | "md" | "lg" | "xl";
   },
 ) => {
   const mood = options.mood ?? "idle";
+  const gear = gearForRole(options.role);
   const traits = clankerTraits(options.seed);
   return h.svg
     .class(`clanker clanker-${options.size ?? "md"} clanker-${mood}`)
     .attrs({ viewBox: "0 0 64 64", "aria-hidden": "true" })
     .children(
       h.g.class("clanker-body").children(
+        renderBackGear(h, gear.back),
         h.g.attr("transform", `rotate(${traits.tilt} 32 40)`).children(
-          renderAntenna(h, traits),
+          gear.hat === "none" && renderAntenna(h, traits),
           // Ear bolts poke out from behind the head; every other extra sits on top.
           traits.extra === "earbolts" && renderExtra(h, traits),
           renderHead(h, traits),
           traits.extra !== "earbolts" && renderExtra(h, traits),
           renderEyes(h, traits, mood),
           renderMouth(h, traits, mood),
+          renderFaceGear(h, gear.face),
+          renderHat(h, gear.hat),
         ),
+        renderProp(h, gear.prop),
       ),
       renderMoodFx(h, mood),
     );

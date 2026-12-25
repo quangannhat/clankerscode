@@ -1,3 +1,4 @@
+import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
@@ -11,6 +12,7 @@ import {
 } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
+import { JiraKey, JiraProjectKey } from "../rpc/jira.ts";
 import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 import {
   ApprovalId,
@@ -22,6 +24,7 @@ import {
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
+  ExternalTaskSource,
   LocalTaskSource,
   UserActor,
   WorkTask,
@@ -31,12 +34,17 @@ import {
   WorkTaskUpdated,
 } from "../orchestrator/schema.ts";
 import {
+  BrowseDirectory,
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
   CreateWorkTask,
   DelegateTask,
+  ImportJiraIssues,
+  LoadJiraProjects,
   LoadSnapshot,
+  PreviewJiraIssue,
+  SearchJira,
   RegisterBot,
   RegisterProject,
   DispatchWorkTask,
@@ -45,6 +53,7 @@ import {
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
+const decodeKey = Schema.decodeUnknownSync(JiraKey);
 const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
@@ -285,6 +294,8 @@ describe("ControlPlaneLogic", () => {
         expect(String(registered.id)).toBe(`${newProj.id}-reviewer`);
         expect(registered.systemPrompt).toBe("Review Effect v4 code strictly.");
         expect(registered.target._tag).toBe("Gemini");
+        // No face picked: the automatic face is the one seeded by the bot id
+        expect(registered.avatarSeed).toBe(registered.id);
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: registered }));
         expect(s.model.bots).toHaveLength(2);
         expect(s.model.newBotForm._tag).toBe("Closed");
@@ -426,6 +437,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
+      Layer.provide(NodeServices.layer),
     );
 
     const appLayer = OrchestratorClient.layerTest.pipe(Layer.provideMerge(rpcServerLayer));
@@ -449,5 +461,373 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
     expect(bots.map((b) => b.id)).toEqual([claudeBot.id]);
     expect(tasks).toHaveLength(1);
     expect(tasks[0]?.state._tag).toBe("Done");
+  });
+
+  it("scopes the selection to one project and follows bots across projects", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const sideProject = decodeProject({ id: "proj-side", name: "side", cwd: "/tmp/side" });
+        const sideBot = decodeBot({
+          id: "bot-side",
+          projectId: sideProject.id,
+          name: "Side Bot",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject, sideProject],
+            bots: [claudeBot, geminiBot, sideBot],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        expect(s.model.selectedProjectId).toBe(mainProject.id);
+        expect(s.model.selectedBotId).toBe(claudeBot.id);
+
+        // Switching project picks that project's first bot and drops the old drawer
+        s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }))
+          .send(ControlPlaneMessage.OpenedNewBotForm({ projectId: mainProject.id }))
+          .send(ControlPlaneMessage.SelectedProject({ projectId: sideProject.id }));
+        expect(s.model.selectedProjectId).toBe(sideProject.id);
+        expect(s.model.selectedBotId).toBe(sideBot.id);
+        expect(s.model.newBotForm._tag).toBe("Closed");
+
+        // Selecting a bot from another project brings its project along
+        s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }));
+        expect(s.model.selectedProjectId).toBe(mainProject.id);
+
+        // Opening a task from another project switches to it, along with its bots
+        const sideTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-side"),
+          projectId: sideProject.id,
+          title: "Side quest",
+          description: "",
+          status: "todo",
+          source: LocalTaskSource.make({}),
+          details: "",
+          activity: [],
+          updatedAt: 1,
+        });
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: WorkTaskUpdated.make({ workTask: sideTask }),
+          }),
+        ).send(ControlPlaneMessage.OpenedWorkTask({ workTaskId: sideTask.id }));
+        expect(s.model.selectedProjectId).toBe(sideProject.id);
+        expect(s.model.selectedBotId).toBe(sideBot.id);
+        s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }));
+
+        // A reload keeps the project the user is looking at
+        s.send(
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject, sideProject],
+            bots: [claudeBot, geminiBot, sideBot],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        expect(s.model.selectedProjectId).toBe(mainProject.id);
+        expect(s.model.selectedBotId).toBe(geminiBot.id);
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("picks a project folder by browsing and names the project after it", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({ projects: [], bots: [], workTasks: [], tasks: [] }),
+        );
+        const listing = (path: string, entries: ReadonlyArray<string>) => ({
+          path,
+          parent: "/home",
+          home: "/home/me",
+          isGitRepo: false,
+          truncated: false,
+          entries: entries.map((name) => ({ name, path: `${path}/${name}`, isGitRepo: true })),
+        });
+
+        // Browsing starts at home when no folder is typed yet
+        s.send(ControlPlaneMessage.ToggledNewProjectForm())
+          .send(ControlPlaneMessage.OpenedFolderBrowser())
+          .expectExact(BrowseDirectory);
+        expect(s.pending[0]?.command.args).toEqual({ path: null });
+        s.resolve(
+          BrowseDirectory,
+          ControlPlaneMessage.LoadedFolder({ listing: listing("/home/me", ["code"]) }),
+        );
+        const browserTag = () =>
+          s.model.newProjectForm._tag === "Open" ? s.model.newProjectForm.browser._tag : "Closed";
+        expect(browserTag()).toBe("Showing");
+
+        // A stray reply for a folder nobody is waiting on doesn't replace the listing
+        s.send(ControlPlaneMessage.LoadedFolder({ listing: listing("/stale", []) }));
+        expect(s.model.newProjectForm).toMatchObject({
+          browser: { _tag: "Showing", listing: { path: "/home/me" } },
+        });
+
+        // A folder that can't be read shows inside the browser, not as a global error
+        s.send(ControlPlaneMessage.BrowsedFolder({ path: "/root" })).expectExact(BrowseDirectory);
+        s.resolve(
+          BrowseDirectory,
+          ControlPlaneMessage.FolderBrowseFailed({ path: "/root", message: "EACCES" }),
+        );
+        expect(browserTag()).toBe("Failed");
+        expect(s.model.error).toBeNull();
+
+        // Choosing a folder fills the path, names the project after it, and closes the browser
+        s.send(ControlPlaneMessage.ChoseFolder({ path: "/home/me/code/rocket-shop" }));
+        expect(s.model.newProjectForm).toMatchObject({
+          _tag: "Open",
+          name: "rocket-shop",
+          cwd: "/home/me/code/rocket-shop",
+          browser: { _tag: "Hidden" },
+        });
+
+        // A listing that arrives after the browser closed is ignored
+        s.send(ControlPlaneMessage.LoadedFolder({ listing: listing("/late", []) }));
+        expect(browserTag()).toBe("Hidden");
+
+        s.send(ControlPlaneMessage.SubmittedNewProject()).expectExact(RegisterProject);
+        const project = decodeProject({
+          id: "rocket-shop",
+          name: "rocket-shop",
+          cwd: "/home/me/code/rocket-shop",
+        });
+        expect(s.pending[0]?.command.args).toEqual({ project });
+        s.resolve(RegisterProject, ControlPlaneMessage.ProjectRegistered({ project }));
+        expect(s.model.selectedProjectId).toBe(project.id);
+        expect(s.model.newProjectForm._tag).toBe("Closed");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("holds filter clicks made before the Jira project list arrives", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id }))
+          .expectExact(LoadJiraProjects)
+          .keepPending(LoadJiraProjects);
+        // No search yet, and nothing remembered with a guessed project
+        s.send(ControlPlaneMessage.PickedJiraStatus({ status: "any" }));
+        expect(s.pending.map((p) => p.command)).toHaveLength(1);
+        expect(s.model.jiraFilter).toBeNull();
+        // Clearing hand-written JQL goes back to the filters
+        s.send(ControlPlaneMessage.ChangedJiraJql({ jql: "   " }));
+        expect(s.model.jiraImport).toMatchObject({ customJql: null });
+        // A failed project list still searches, everywhere, with the clicked filter
+        s.resolve(
+          LoadJiraProjects,
+          ControlPlaneMessage.JiraProjectsLoadFailed({ message: "old acli" }),
+        ).expectExact(SearchJira);
+        expect(s.pending[0]?.command.args).toEqual({
+          jql: "assignee is EMPTY ORDER BY updated DESC",
+        });
+        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "x" }));
+        expect(s.model.jiraProjects).toEqual({ _tag: "Failed", message: "old acli" });
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("finds Jira work with filters, previews it, and imports picks as tasks", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const alreadyHere = WorkTask.make({
+          id: decodeWorkTaskId("wt-1"),
+          projectId: mainProject.id,
+          title: "Imported before",
+          description: "",
+          status: "todo",
+          source: ExternalTaskSource.make({ provider: "jira", externalKey: decodeKey("ABC-1") }),
+          details: "",
+          activity: [],
+          updatedAt: 1,
+        });
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [],
+            workTasks: [alreadyHere],
+            tasks: [],
+          }),
+        );
+        const issue = (key: string) => ({
+          key: decodeKey(key),
+          summary: `Work ${key}`,
+          status: "To Do",
+          issueType: "Bug",
+          assignee: null,
+          url: null,
+        });
+        const listed = (jql: string, keys: ReadonlyArray<string>) =>
+          ControlPlaneMessage.LoadedJiraIssues({
+            result: { jql, issues: keys.map(issue), truncated: false },
+          });
+        const panel = () => s.model.jiraImport;
+        const projectKey = Schema.decodeUnknownSync(JiraProjectKey);
+        const abc = { key: projectKey("ABC"), name: "Alphabet" };
+        const xyz = { key: projectKey("XYZ"), name: "Last letters" };
+
+        // First open: the project list loads, then the search starts in your latest project,
+        // looking for open work nobody has taken yet
+        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id })).expectExact(
+          LoadJiraProjects,
+        );
+        expect(panel()).toMatchObject({ _tag: "Open", results: { _tag: "Idle" } });
+        s.resolve(
+          LoadJiraProjects,
+          ControlPlaneMessage.LoadedJiraProjects({ list: { recent: [abc], all: [abc, xyz] } }),
+        ).expectExact(SearchJira);
+        const firstJql =
+          'project = "ABC" AND assignee is EMPTY AND status != Done ORDER BY updated DESC';
+        expect(s.pending[0]?.command.args).toEqual({ jql: firstJql });
+        s.resolve(SearchJira, listed(firstJql, ["ABC-1", "ABC-2", "ABC-3"]));
+        expect(panel()).toMatchObject({ results: { _tag: "Listed" } });
+
+        // Already-imported items can't be picked; "pick all listed" takes only new ones
+        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("ABC-1") }));
+        expect(panel()).toMatchObject({ selected: [] });
+        s.send(ControlPlaneMessage.ToggledAllJiraIssues());
+        expect(panel()).toMatchObject({ selected: ["ABC-2", "ABC-3"] });
+        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("ABC-3") }));
+
+        // Reading an item before picking it; only the item asked for last may land
+        s.send(ControlPlaneMessage.PreviewedJiraIssue({ key: decodeKey("ABC-2") })).expectExact(
+          PreviewJiraIssue,
+        );
+        s.send(
+          ControlPlaneMessage.LoadedJiraPreview({ issue: { ...issue("ABC-9"), description: "" } }),
+        );
+        expect(panel()).toMatchObject({ preview: { _tag: "Loading", key: "ABC-2" } });
+        s.resolve(
+          PreviewJiraIssue,
+          ControlPlaneMessage.LoadedJiraPreview({
+            issue: { ...issue("ABC-2"), description: "It leaks." },
+          }),
+        );
+        expect(panel()).toMatchObject({
+          preview: { _tag: "Showing", issue: { key: "ABC-2", description: "It leaks." } },
+        });
+
+        // Filters search right away; words wait for Enter; picks survive new searches
+        s.send(ControlPlaneMessage.PickedJiraAssignee({ assignee: "mine" })).expectExact(
+          SearchJira,
+        );
+        expect(s.pending[0]?.command.args).toEqual({
+          jql: 'project = "ABC" AND assignee = currentUser() AND status != Done ORDER BY updated DESC',
+        });
+        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "not logged in" }));
+        expect(panel()).toMatchObject({ results: { _tag: "Failed", message: "not logged in" } });
+        expect(s.model.error).toBeNull();
+        s.send(ControlPlaneMessage.ChangedJiraText({ text: "lock" }));
+        expect(s.pending).toHaveLength(0);
+        s.send(ControlPlaneMessage.PickedJiraProject({ project: null }))
+          .resolve(SearchJira, listed("x", ["XYZ-1"]))
+          .send(ControlPlaneMessage.SearchedJira())
+          .expectExact(SearchJira);
+        expect(s.pending[0]?.command.args).toEqual({
+          jql: 'assignee = currentUser() AND status != Done AND text ~ "lock" ORDER BY updated DESC',
+        });
+        s.resolve(SearchJira, listed("y", ["XYZ-2"])).send(
+          ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("XYZ-2") }),
+        );
+        expect(panel()).toMatchObject({ selected: ["ABC-2", "XYZ-2"] });
+
+        // Hand-written JQL wins until a filter changes
+        s.send(ControlPlaneMessage.ChangedJiraJql({ jql: " labels = later " }))
+          .send(ControlPlaneMessage.SearchedJira())
+          .expectExact(SearchJira);
+        expect(s.pending[0]?.command.args).toEqual({ jql: "labels = later" });
+        s.resolve(SearchJira, listed("labels = later", []));
+
+        // A stray outside click doesn't throw away picks
+        s.send(ControlPlaneMessage.ClosedJiraImport({ outsidePress: true }));
+        expect(panel()._tag).toBe("Open");
+
+        // An import failure keeps the dialog and the picks
+        s.send(ControlPlaneMessage.SubmittedJiraImport()).expectExact(ImportJiraIssues);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { projectId: mainProject.id, keys: ["ABC-2", "XYZ-2"] },
+        });
+        s.resolve(
+          ImportJiraIssues,
+          ControlPlaneMessage.JiraImportFailed({ projectId: mainProject.id, message: "boom" }),
+        );
+        expect(panel()).toMatchObject({ note: { _tag: "Failed", message: "boom" } });
+
+        // A reply for another project's dialog never lands in this one
+        s.send(
+          ControlPlaneMessage.JiraImportFailed({
+            projectId: decodeProject({ id: "proj-other", name: "other", cwd: "/tmp/o" }).id,
+            message: "elsewhere",
+          }),
+        );
+        expect(panel()).toMatchObject({ note: { _tag: "Failed", message: "boom" } });
+        expect(s.model.error).toBe("Jira import failed: elsewhere");
+
+        // Everything picked turned out to be imported already: say so, keep the dialog
+        s.send(ControlPlaneMessage.SubmittedJiraImport()).expectExact(ImportJiraIssues);
+        s.resolve(
+          ImportJiraIssues,
+          ControlPlaneMessage.JiraIssuesImported({
+            projectId: mainProject.id,
+            result: { imported: [], alreadyImported: [decodeKey("ABC-2"), decodeKey("XYZ-2")] },
+          }),
+        );
+        expect(panel()).toMatchObject({
+          _tag: "Open",
+          selected: [],
+          note: { _tag: "Skipped", keys: ["ABC-2", "XYZ-2"] },
+        });
+
+        // Success closes the dialog, adds the task, and opens it
+        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("XYZ-1") }))
+          .send(ControlPlaneMessage.SubmittedJiraImport())
+          .expectExact(ImportJiraIssues);
+        const created = WorkTask.make({
+          ...alreadyHere,
+          id: decodeWorkTaskId("wt-2"),
+          title: "Work XYZ-1",
+          source: ExternalTaskSource.make({ provider: "jira", externalKey: decodeKey("XYZ-1") }),
+        });
+        s.resolve(
+          ImportJiraIssues,
+          ControlPlaneMessage.JiraIssuesImported({
+            projectId: mainProject.id,
+            result: { imported: [created], alreadyImported: [] },
+          }),
+        );
+        expect(panel()._tag).toBe("Closed");
+        expect(s.model.workTasks.map((t) => t.id)).toEqual(["wt-1", "wt-2"]);
+        expect(s.model.drawer).toEqual({ _tag: "WorkTaskDetail", workTaskId: "wt-2" });
+
+        // Reopening: projects are known and the last filter comes back, so it searches at once
+        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id })).expectExact(
+          SearchJira,
+        );
+        expect(s.pending[0]?.command.args).toEqual({
+          jql: 'assignee = currentUser() AND status != Done AND text ~ "lock" ORDER BY updated DESC',
+        });
+        s.resolve(SearchJira, listed("z", []));
+      }).pipe(Effect.scoped),
+    );
   });
 });

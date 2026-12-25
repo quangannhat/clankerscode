@@ -1,7 +1,6 @@
-import * as Fs from "node:fs";
-import * as Path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { Context, Effect, Layer, Predicate, Schema } from "effect";
+import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-node";
+import { Clock, Context, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
+import { SqlClient, type SqlError } from "effect/sql";
 import { BotConfig, ProjectConfig, TaskRecord, WorkTask } from "./schema.ts";
 
 export interface StoreSnapshot {
@@ -32,6 +31,59 @@ const RowSchema = Schema.Struct({
 });
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(RowSchema));
 
+/**
+ * Migrations run once each, in order. The first adopts databases created before
+ * migrations existed, hence `IF NOT EXISTS`.
+ */
+const Migrations = SqliteMigrator.layer({
+  loader: SqliteMigrator.fromRecord({
+    "0001_create_tables": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS bots (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        data TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES bots(id),
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS work_tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+    }),
+  }),
+});
+
+/** Per-connection settings the client doesn't already set (it enables WAL and a busy timeout). */
+const SqlitePragmas = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`PRAGMA foreign_keys = ON`;
+  }),
+);
+
+const ensureParentDirectory = (filename: string) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      if (filename === ":memory:") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.makeDirectory(path.dirname(filename), { recursive: true });
+    }),
+  );
+
 const extractMaxNumber = (ids: ReadonlyArray<string>, prefix: string): number => {
   const re = new RegExp(`^${prefix}(\\d+)$`);
   return ids.reduce((max, id) => {
@@ -44,8 +96,9 @@ const extractMaxNumber = (ids: ReadonlyArray<string>, prefix: string): number =>
 
 /**
  * Persistence seam for `Orchestrator`.
- * Use `OrchestratorStore.layerSqlite(path)` for durable local SQLite storage
- * or `OrchestratorStore.layerMemory` for ephemeral in-memory tests.
+ * Use `OrchestratorStore.layerSqlite(path)` for durable local SQLite storage,
+ * `OrchestratorStore.layerSql` over any other `SqlClient`, or
+ * `OrchestratorStore.layerMemory` for ephemeral in-memory tests.
  */
 export class OrchestratorStore extends Context.Service<
   OrchestratorStore,
@@ -76,78 +129,29 @@ export class OrchestratorStore extends Context.Service<
     }),
   );
 
-  static readonly layerSqlite = (dbPath: string): Layer.Layer<OrchestratorStore> =>
+  /**
+   * The store over any Effect `SqlClient`; the schema comes from `migrations`.
+   * Rows hold each record as schema-encoded JSON, so new optional fields need
+   * no migration.
+   */
+  static readonly layerSql: Layer.Layer<OrchestratorStore, never, SqlClient.SqlClient> =
     Layer.effect(
       OrchestratorStore,
       Effect.gen(function* () {
-        const db = yield* Effect.acquireRelease(
-          Effect.sync(() => {
-            if (dbPath !== ":memory:") {
-              Fs.mkdirSync(Path.dirname(dbPath), { recursive: true });
-            }
-            const instance = new DatabaseSync(dbPath);
-            instance.exec(`
-              PRAGMA journal_mode = WAL;
-              PRAGMA busy_timeout = 5000;
-              PRAGMA foreign_keys = ON;
-              CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                data TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-              );
-              CREATE TABLE IF NOT EXISTS bots (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects(id),
-                data TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-              );
-              CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                bot_id TEXT NOT NULL REFERENCES bots(id),
-                data TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-              );
-              CREATE TABLE IF NOT EXISTS work_tasks (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects(id),
-                data TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-              );
-            `);
-            return instance;
-          }),
-          (instance) =>
-            Effect.sync(() => {
-              instance.close();
-            }),
-        );
+        const sql = yield* SqlClient.SqlClient;
 
-        const upsertProjectStmt = db.prepare(
-          `INSERT INTO projects (id, data, created_at) VALUES (?1, ?2, ?3)
-           ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
-        );
-        const upsertBotStmt = db.prepare(
-          `INSERT INTO bots (id, project_id, data, created_at) VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data`,
-        );
-        const upsertTaskStmt = db.prepare(
-          `INSERT INTO tasks (id, bot_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, data = excluded.data, updated_at = excluded.updated_at`,
-        );
-        const upsertWorkTaskStmt = db.prepare(
-          `INSERT INTO work_tasks (id, project_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data, updated_at = excluded.updated_at`,
-        );
-        const selectProjectsStmt = db.prepare(`SELECT data FROM projects ORDER BY created_at ASC`);
-        const selectBotsStmt = db.prepare(`SELECT data FROM bots ORDER BY created_at ASC`);
-        const selectTasksStmt = db.prepare(`SELECT data FROM tasks ORDER BY rowid ASC`);
-        const selectWorkTasksStmt = db.prepare(`SELECT data FROM work_tasks ORDER BY rowid ASC`);
+        const selectData = (query: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>) =>
+          query.pipe(Effect.flatMap(decodeRows), Effect.orDie);
 
-        const loadSnapshot = Effect.fn("OrchestratorStore.sqlite.loadSnapshot")(function* () {
-          const projectRows = yield* decodeRows(selectProjectsStmt.all()).pipe(Effect.orDie);
-          const botRows = yield* decodeRows(selectBotsStmt.all()).pipe(Effect.orDie);
-          const taskRows = yield* decodeRows(selectTasksStmt.all()).pipe(Effect.orDie);
-          const workTaskRows = yield* decodeRows(selectWorkTasksStmt.all()).pipe(Effect.orDie);
+        const loadSnapshot = Effect.fn("OrchestratorStore.sql.loadSnapshot")(function* () {
+          const projectRows = yield* selectData(
+            sql`SELECT data FROM projects ORDER BY created_at ASC`,
+          );
+          const botRows = yield* selectData(sql`SELECT data FROM bots ORDER BY created_at ASC`);
+          const taskRows = yield* selectData(sql`SELECT data FROM tasks ORDER BY rowid ASC`);
+          const workTaskRows = yield* selectData(
+            sql`SELECT data FROM work_tasks ORDER BY rowid ASC`,
+          );
 
           const projects = yield* Effect.forEach(projectRows, (r) =>
             decodeProject(r.data).pipe(Effect.orDie),
@@ -176,38 +180,42 @@ export class OrchestratorStore extends Context.Service<
           };
         });
 
-        const saveProject = Effect.fn("OrchestratorStore.sqlite.saveProject")(function* (
+        const saveProject = Effect.fn("OrchestratorStore.sql.saveProject")(function* (
           project: ProjectConfig,
         ) {
           const json = yield* encodeProject(project).pipe(Effect.orDie);
-          yield* Effect.sync(() => {
-            upsertProjectStmt.run(project.id, json, Date.now());
-          });
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`INSERT INTO projects (id, data, created_at) VALUES (${project.id}, ${json}, ${now})
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data`.pipe(Effect.orDie);
         });
 
-        const saveBot = Effect.fn("OrchestratorStore.sqlite.saveBot")(function* (bot: BotConfig) {
+        const saveBot = Effect.fn("OrchestratorStore.sql.saveBot")(function* (bot: BotConfig) {
           const json = yield* encodeBot(bot).pipe(Effect.orDie);
-          yield* Effect.sync(() => {
-            upsertBotStmt.run(bot.id, bot.projectId, json, Date.now());
-          });
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`INSERT INTO bots (id, project_id, data, created_at)
+            VALUES (${bot.id}, ${bot.projectId}, ${json}, ${now})
+            ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data`.pipe(
+            Effect.orDie,
+          );
         });
 
-        const saveTask = Effect.fn("OrchestratorStore.sqlite.saveTask")(function* (
-          task: TaskRecord,
-        ) {
+        const saveTask = Effect.fn("OrchestratorStore.sql.saveTask")(function* (task: TaskRecord) {
           const json = yield* encodeTask(task).pipe(Effect.orDie);
-          yield* Effect.sync(() => {
-            upsertTaskStmt.run(task.id, task.state.assignedBotId, json, Date.now());
-          });
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`INSERT INTO tasks (id, bot_id, data, updated_at)
+            VALUES (${task.id}, ${task.state.assignedBotId}, ${json}, ${now})
+            ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, data = excluded.data,
+              updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
-        const saveWorkTask = Effect.fn("OrchestratorStore.sqlite.saveWorkTask")(function* (
+        const saveWorkTask = Effect.fn("OrchestratorStore.sql.saveWorkTask")(function* (
           workTask: WorkTask,
         ) {
           const json = yield* encodeWorkTask(workTask).pipe(Effect.orDie);
-          yield* Effect.sync(() => {
-            upsertWorkTaskStmt.run(workTask.id, workTask.projectId, json, workTask.updatedAt);
-          });
+          yield* sql`INSERT INTO work_tasks (id, project_id, data, updated_at)
+            VALUES (${workTask.id}, ${workTask.projectId}, ${json}, ${workTask.updatedAt})
+            ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data,
+              updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
         return OrchestratorStore.of({
@@ -218,5 +226,16 @@ export class OrchestratorStore extends Context.Service<
           saveWorkTask,
         });
       }),
+    );
+
+  /**
+   * Durable local storage in a SQLite file (or `":memory:"`), migrated on open.
+   * Needs a `FileSystem` and `Path` (e.g. `NodeServices.layer`) to create the folder.
+   */
+  static readonly layerSqlite = (filename: string) =>
+    OrchestratorStore.layerSql.pipe(
+      Layer.provide(Layer.mergeAll(Migrations, SqlitePragmas)),
+      Layer.provide(SqliteClient.layer({ filename })),
+      Layer.provide(ensureParentDirectory(filename)),
     );
 }

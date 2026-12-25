@@ -1,3 +1,4 @@
+import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
 import { Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { RpcTest } from "effect/rpc";
@@ -44,6 +45,7 @@ describe("OrchestratorRpcs", () => {
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
+      Layer.provide(NodeServices.layer),
     );
 
     const result = await Effect.runPromise(

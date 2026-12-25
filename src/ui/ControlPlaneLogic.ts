@@ -28,6 +28,23 @@ import {
   WorkTaskId,
   type WorkTaskActor,
 } from "../orchestrator/schema.ts";
+import { DirectoryListing } from "../rpc/directories.ts";
+import {
+  ImportJiraIssuesInput,
+  JiraImportResult,
+  JiraIssueDetail,
+  JiraKey,
+  JiraProjectKey,
+  JiraProjectList,
+  JiraSearchResult,
+} from "../rpc/jira.ts";
+import {
+  defaultJiraFilter,
+  JiraAssigneeFilter,
+  JiraFilter,
+  jiraFilterToJql,
+  JiraStatusFilter,
+} from "./jiraFilter.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
 export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
@@ -54,10 +71,30 @@ export type DrawerState = typeof DrawerState.Type;
 export const NewProjectField = Schema.Literals(["name", "cwd"]);
 export type NewProjectField = typeof NewProjectField.Type;
 
+/** The new-project form's folder browser, walking the server's filesystem. */
+export const FolderBrowserHidden = Schema.TaggedStruct("Hidden", {});
+export const FolderBrowserLoading = Schema.TaggedStruct("Loading", {
+  /** Null = start at the home folder. */
+  path: Schema.NullOr(Schema.String),
+});
+export const FolderBrowserShowing = Schema.TaggedStruct("Showing", { listing: DirectoryListing });
+export const FolderBrowserFailed = Schema.TaggedStruct("Failed", {
+  path: Schema.String,
+  message: Schema.String,
+});
+export const FolderBrowserState = Schema.Union([
+  FolderBrowserHidden,
+  FolderBrowserLoading,
+  FolderBrowserShowing,
+  FolderBrowserFailed,
+]);
+export type FolderBrowserState = typeof FolderBrowserState.Type;
+
 export const NewProjectFormClosed = Schema.TaggedStruct("Closed", {});
 export const NewProjectFormOpen = Schema.TaggedStruct("Open", {
   name: Schema.String,
   cwd: Schema.String,
+  browser: FolderBrowserState,
 });
 export const NewProjectFormState = Schema.Union([NewProjectFormClosed, NewProjectFormOpen]);
 export type NewProjectFormState = typeof NewProjectFormState.Type;
@@ -72,6 +109,12 @@ export const NewBotFormOpen = Schema.TaggedStruct("Open", {
   target: HarnessTarget,
   mode: PermissionMode,
   systemPrompt: Schema.String,
+  /** The face picked in the form; null keeps the automatic one, seeded by the bot id. */
+  avatarSeed: Schema.NullOr(NonBlankString),
+  /** Unique to this opening of the form, so no two forms offer the same faces. */
+  avatarNonce: NonBlankString,
+  /** Which batch of candidate faces the picker shows; Shuffle moves to the next. */
+  avatarRound: Schema.Int,
 });
 export const NewBotFormState = Schema.Union([NewBotFormClosed, NewBotFormOpen]);
 export type NewBotFormState = typeof NewBotFormState.Type;
@@ -90,6 +133,118 @@ export const NewWorkTaskFormOpen = Schema.TaggedStruct("Open", {
 export const NewWorkTaskFormState = Schema.Union([NewWorkTaskFormClosed, NewWorkTaskFormOpen]);
 export type NewWorkTaskFormState = typeof NewWorkTaskFormState.Type;
 
+/** Jira projects for the picker: fetched once, the first time the dialog opens. */
+export const JiraProjectsNotLoaded = Schema.TaggedStruct("NotLoaded", {});
+export const JiraProjectsLoading = Schema.TaggedStruct("Loading", {});
+export const JiraProjectsLoaded = Schema.TaggedStruct("Loaded", { list: JiraProjectList });
+export const JiraProjectsFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
+export const JiraProjectsState = Schema.Union([
+  JiraProjectsNotLoaded,
+  JiraProjectsLoading,
+  JiraProjectsLoaded,
+  JiraProjectsFailed,
+]);
+export type JiraProjectsState = typeof JiraProjectsState.Type;
+
+/** The work item shown beside the results, so you can read it before picking it. */
+export const JiraPreviewNone = Schema.TaggedStruct("None", {});
+export const JiraPreviewLoading = Schema.TaggedStruct("Loading", { key: JiraKey });
+export const JiraPreviewShowing = Schema.TaggedStruct("Showing", { issue: JiraIssueDetail });
+export const JiraPreviewFailed = Schema.TaggedStruct("Failed", {
+  key: JiraKey,
+  message: Schema.String,
+});
+export const JiraPreview = Schema.Union([
+  JiraPreviewNone,
+  JiraPreviewLoading,
+  JiraPreviewShowing,
+  JiraPreviewFailed,
+]);
+export type JiraPreview = typeof JiraPreview.Type;
+
+/** `Idle` only while the dialog waits for the project list to pick a default project. */
+export const JiraResultsIdle = Schema.TaggedStruct("Idle", {});
+export const JiraResultsSearching = Schema.TaggedStruct("Searching", {});
+export const JiraResultsListed = Schema.TaggedStruct("Listed", { result: JiraSearchResult });
+export const JiraResultsFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
+export const JiraResults = Schema.Union([
+  JiraResultsIdle,
+  JiraResultsSearching,
+  JiraResultsListed,
+  JiraResultsFailed,
+]);
+export type JiraResults = typeof JiraResults.Type;
+
+/** What came of the last import, shown in the panel while it stays open. */
+export const JiraImportFailedNote = Schema.TaggedStruct("Failed", { message: Schema.String });
+export const JiraImportSkippedNote = Schema.TaggedStruct("Skipped", {
+  keys: Schema.Array(JiraKey),
+});
+export const JiraImportNote = Schema.Union([JiraImportFailedNote, JiraImportSkippedNote]);
+export type JiraImportNote = typeof JiraImportNote.Type;
+
+/** The "Find Jira work" dialog, opened from a project's Tasks tab. */
+export const JiraImportClosed = Schema.TaggedStruct("Closed", {});
+export const JiraImportOpen = Schema.TaggedStruct("Open", {
+  projectId: ProjectId,
+  filter: JiraFilter,
+  /** Hand-written JQL from the Advanced box; wins over `filter` until a filter changes. */
+  customJql: Schema.NullOr(Schema.String),
+  results: JiraResults,
+  preview: JiraPreview,
+  /** Picked keys, in the order they were picked; kept across searches. */
+  selected: Schema.Array(JiraKey),
+  /** Why the last import added nothing; the panel stays open so you can act on it. */
+  note: Schema.NullOr(JiraImportNote),
+});
+export const JiraImportState = Schema.Union([JiraImportClosed, JiraImportOpen]);
+export type JiraImportState = typeof JiraImportState.Type;
+
+/** The JQL the dialog searches with right now. `customJql` is never blank. */
+export const jiraSearchJql = (panel: typeof JiraImportOpen.Type): string =>
+  panel.customJql?.trim() ?? jiraFilterToJql(panel.filter);
+
+/** Listed items this project has no task for yet: the ones worth picking. */
+export const freshJiraKeys = (
+  panel: typeof JiraImportOpen.Type,
+  workTasks: ReadonlyArray<WorkTask>,
+): ReadonlyArray<JiraKey> => {
+  if (panel.results._tag !== "Listed") return [];
+  const imported = importedJiraKeys(workTasks, panel.projectId);
+  return panel.results.result.issues.map((i) => i.key).filter((key) => !imported.has(key));
+};
+
+/**
+ * A filter change: search right away, unless the dialog still waits for the
+ * project list, which will search with this filter once the project is known.
+ */
+const refilter = (panel: typeof JiraImportOpen.Type, filter: JiraFilter) => {
+  const waiting = panel.results._tag === "Idle";
+  const next = JiraImportOpen.make({
+    ...panel,
+    filter,
+    customJql: null,
+    results: waiting ? panel.results : JiraResultsSearching.make({}),
+    note: null,
+  });
+  return { next, search: !waiting };
+};
+
+/** Jira keys a project already has tasks for. */
+export const importedJiraKeys = (
+  workTasks: ReadonlyArray<WorkTask>,
+  projectId: ProjectId,
+): ReadonlySet<string> =>
+  new Set(
+    workTasks.flatMap((task) =>
+      task.projectId === projectId &&
+      task.source._tag === "External" &&
+      task.source.provider === "jira"
+        ? [task.source.externalKey]
+        : [],
+    ),
+  );
+
 const defaultTargetForHarness = (harness: HarnessId): HarnessTarget =>
   Match.value(harness).pipe(
     Match.when("claude", () => ClaudeTarget.make({ model: ClaudeModel.literals[0] })),
@@ -98,17 +253,29 @@ const defaultTargetForHarness = (harness: HarnessId): HarnessTarget =>
   );
 
 const closedDrawer = (): DrawerState => DrawerClosed.make({});
+const closedJiraImport = (): JiraImportState => JiraImportClosed.make({});
 const closedNewProjectForm = (): NewProjectFormState => NewProjectFormClosed.make({});
 const openNewProjectForm = (): NewProjectFormState =>
-  NewProjectFormOpen.make({ name: "", cwd: "" });
+  NewProjectFormOpen.make({ name: "", cwd: "", browser: FolderBrowserHidden.make({}) });
+
+/** The last segment of a path, for naming a project after its folder. */
+export const folderName = (path: string): string =>
+  path
+    .split(/[\\/]/)
+    .filter((part) => part.length > 0)
+    .at(-1) ?? "";
 const closedNewBotForm = (): NewBotFormState => NewBotFormClosed.make({});
-const openNewBotForm = (projectId: ProjectId): NewBotFormState =>
+const openNewBotForm = (projectId: ProjectId, botCount: number): NewBotFormState =>
   NewBotFormOpen.make({
     projectId,
     name: "",
     target: defaultTargetForHarness("claude"),
     mode: "default",
     systemPrompt: "",
+    avatarSeed: null,
+    // Bots are never removed, so the count only grows and each form gets fresh faces.
+    avatarNonce: NonBlankString.make(`${projectId}.${botCount}`),
+    avatarRound: 0,
   });
 const closedNewWorkTaskForm = (): NewWorkTaskFormState => NewWorkTaskFormClosed.make({});
 const openNewWorkTaskForm = (projectId: ProjectId): NewWorkTaskFormState =>
@@ -168,13 +335,40 @@ const slugifyId = (raw: string): string =>
     .replace(/[^a-z0-9-_]+/g, "-")
     .replace(/^-+|-+$/g, "");
 
+/** The id a new bot gets from its name; empty while the name has no usable characters. */
+export const newBotId = (projectId: ProjectId, name: string): string => {
+  const slug = slugifyId(name);
+  return slug.length > 0 ? `${projectId}-${slug}` : "";
+};
+
+/**
+ * Candidate faces in a picker batch, from the form's nonce and a round counter so
+ * `update` stays pure. Ids never contain ".", so a picked face can't equal another
+ * bot's automatic (id-seeded) one.
+ */
+export const avatarCandidates = (form: typeof NewBotFormOpen.Type): ReadonlyArray<NonBlankString> =>
+  Array.from({ length: 5 }, (_, i) =>
+    NonBlankString.make(`face.${form.avatarNonce}.${form.avatarRound}.${i}`),
+  );
+
+/** The face the new bot will get: the picked one, else the automatic one from its id. */
+export const newBotAvatarSeed = (form: typeof NewBotFormOpen.Type): string =>
+  form.avatarSeed ?? (newBotId(form.projectId, form.name) || `${form.projectId}-new-bot`);
+
 export const ControlPlaneMessage = UiSchema.TaggedEnum({
   SelectedTab: { tab: SidebarTab },
   SelectedBot: { botId: BotId },
   OpenedTask: { taskId: TaskId },
   OpenedWorkTask: { workTaskId: WorkTaskId },
   ClosedDrawer: {},
+  SelectedProject: { projectId: ProjectId },
   ToggledNewProjectForm: {},
+  OpenedFolderBrowser: {},
+  BrowsedFolder: { path: Schema.NullOr(Schema.String) },
+  LoadedFolder: { listing: DirectoryListing },
+  FolderBrowseFailed: { path: Schema.String, message: Schema.String },
+  ChoseFolder: { path: Schema.String },
+  ClosedFolderBrowser: {},
   ChangedNewProjectField: { field: NewProjectField, value: Schema.String },
   SubmittedNewProject: {},
   ProjectRegistered: { project: ProjectConfig },
@@ -182,6 +376,8 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ClosedNewBotForm: {},
   AppliedBotRolePreset: { presetId: BotRolePresetId },
   ChangedNewBotField: { field: NewBotField, value: Schema.String },
+  PickedAvatar: { seed: Schema.NullOr(NonBlankString) },
+  ShuffledAvatars: {},
   SubmittedNewBot: {},
   BotRegistered: { bot: BotConfig },
   OpenedNewWorkTaskForm: { projectId: ProjectId },
@@ -189,6 +385,27 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedNewWorkTaskField: { field: NewWorkTaskField, value: Schema.String },
   SubmittedNewWorkTask: {},
   WorkTaskCreated: { workTask: WorkTask, delegateTo: Schema.NullOr(BotId) },
+  OpenedJiraImport: { projectId: ProjectId },
+  /** An outside press is ignored while something is picked, so a stray click loses nothing. */
+  ClosedJiraImport: { outsidePress: Schema.Boolean },
+  PickedJiraProject: { project: Schema.NullOr(JiraProjectKey) },
+  PickedJiraAssignee: { assignee: JiraAssigneeFilter },
+  PickedJiraStatus: { status: JiraStatusFilter },
+  ChangedJiraText: { text: Schema.String },
+  ChangedJiraJql: { jql: Schema.String },
+  SearchedJira: {},
+  LoadedJiraProjects: { list: JiraProjectList },
+  JiraProjectsLoadFailed: { message: Schema.String },
+  PreviewedJiraIssue: { key: JiraKey },
+  LoadedJiraPreview: { issue: JiraIssueDetail },
+  JiraPreviewLoadFailed: { key: JiraKey, message: Schema.String },
+  LoadedJiraIssues: { result: JiraSearchResult },
+  JiraSearchFailed: { message: Schema.String },
+  ToggledJiraIssue: { key: JiraKey },
+  ToggledAllJiraIssues: {},
+  SubmittedJiraImport: {},
+  JiraIssuesImported: { projectId: ProjectId, result: JiraImportResult },
+  JiraImportFailed: { projectId: ProjectId, message: Schema.String },
   ChangedDelegateDraft: { field: DelegateDraftField, value: Schema.String },
   SubmittedDelegate: { workTaskId: WorkTaskId },
   WorkTaskDispatched: { workTask: WorkTask, taskId: TaskId },
@@ -246,6 +463,31 @@ export class LoadSnapshot extends Command.Service<LoadSnapshot>()("clankerscode/
   );
 }
 
+export class BrowseDirectory extends Command.Service<BrowseDirectory>()(
+  "clankerscode/ui/BrowseDirectory",
+  {
+    args: { path: Schema.NullOr(Schema.String) },
+    success: ControlPlaneMessage,
+    // Clicking through folders quickly: only the latest listing may land.
+    mode: "switch",
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      // Failures stay inside the browser panel rather than the global error banner.
+      return ({ path }) =>
+        client.browseDirectory(path).pipe(
+          Effect.match({
+            onSuccess: (listing) => ControlPlaneMessage.LoadedFolder({ listing }),
+            onFailure: (err) =>
+              ControlPlaneMessage.FolderBrowseFailed({ path: path ?? "~", message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
 export class RegisterProject extends Command.Service<RegisterProject>()(
   "clankerscode/ui/RegisterProject",
   {
@@ -273,6 +515,93 @@ export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui
       const client = yield* OrchestratorClient;
       return ({ bot }) =>
         mapCommand(client.registerBot(bot), () => ControlPlaneMessage.BotRegistered({ bot }));
+    }),
+  );
+}
+
+export class SearchJira extends Command.Service<SearchJira>()("clankerscode/ui/SearchJira", {
+  args: { jql: Schema.String },
+  success: ControlPlaneMessage,
+  // A newer search replaces one still running.
+  mode: "switch",
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      // Failures stay in the Jira panel rather than the global error banner.
+      return ({ jql }) =>
+        client.searchJira(jql).pipe(
+          Effect.match({
+            onSuccess: (result) => ControlPlaneMessage.LoadedJiraIssues({ result }),
+            onFailure: (err) => ControlPlaneMessage.JiraSearchFailed({ message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
+export class LoadJiraProjects extends Command.Service<LoadJiraProjects>()(
+  "clankerscode/ui/LoadJiraProjects",
+  { args: {}, success: ControlPlaneMessage },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return () =>
+        client.listJiraProjects().pipe(
+          Effect.match({
+            onSuccess: (list) => ControlPlaneMessage.LoadedJiraProjects({ list }),
+            onFailure: (err) =>
+              ControlPlaneMessage.JiraProjectsLoadFailed({ message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
+export class PreviewJiraIssue extends Command.Service<PreviewJiraIssue>()(
+  "clankerscode/ui/PreviewJiraIssue",
+  // Clicking down the list: only the last item clicked may land.
+  { args: { key: JiraKey }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ key }) =>
+        client.getJiraIssue(key).pipe(
+          Effect.match({
+            onSuccess: (issue) => ControlPlaneMessage.LoadedJiraPreview({ issue }),
+            onFailure: (err) =>
+              ControlPlaneMessage.JiraPreviewLoadFailed({ key, message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
+export class ImportJiraIssues extends Command.Service<ImportJiraIssues>()(
+  "clankerscode/ui/ImportJiraIssues",
+  {
+    args: { input: ImportJiraIssuesInput },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      // Replies name their project: the panel may be showing another one by then.
+      return ({ input }) =>
+        client.importJiraIssues(input).pipe(
+          Effect.match({
+            onSuccess: (result) =>
+              ControlPlaneMessage.JiraIssuesImported({ projectId: input.projectId, result }),
+            onFailure: (err) =>
+              ControlPlaneMessage.JiraImportFailed({
+                projectId: input.projectId,
+                message: err.message,
+              }),
+          }),
+        );
     }),
   );
 }
@@ -357,6 +686,11 @@ export class ResolveApproval extends Command.Service<ResolveApproval>()(
 
 export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadSnapshot.layer,
+  BrowseDirectory.layer,
+  SearchJira.layer,
+  LoadJiraProjects.layer,
+  PreviewJiraIssue.layer,
+  ImportJiraIssues.layer,
   RegisterProject.layer,
   RegisterBot.layer,
   CreateWorkTask.layer,
@@ -368,6 +702,8 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
 
 export const ControlPlaneModel = Schema.Struct({
   sidebarTab: SidebarTab,
+  /** Everything on screen is scoped to this project. */
+  selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
   bots: Schema.Array(BotConfig),
   workTasks: Schema.Array(WorkTask),
@@ -380,6 +716,10 @@ export const ControlPlaneModel = Schema.Struct({
   newProjectForm: NewProjectFormState,
   newBotForm: NewBotFormState,
   newWorkTaskForm: NewWorkTaskFormState,
+  jiraImport: JiraImportState,
+  /** The last filter searched, so reopening picks up where you were; null until first use. */
+  jiraFilter: Schema.NullOr(JiraFilter),
+  jiraProjects: JiraProjectsState,
   delegateDraft: DelegateDraft,
   error: Schema.NullOr(Schema.String),
 });
@@ -392,6 +732,25 @@ const upsertById = <T extends { readonly id: string }>(
   const idx = items.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...items, item];
   return items.map((x, i) => (i === idx ? item : x));
+};
+
+/**
+ * Switching project: keep the selected bot if it lives there, else take the
+ * project's first bot, and drop anything that belonged to the old project.
+ */
+const switchProject = (model: ControlPlaneModel, projectId: ProjectId) => {
+  const selectedBot = model.bots.find((b) => b.id === model.selectedBotId);
+  const keepBot = Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId;
+  const firstBot = model.bots.find((b) => b.projectId === projectId);
+  return {
+    selectedProjectId: projectId,
+    selectedBotId: keepBot ? model.selectedBotId : (firstBot?.id ?? null),
+    drawer: model.selectedProjectId === projectId ? model.drawer : closedDrawer(),
+    newBotForm: closedNewBotForm(),
+    newWorkTaskForm: closedNewWorkTaskForm(),
+    jiraImport: closedJiraImport(),
+    delegateDraft: emptyDelegateDraft(),
+  };
 };
 
 const upsertToolTrace = (
@@ -440,6 +799,7 @@ export const ControlPlaneLogic = Component.define({
   init: ($) =>
     $.set({
       sidebarTab: "sessions",
+      selectedProjectId: null,
       projects: [],
       bots: [],
       workTasks: [],
@@ -452,32 +812,59 @@ export const ControlPlaneLogic = Component.define({
       newProjectForm: closedNewProjectForm(),
       newBotForm: closedNewBotForm(),
       newWorkTaskForm: closedNewWorkTaskForm(),
+      jiraImport: closedJiraImport(),
+      jiraFilter: null,
+      jiraProjects: JiraProjectsNotLoaded.make({}),
       delegateDraft: emptyDelegateDraft(),
       error: null,
     }).run(LoadSnapshot.make({})),
   subscriptions: () => [eventSub],
   update: {
     SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
-    SelectedBot: ($, { botId }) => $.evolve({ selectedBotId: botId, error: null }),
-    OpenedTask: ($, { taskId }) => {
-      const task = $.model.tasks.find((t) => t.id === taskId);
-      // Runs live in a bot's session, so opening one (e.g. from a task's activity) goes there.
+    SelectedProject: ($, { projectId }) =>
+      $.evolve({ ...switchProject($.model, projectId), newProjectForm: closedNewProjectForm() }),
+    SelectedBot: ($, { botId }) => {
+      const bot = $.model.bots.find((b) => b.id === botId);
+      if (Predicate.isUndefined(bot)) return $.model;
       return $.evolve({
-        sidebarTab: "sessions",
-        drawer: DrawerRunDetail.make({ taskId }),
-        selectedBotId: Predicate.isNotUndefined(task)
-          ? task.state.assignedBotId
-          : $.model.selectedBotId,
+        ...switchProject($.model, bot.projectId),
+        selectedBotId: botId,
         error: null,
       });
     },
-    OpenedWorkTask: ($, { workTaskId }) =>
-      $.evolve({
+    OpenedTask: ($, { taskId }) => {
+      const task = $.model.tasks.find((t) => t.id === taskId);
+      // Runs live in a bot's session, so opening one (e.g. from a task's activity) goes there.
+      const bot = Predicate.isNotUndefined(task)
+        ? $.model.bots.find((b) => b.id === task.state.assignedBotId)
+        : undefined;
+      // A run opened from a task's activity may not have reported its first update yet.
+      if (Predicate.isUndefined(bot)) {
+        return $.evolve({
+          sidebarTab: "sessions",
+          drawer: DrawerRunDetail.make({ taskId }),
+          error: null,
+        });
+      }
+      return $.evolve({
+        ...switchProject($.model, bot.projectId),
+        sidebarTab: "sessions",
+        drawer: DrawerRunDetail.make({ taskId }),
+        selectedBotId: bot.id,
+        error: null,
+      });
+    },
+    OpenedWorkTask: ($, { workTaskId }) => {
+      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
+      if (Predicate.isUndefined(workTask)) return $.model;
+      return $.evolve({
+        ...switchProject($.model, workTask.projectId),
         sidebarTab: "tasks",
         drawer: DrawerWorkTaskDetail.make({ workTaskId }),
         delegateDraft: emptyDelegateDraft(),
         error: null,
-      }),
+      });
+    },
     ClosedDrawer: ($) => $.evolve({ drawer: closedDrawer() }),
     ToggledNewProjectForm: ($) =>
       $.evolve({
@@ -485,6 +872,67 @@ export const ControlPlaneLogic = Component.define({
           $.model.newProjectForm._tag === "Open" ? closedNewProjectForm() : openNewProjectForm(),
         error: null,
       }),
+    OpenedFolderBrowser: ($) => {
+      const form = $.model.newProjectForm;
+      if (form._tag !== "Open") return $.model;
+      const path = form.cwd.trim().length > 0 ? form.cwd.trim() : null;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({
+          ...form,
+          browser: FolderBrowserLoading.make({ path }),
+        }),
+      }).run(BrowseDirectory.make({ path }));
+    },
+    BrowsedFolder: ($, { path }) => {
+      const form = $.model.newProjectForm;
+      if (form._tag !== "Open") return $.model;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({
+          ...form,
+          browser: FolderBrowserLoading.make({ path }),
+        }),
+      }).run(BrowseDirectory.make({ path }));
+    },
+    LoadedFolder: ($, { listing }) => {
+      const form = $.model.newProjectForm;
+      // Only the request the browser is waiting on may land; it may have closed meanwhile.
+      if (form._tag !== "Open" || form.browser._tag !== "Loading") return $.model;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({
+          ...form,
+          browser: FolderBrowserShowing.make({ listing }),
+        }),
+      });
+    },
+    FolderBrowseFailed: ($, { path, message }) => {
+      const form = $.model.newProjectForm;
+      if (form._tag !== "Open" || form.browser._tag !== "Loading") return $.model;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({
+          ...form,
+          browser: FolderBrowserFailed.make({ path, message }),
+        }),
+      });
+    },
+    ChoseFolder: ($, { path }) => {
+      const form = $.model.newProjectForm;
+      if (form._tag !== "Open") return $.model;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({
+          name: form.name.trim().length > 0 ? form.name : folderName(path),
+          cwd: path,
+          browser: FolderBrowserHidden.make({}),
+        }),
+        error: null,
+      });
+    },
+    ClosedFolderBrowser: ($) => {
+      const form = $.model.newProjectForm;
+      if (form._tag !== "Open") return $.model;
+      return $.evolve({
+        newProjectForm: NewProjectFormOpen.make({ ...form, browser: FolderBrowserHidden.make({}) }),
+      });
+    },
     ChangedNewProjectField: ($, { field, value }) => {
       const form = $.model.newProjectForm;
       if (form._tag !== "Open") return $.model;
@@ -514,8 +962,11 @@ export const ControlPlaneLogic = Component.define({
       $.evolve({
         projects: upsertById($.model.projects, project),
         sidebarTab: "sessions",
+        selectedProjectId: project.id,
+        selectedBotId: null,
+        drawer: closedDrawer(),
         newProjectForm: closedNewProjectForm(),
-        newBotForm: openNewBotForm(project.id),
+        newBotForm: openNewBotForm(project.id, $.model.bots.length),
         error: null,
       }),
     OpenedNewBotForm: ($, { projectId }) =>
@@ -523,7 +974,7 @@ export const ControlPlaneLogic = Component.define({
         newBotForm:
           $.model.newBotForm._tag === "Open" && $.model.newBotForm.projectId === projectId
             ? closedNewBotForm()
-            : openNewBotForm(projectId),
+            : openNewBotForm(projectId, $.model.bots.length),
         error: null,
       }),
     ClosedNewBotForm: ($) => $.evolve({ newBotForm: closedNewBotForm(), error: null }),
@@ -592,11 +1043,28 @@ export const ControlPlaneLogic = Component.define({
       );
       return $.evolve({ newBotForm: nextForm, error: null });
     },
+    PickedAvatar: ($, { seed }) => {
+      const form = $.model.newBotForm;
+      if (form._tag !== "Open") return $.model;
+      return $.evolve({ newBotForm: NewBotFormOpen.make({ ...form, avatarSeed: seed }) });
+    },
+    ShuffledAvatars: ($) => {
+      const form = $.model.newBotForm;
+      if (form._tag !== "Open") return $.model;
+      // A picked face from the old batch would vanish from view, so fall back to automatic.
+      return $.evolve({
+        newBotForm: NewBotFormOpen.make({
+          ...form,
+          avatarRound: form.avatarRound + 1,
+          avatarSeed: null,
+        }),
+      });
+    },
     SubmittedNewBot: ($) => {
       const form = $.model.newBotForm;
       if (form._tag !== "Open") return $.model;
-      const slug = slugifyId(form.name);
-      const rawId = slug.length > 0 ? `${form.projectId}-${slug}` : "";
+      const rawId = newBotId(form.projectId, form.name);
+      const avatarSeed = newBotAvatarSeed(form);
       const trimmedPrompt = form.systemPrompt.trim();
       const rawBot =
         trimmedPrompt.length > 0
@@ -607,6 +1075,7 @@ export const ControlPlaneLogic = Component.define({
               target: form.target,
               mode: form.mode,
               systemPrompt: trimmedPrompt,
+              avatarSeed,
             }
           : {
               id: rawId,
@@ -614,6 +1083,7 @@ export const ControlPlaneLogic = Component.define({
               name: form.name.trim(),
               target: form.target,
               mode: form.mode,
+              avatarSeed,
             };
       const botOpt = decodeBotConfig(rawBot);
       if (Option.isNone(botOpt)) {
@@ -626,6 +1096,7 @@ export const ControlPlaneLogic = Component.define({
     BotRegistered: ($, { bot }) =>
       $.evolve({
         bots: upsertById($.model.bots, bot),
+        selectedProjectId: bot.projectId,
         selectedBotId: bot.id,
         sidebarTab: "sessions",
         newBotForm: closedNewBotForm(),
@@ -637,6 +1108,7 @@ export const ControlPlaneLogic = Component.define({
           $.model.newWorkTaskForm._tag === "Open" && $.model.newWorkTaskForm.projectId === projectId
             ? closedNewWorkTaskForm()
             : openNewWorkTaskForm(projectId),
+        jiraImport: closedJiraImport(),
         error: null,
       }),
     ClosedNewWorkTaskForm: ($) =>
@@ -685,6 +1157,256 @@ export const ControlPlaneLogic = Component.define({
             DispatchWorkTask.make({ input: { workTaskId: workTask.id, botId: delegateTo } }),
           );
     },
+    OpenedJiraImport: ($, { projectId }) => {
+      const current = $.model.jiraImport;
+      if (current._tag === "Open" && current.projectId === projectId) return $.model;
+      const projects = $.model.jiraProjects;
+      const needsProjects = projects._tag === "NotLoaded" || projects._tag === "Failed";
+      // First use: wait for the project list so the search starts in your latest project.
+      const remembered = $.model.jiraFilter;
+      const filter =
+        remembered ??
+        defaultJiraFilter(
+          projects._tag === "Loaded" ? (projects.list.recent[0]?.key ?? null) : null,
+        );
+      const waitForProjects = Predicate.isNull(remembered) && projects._tag !== "Loaded";
+      const panel = JiraImportOpen.make({
+        projectId,
+        filter,
+        customJql: null,
+        results: waitForProjects ? JiraResultsIdle.make({}) : JiraResultsSearching.make({}),
+        preview: JiraPreviewNone.make({}),
+        selected: [],
+        note: null,
+      });
+      const opened = $.evolve({
+        jiraImport: panel,
+        jiraProjects: needsProjects ? JiraProjectsLoading.make({}) : projects,
+        newWorkTaskForm: closedNewWorkTaskForm(),
+        sidebarTab: "tasks",
+        error: null,
+      });
+      const searched = waitForProjects
+        ? opened
+        : opened.run(SearchJira.make({ jql: jiraSearchJql(panel) }));
+      return needsProjects ? searched.run(LoadJiraProjects.make({})) : searched;
+    },
+    ClosedJiraImport: ($, { outsidePress }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag === "Open" && outsidePress && panel.selected.length > 0) return $.model;
+      return $.evolve({ jiraImport: closedJiraImport() });
+    },
+    LoadedJiraProjects: ($, { list }) => {
+      const loaded = $.evolve({ jiraProjects: JiraProjectsLoaded.make({ list }) });
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.results._tag !== "Idle") return loaded;
+      const next = JiraImportOpen.make({
+        ...panel,
+        filter: { ...panel.filter, project: list.recent[0]?.key ?? null },
+        results: JiraResultsSearching.make({}),
+      });
+      return $.evolve({ jiraProjects: JiraProjectsLoaded.make({ list }), jiraImport: next }).run(
+        SearchJira.make({ jql: jiraSearchJql(next) }),
+      );
+    },
+    JiraProjectsLoadFailed: ($, { message }) => {
+      const failed = JiraProjectsFailed.make({ message });
+      const panel = $.model.jiraImport;
+      // No project list: search everywhere rather than not at all.
+      if (panel._tag !== "Open" || panel.results._tag !== "Idle") {
+        return $.evolve({ jiraProjects: failed });
+      }
+      const next = JiraImportOpen.make({ ...panel, results: JiraResultsSearching.make({}) });
+      return $.evolve({ jiraProjects: failed, jiraImport: next }).run(
+        SearchJira.make({ jql: jiraSearchJql(next) }),
+      );
+    },
+    PickedJiraProject: ($, { project }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const { next, search } = refilter(panel, { ...panel.filter, project });
+      if (!search) return $.evolve({ jiraImport: next });
+      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
+        SearchJira.make({ jql: jiraSearchJql(next) }),
+      );
+    },
+    PickedJiraAssignee: ($, { assignee }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const { next, search } = refilter(panel, { ...panel.filter, assignee });
+      if (!search) return $.evolve({ jiraImport: next });
+      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
+        SearchJira.make({ jql: jiraSearchJql(next) }),
+      );
+    },
+    PickedJiraStatus: ($, { status }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const { next, search } = refilter(panel, { ...panel.filter, status });
+      if (!search) return $.evolve({ jiraImport: next });
+      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
+        SearchJira.make({ jql: jiraSearchJql(next) }),
+      );
+    },
+    ChangedJiraText: ($, { text }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          filter: { ...panel.filter, text },
+          customJql: null,
+        }),
+      });
+    },
+    ChangedJiraJql: ($, { jql }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      // Clearing the box goes back to the filters.
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          customJql: jql.trim().length > 0 ? jql : null,
+        }),
+      });
+    },
+    SearchedJira: ($) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const next = JiraImportOpen.make({
+        ...panel,
+        results: JiraResultsSearching.make({}),
+        note: null,
+      });
+      return $.evolve({
+        jiraImport: next,
+        jiraFilter: Predicate.isNull(panel.customJql) ? panel.filter : $.model.jiraFilter,
+      }).run(SearchJira.make({ jql: jiraSearchJql(next) }));
+    },
+    LoadedJiraIssues: ($, { result }) => {
+      const panel = $.model.jiraImport;
+      // Only the search the dialog is waiting on may land; it may have closed meanwhile.
+      if (panel._tag !== "Open" || panel.results._tag !== "Searching") return $.model;
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, results: JiraResultsListed.make({ result }) }),
+      });
+    },
+    JiraSearchFailed: ($, { message }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.results._tag !== "Searching") return $.model;
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, results: JiraResultsFailed.make({ message }) }),
+      });
+    },
+    PreviewedJiraIssue: ($, { key }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const shown = panel.preview;
+      if (shown._tag === "Showing" && shown.issue.key === key) return $.model;
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, preview: JiraPreviewLoading.make({ key }) }),
+      }).run(PreviewJiraIssue.make({ key }));
+    },
+    LoadedJiraPreview: ($, { issue }) => {
+      const panel = $.model.jiraImport;
+      if (
+        panel._tag !== "Open" ||
+        panel.preview._tag !== "Loading" ||
+        panel.preview.key !== issue.key
+      ) {
+        return $.model;
+      }
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, preview: JiraPreviewShowing.make({ issue }) }),
+      });
+    },
+    JiraPreviewLoadFailed: ($, { key, message }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.preview._tag !== "Loading" || panel.preview.key !== key) {
+        return $.model;
+      }
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          preview: JiraPreviewFailed.make({ key, message }),
+        }),
+      });
+    },
+    ToggledJiraIssue: ($, { key }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || importedJiraKeys($.model.workTasks, panel.projectId).has(key)) {
+        return $.model;
+      }
+      const selected = panel.selected.includes(key)
+        ? panel.selected.filter((k) => k !== key)
+        : [...panel.selected, key];
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, selected, note: null }),
+      });
+    },
+    ToggledAllJiraIssues: ($) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.results._tag !== "Listed") return $.model;
+      const fresh = freshJiraKeys(panel, $.model.workTasks);
+      const allPicked = fresh.length > 0 && fresh.every((key) => panel.selected.includes(key));
+      // Picks from earlier searches stay; this only adds or removes the ones listed now.
+      const selected = allPicked
+        ? panel.selected.filter((key) => !fresh.includes(key))
+        : [...panel.selected, ...fresh.filter((key) => !panel.selected.includes(key))];
+      return $.evolve({ jiraImport: JiraImportOpen.make({ ...panel, selected, note: null }) });
+    },
+    SubmittedJiraImport: ($) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      const [first, ...rest] = panel.selected;
+      if (Predicate.isUndefined(first)) return $.model;
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ ...panel, note: null }),
+      }).run(
+        ImportJiraIssues.make({
+          input: { projectId: panel.projectId, keys: [first, ...rest] },
+        }),
+      );
+    },
+    JiraIssuesImported: ($, { projectId, result }) => {
+      const workTasks = result.imported.reduce(upsertWorkTask, [...$.model.workTasks]);
+      const panel = $.model.jiraImport;
+      // Moved on to another project meanwhile: record the tasks, leave the view alone.
+      if (panel._tag !== "Open" || panel.projectId !== projectId) return $.evolve({ workTasks });
+      const [only, ...others] = result.imported;
+      if (Predicate.isUndefined(only)) {
+        // Everything picked was already here (added from elsewhere meanwhile): say so.
+        return $.evolve({
+          workTasks,
+          jiraImport: JiraImportOpen.make({
+            ...panel,
+            selected: [],
+            note: JiraImportSkippedNote.make({ keys: result.alreadyImported }),
+          }),
+        });
+      }
+      return $.evolve({
+        workTasks,
+        jiraImport: closedJiraImport(),
+        sidebarTab: "tasks",
+        // A single import is probably what you want to look at next.
+        drawer:
+          others.length === 0 ? DrawerWorkTaskDetail.make({ workTaskId: only.id }) : $.model.drawer,
+        error: null,
+      });
+    },
+    JiraImportFailed: ($, { projectId, message }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.projectId !== projectId) {
+        return $.evolve({ error: `Jira import failed: ${message}` });
+      }
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          note: JiraImportFailedNote.make({ message }),
+        }),
+      });
+    },
     ChangedDelegateDraft: ($, { field, value }) =>
       $.evolve({
         delegateDraft: Match.value(field).pipe(
@@ -724,17 +1446,27 @@ export const ControlPlaneLogic = Component.define({
     RequestedCancel: ($, { taskId }) => $.run(CancelTask.make({ taskId })),
     RequestedApproval: ($, { approvalId, decision }) =>
       $.run(ResolveApproval.make({ approvalId, decision })),
-    LoadedSnapshot: ($, { projects, bots, workTasks, tasks }) =>
-      $.evolve({
+    LoadedSnapshot: ($, { projects, bots, workTasks, tasks }) => {
+      // Keep the current project if it still exists, else follow the selected bot, else the first.
+      const selectedBot = bots.find((b) => b.id === $.model.selectedBotId);
+      const projectId =
+        projects.find((p) => p.id === $.model.selectedProjectId)?.id ??
+        selectedBot?.projectId ??
+        projects[0]?.id ??
+        null;
+      const botInProject =
+        Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId;
+      return $.evolve({
         projects: [...projects],
         bots: [...bots],
         workTasks: [...workTasks],
         tasks: [...tasks],
-        selectedBotId:
-          Predicate.isNull($.model.selectedBotId) && Predicate.isNotUndefined(bots[0])
-            ? bots[0].id
-            : $.model.selectedBotId,
-      }),
+        selectedProjectId: projectId,
+        selectedBotId: botInProject
+          ? $.model.selectedBotId
+          : (bots.find((b) => b.projectId === projectId)?.id ?? null),
+      });
+    },
     ReceivedEvent: ($, { event }) =>
       Match.type<OrchestratorEvent>().pipe(
         Match.tagsExhaustive({

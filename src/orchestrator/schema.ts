@@ -149,6 +149,8 @@ export const BotConfig = Schema.Struct({
   cwd: Schema.optionalKey(NonBlankString),
   mode: PermissionMode,
   systemPrompt: Schema.optionalKey(NonBlankString),
+  /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
+  avatarSeed: Schema.optionalKey(NonBlankString),
 });
 export type BotConfig = typeof BotConfig.Type;
 

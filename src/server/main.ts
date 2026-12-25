@@ -1,9 +1,6 @@
-import * as Fs from "node:fs/promises";
 import { createServer } from "node:http";
-import * as Path from "node:path";
-import { fileURLToPath } from "node:url";
-import { NodeHttpServer, NodeRuntime } from "@effect/platform-node";
-import { Config, Effect, Layer, Predicate, Schema } from "effect";
+import { NodeHttpServer, NodeRuntime, NodeServices } from "@effect/platform-node";
+import { Config, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 import { rolldown } from "rolldown";
 import { RoutingAdapterLayer } from "../harness/RoutingAdapter.ts";
@@ -13,10 +10,6 @@ import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.t
 import { ProjectConfig } from "../orchestrator/schema.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { ApiRoutes } from "./routes.ts";
-
-const entryPath = fileURLToPath(new URL("../ui/web/entry.ts", import.meta.url));
-const stylesPath = fileURLToPath(new URL("../ui/web/styles.css", import.meta.url));
-const assetsDir = fileURLToPath(new URL("../ui/web/assets/", import.meta.url));
 
 const indexHtml = `<!doctype html>
 <html lang="en">
@@ -40,6 +33,15 @@ class WebBundleError extends Schema.TaggedError<WebBundleError>()("WebBundleErro
 
 /** Bundles the browser entry into a single ESM chunk, in memory. */
 const loadWebAssets = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const local = (relative: string) =>
+    path
+      .fromFileUrl(new URL(relative, import.meta.url))
+      .pipe(Effect.mapError((cause) => new WebBundleError({ message: cause.message, cause })));
+  const entryPath = yield* local("../ui/web/entry.ts");
+  const stylesPath = yield* local("../ui/web/styles.css");
+  const assetsDir = yield* local("../ui/web/assets/");
   const bundle = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () => rolldown({ input: entryPath, platform: "browser" }),
@@ -55,21 +57,29 @@ const loadWebAssets = Effect.gen(function* () {
   if (Predicate.isUndefined(chunk)) {
     return yield* new WebBundleError({ message: "Web UI bundle produced no chunk", cause: null });
   }
-  const appCss = yield* Effect.tryPromise({
-    try: () => Fs.readFile(stylesPath, "utf8"),
-    catch: (cause) => new WebBundleError({ message: "Failed to read styles.css", cause }),
-  });
-  const assetNames = yield* Effect.tryPromise({
-    try: () => Fs.readdir(assetsDir),
-    catch: (cause) => new WebBundleError({ message: "Failed to list web assets", cause }),
-  });
+  const appCss = yield* fs
+    .readFileString(stylesPath)
+    .pipe(
+      Effect.mapError(
+        (cause) => new WebBundleError({ message: "Failed to read styles.css", cause }),
+      ),
+    );
+  const assetNames = yield* fs
+    .readDirectory(assetsDir)
+    .pipe(
+      Effect.mapError(
+        (cause) => new WebBundleError({ message: "Failed to list web assets", cause }),
+      ),
+    );
   const svgAssets = yield* Effect.forEach(
     assetNames.filter((name) => name.endsWith(".svg")),
     (name) =>
-      Effect.tryPromise({
-        try: () => Fs.readFile(Path.join(assetsDir, name), "utf8"),
-        catch: (cause) => new WebBundleError({ message: `Failed to read asset ${name}`, cause }),
-      }).pipe(Effect.map((body) => [name, body] as const)),
+      fs.readFileString(path.join(assetsDir, name)).pipe(
+        Effect.mapError(
+          (cause) => new WebBundleError({ message: `Failed to read asset ${name}`, cause }),
+        ),
+        Effect.map((body) => [name, body] as const),
+      ),
   );
   return { appJs: chunk.code, appCss, svgAssets: new Map(svgAssets) };
 }).pipe(Effect.scoped);
@@ -108,8 +118,9 @@ const WebUiRoutes = Layer.unwrap(
 
 const seedDefaultProject = Effect.gen(function* () {
   const orch = yield* Orchestrator;
+  const path = yield* Path.Path;
   const cwd = process.cwd();
-  const baseName = Path.basename(cwd) || "workspace";
+  const baseName = path.basename(cwd) || "workspace";
   const id =
     baseName
       .toLowerCase()
@@ -123,12 +134,15 @@ const seedDefaultProject = Effect.gen(function* () {
   yield* orch.registerProject(project).pipe(Effect.ignore);
 });
 
-const ServerConfig = Config.all({
-  hostname: Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
-  port: Config.Port("PORT").pipe(Config.withDefault(3000)),
-  dbPath: Config.String("DB_PATH").pipe(
-    Config.withDefault(Path.join(process.cwd(), ".data", "clankerscode.sqlite")),
-  ),
+const ServerConfig = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return yield* Config.all({
+    hostname: Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
+    port: Config.Port("PORT").pipe(Config.withDefault(3000)),
+    dbPath: Config.String("DB_PATH").pipe(
+      Config.withDefault(path.join(process.cwd(), ".data", "clankerscode.sqlite")),
+    ),
+  });
 });
 
 /**
@@ -167,9 +181,17 @@ const ServerLive = Layer.unwrap(
 
     return HttpRouter.serve(Layer.mergeAll(ApiRoutes, WebUiRoutes)).pipe(
       Layer.provide(OrchestratorLive),
-      Layer.provide(NodeHttpServer.layer(createServer, { host: hostname, port })),
+      Layer.provide(
+        NodeHttpServer.layer(createServer, {
+          host: hostname,
+          port,
+          // The UI's event stream never ends on its own and reconnects within 2s, so
+          // waiting the default 20s for it only stalls `node --watch` restarts.
+          gracefulShutdownTimeout: "2 seconds",
+        }),
+      ),
     );
   }),
 );
 
-NodeRuntime.runMain(Layer.launch(ServerLive));
+NodeRuntime.runMain(Layer.launch(ServerLive.pipe(Layer.provide(NodeServices.layer))));
