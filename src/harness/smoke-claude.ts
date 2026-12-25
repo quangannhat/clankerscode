@@ -11,6 +11,8 @@ const logEvent = Match.type<HarnessEvent>().pipe(
     ToolStarted: (e) => Effect.logInfo(`tool started: ${e.name} (${e.toolCallId})`),
     ToolSucceeded: (e) => Effect.logInfo(`tool ok: ${e.toolCallId}`),
     ToolFailed: (e) => Effect.logWarning(`tool failed: ${e.toolCallId} -> ${e.error}`),
+    SubagentUpdated: ({ subagent }) =>
+      Effect.logInfo(`subagent ${subagent.status}: ${subagent.description}`),
     ContextUsageUpdated: (e) =>
       Effect.logInfo(
         `context: ${e.usage.usedTokens}${Predicate.isNotUndefined(e.usage.maxTokens) ? `/${e.usage.maxTokens}` : ""}`,
@@ -28,6 +30,7 @@ const program = Effect.gen(function* () {
     prompt: "Reply with the exact word OK and nothing else.",
     cwd: process.cwd(),
     mode: "plan",
+    setup: "slim",
     mcpServers: [],
   });
   const adapter = yield* HarnessAdapter;

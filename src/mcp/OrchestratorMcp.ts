@@ -1,12 +1,13 @@
 import { Context, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import { McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { NonBlankString } from "../harness/schema.ts";
-import { Orchestrator } from "../orchestrator/Orchestrator.ts";
+import { Orchestrator, type DelegationReply } from "../orchestrator/Orchestrator.ts";
 import { botSettings, sharedRoleOf } from "../orchestrator/roles.ts";
 import {
   BotActor,
   BotId,
   OrchestratorError,
+  SessionChoice,
   TaskId,
   WorkTaskId,
   WorkTaskStatus,
@@ -106,7 +107,7 @@ const CreateWorkTask = Tool.make("create_work_task", {
 const UpdateWorkTask = Tool.make("update_work_task", {
   ...toolOptions,
   description:
-    "Report on a work task instead of writing long chat replies. `note` appends a short line to the activity log; `details` replaces the full current report (markdown); `status` moves the task (todo, in_progress, in_review, blocked, done).",
+    "Change a work task. Your final reply is already saved as the report of the task you were assigned, so use this only for a different status, a milestone worth logging, or another task. `note` appends a short line to the activity log; `details` replaces the full current report (markdown); `status` moves the task (todo, in_progress, in_review, blocked, done).",
   parameters: Schema.Struct({
     id: WorkTaskIdParam,
     status: Schema.optionalKey(WorkTaskStatus),
@@ -122,12 +123,19 @@ const UpdateWorkTask = Tool.make("update_work_task", {
 const DelegateWorkTask = Tool.make("delegate_work_task", {
   ...toolOptions,
   description:
-    "Hand a work task to another bot in your project. It starts a run of that bot on the task right away, assigns it, and sets it to in_progress. You will automatically receive a completion notice in your inbox when it finishes — end your turn instead of polling. Fails if the bot is busy.",
+    "Hand a work task to another bot in your project. It starts right away, and this call returns the bot's final answer when it finishes. If that takes more than about two minutes, or you pass wait=false, the answer arrives in your inbox later: end your turn instead of polling. Use wait=false to run several bots at once. Fails if the bot is busy.",
   parameters: Schema.Struct({
     workTaskId: WorkTaskIdParam,
     botId: BotId.annotate({ description: "Target bot id from list_bots" }),
     note: Schema.optionalKey(NonBlankString).annotate({
       description: "Extra instructions for the receiving bot",
+    }),
+    session: Schema.optionalKey(SessionChoice).annotate({
+      description:
+        "'resume' (default) continues the bot's earlier session on this task, or its main conversation. 'new' starts a fresh worker with the bot's role but no memory: cheaper, and best for self-contained work.",
+    }),
+    wait: Schema.optionalKey(Schema.Boolean).annotate({
+      description: "false returns at once and sends the answer to your inbox. Default true.",
     }),
   }),
 });
@@ -194,6 +202,9 @@ const formatWorkTask = (task: WorkTask): string =>
   ]
     .filter(Predicate.isNotUndefined)
     .join("\n\n");
+
+const formatStillRunning = (botId: BotId, task: WorkTask): string =>
+  `${botId} is working on ${formatWorkTaskLine(task)}. Its answer will arrive in your inbox; end your turn instead of polling.`;
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -305,11 +316,29 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
             message: "You cannot delegate to yourself; work on the task directly.",
           });
         }
-        const actor = yield* callerActor;
-        const { workTask, taskId } = yield* orch
-          .dispatchWorkTask(handoff, actor)
+        if (handoff.wait === false) {
+          const actor = yield* callerActor;
+          const { workTask } = yield* orch
+            .dispatchWorkTask(handoff, actor)
+            .pipe(Effect.mapError(toToolFailure));
+          return formatStillRunning(handoff.botId, workTask);
+        }
+        const reply = yield* orch
+          .delegateAndWait(handoff, caller.id)
           .pipe(Effect.mapError(toToolFailure));
-        return `Started run ${taskId} of ${handoff.botId} on ${formatWorkTaskLine(workTask)}. You will be notified automatically when it finishes; end your turn instead of polling.`;
+        return Match.type<DelegationReply>().pipe(
+          Match.tagsExhaustive({
+            StillRunning: ({ workTask }) => formatStillRunning(handoff.botId, workTask),
+            Finished: ({ workTask, outcome, summary }) => {
+              const report = workTask.details.trim();
+              const more =
+                outcome === "Done" && report.length > 0 && !summary.includes(report)
+                  ? `\n\nFull report: get_work_task("${workTask.id}").`
+                  : "";
+              return `${handoff.botId} on ${workTask.id}: ${outcome}\n${summary}${more}`;
+            },
+          }),
+        )(reply);
       }),
 
       message_bot: Effect.fn("Mcp.message_bot")(function* ({ botId, message, workTaskId }) {
@@ -400,7 +429,7 @@ export const OrchestratorMcpRoute = McpServer.layerHttp({
   name: "clankerscode",
   version: "0.1.0",
   instructions:
-    "Control-plane tools of the clankerscode orchestrator: report progress on work tasks and delegate them to other bots in your project.",
+    "Control-plane tools of the clankerscode orchestrator: read and update work tasks, and delegate them to other bots in your project.",
   path: ORCHESTRATOR_MCP_PATH,
   protocols: [
     McpProtocol.v2025_11_25,

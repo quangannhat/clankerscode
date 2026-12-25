@@ -11,6 +11,7 @@ const request: TurnRequest = {
   prompt: "Hello",
   cwd: process.cwd(),
   mode: "default",
+  setup: "full",
   mcpServers: [],
 };
 

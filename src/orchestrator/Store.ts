@@ -14,7 +14,6 @@ import {
   ProjectConfig,
   Role,
   type RoleId,
-  SessionScope,
   TaskRecord,
   WorkTask,
 } from "./schema.ts";
@@ -59,13 +58,11 @@ const LegacyBotRow = Schema.fromJsonString(
   Schema.Struct({
     mode: Schema.optionalKey(Schema.Unknown),
     systemPrompt: Schema.optionalKey(Schema.Unknown),
-    sessionScope: Schema.optionalKey(Schema.Unknown),
   }),
 );
 const decodeLegacyBotRow = Schema.decodeUnknownEffect(LegacyBotRow);
 const decodeLegacyMode = Schema.decodeUnknownOption(PermissionMode);
 const decodeLegacyPrompt = Schema.decodeUnknownOption(NonBlankString);
-const decodeLegacyScope = Schema.decodeUnknownOption(SessionScope);
 const encodeBotRole = Schema.encodeUnknownEffect(Schema.fromJsonString(BotRole));
 
 const RowSchema = Schema.Struct({
@@ -276,9 +273,9 @@ const Migrations = SqliteMigrator.layer({
       }
     }),
     // Roles shared across projects, starting with the built-in ones. A bot made
-    // from a preset (its prompt and mode match a starter role) takes that role,
-    // session scope included: it is that role now. Any other keeps its settings
-    // as its own; a setting that can't be read gets its default.
+    // from a preset (its prompt and mode match a starter role) takes that role.
+    // Any other keeps its settings as its own; a setting that can't be read gets
+    // its default.
     "0006_roles": Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE roles (
@@ -303,12 +300,11 @@ const Migrations = SqliteMigrator.layer({
           const legacy = {
             mode: Option.getOrElse(decodeLegacyMode(row.mode), () => "default" as const),
             systemPrompt: Option.getOrUndefined(decodeLegacyPrompt(row.systemPrompt)),
-            sessionScope: Option.getOrUndefined(decodeLegacyScope(row.sessionScope)),
           };
           const starter = STARTER_ROLES.find(
             (role) => role.systemPrompt === legacy.systemPrompt && role.mode === legacy.mode,
           );
-          const own = { mode: legacy.mode, sessionScope: legacy.sessionScope ?? "per_task" };
+          const own = { mode: legacy.mode, workerSetup: "slim" as const };
           const role: BotRole = Predicate.isNotUndefined(starter)
             ? BotSharedRole.make({ roleId: starter.id })
             : Predicate.isUndefined(legacy.systemPrompt)

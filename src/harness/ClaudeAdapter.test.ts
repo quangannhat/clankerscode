@@ -14,6 +14,7 @@ import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
   SessionId,
   SessionReady,
+  SubagentUpdated,
   TextDelta,
   ToolCallId,
   ToolFailed,
@@ -63,6 +64,7 @@ const baseRequest: TurnRequest = {
   prompt: "Hello Claude",
   cwd: "/tmp/project",
   mode: "plan",
+  setup: "full",
   mcpServers: [],
 };
 
@@ -174,6 +176,144 @@ describe("ClaudeAdapter", () => {
       ToolFailed.make({ toolCallId: tool2Id, error: "exit 1" }),
       TurnCompleted.make({ sessionId: expectedSessionId, costUsd: 0.0123 }),
     ]);
+  });
+
+  it("completes once, after background subagents report back, and keeps their work out of the reply", async () => {
+    const text = (value: string, parent: string | null = null) => ({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: value },
+      },
+      parent_tool_use_id: parent,
+    });
+    const init = { type: "system", subtype: "init", session_id: "sess-bg" };
+    const usage = (total_tokens: number) => ({ total_tokens, tool_uses: 1, duration_ms: 1 });
+    const messages = [
+      init,
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "sub-1",
+        task_type: "local_agent",
+        description: "Read the code",
+      },
+      { type: "system", subtype: "task_started", task_id: "sh-1", task_type: "local_bash" },
+      text("Started a reader."),
+      { type: "result", subtype: "success", total_cost_usd: 0.1, session_id: "sess-bg" },
+      text("subagent chatter", "tool-1"),
+      {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "tool-2", name: "Read", input: {} }] },
+        parent_tool_use_id: "tool-1",
+      },
+      { type: "system", subtype: "task_progress", task_id: "sub-1", usage: usage(900) },
+      { type: "system", subtype: "task_notification", task_id: "sh-1", status: "completed" },
+      {
+        type: "system",
+        subtype: "task_updated",
+        task_id: "sub-1",
+        patch: { status: "completed" },
+      },
+      {
+        type: "system",
+        subtype: "task_notification",
+        task_id: "sub-1",
+        status: "completed",
+        usage: usage(1200),
+      },
+      init,
+      text("PELICAN-42"),
+      { type: "result", subtype: "success", total_cost_usd: 0.2, session_id: "sess-bg" },
+      init,
+      { type: "result", subtype: "success", total_cost_usd: 0.2, session_id: "sess-bg" },
+    ] as unknown as ReadonlyArray<SDKMessage>;
+
+    const events = await runWithAdapter(
+      () => makeFakeHandle(messages),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(adapter.runTurn(baseRequest));
+      }),
+    );
+
+    const sessionId = Schema.decodeUnknownSync(SessionId)("sess-bg");
+    const subagent = (status: "running" | "completed", totalTokens: number) =>
+      Schema.decodeUnknownSync(SubagentUpdated)({
+        _tag: "SubagentUpdated",
+        subagent: { id: "sub-1", description: "Read the code", status, totalTokens },
+      });
+    expect(events).toEqual([
+      SessionReady.make({ sessionId }),
+      subagent("running", 0),
+      TextDelta.make({ text: "Started a reader." }),
+      subagent("running", 900),
+      subagent("completed", 900),
+      subagent("completed", 1200),
+      TextDelta.make({ text: "\n\n" }),
+      TextDelta.make({ text: "PELICAN-42" }),
+      TurnCompleted.make({ sessionId, costUsd: 0.2 }),
+    ]);
+  });
+
+  it("does not complete a turn whose continued reply was cut off or failed", async () => {
+    const init = { type: "system", subtype: "init", session_id: "sess-cut" };
+    const success = { type: "result", subtype: "success", session_id: "sess-cut" };
+    const more = {
+      type: "stream_event",
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Half" } },
+      parent_tool_use_id: null,
+    };
+    const failure = { type: "result", subtype: "error_during_execution", errors: ["overloaded"] };
+    const run = async (raw: ReadonlyArray<unknown>) => {
+      const tags: Array<string> = [];
+      const exit = await runWithAdapter(
+        () => makeFakeHandle(raw as unknown as ReadonlyArray<SDKMessage>),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          return yield* Effect.exit(
+            Stream.runForEach(adapter.runTurn(baseRequest), (e) =>
+              Effect.sync(() => tags.push(e._tag)),
+            ),
+          );
+        }),
+      );
+      return { tags, ok: Exit.isSuccess(exit) };
+    };
+
+    const cut = await run([init, success, init, more]);
+    expect(cut.tags).not.toContain("TurnCompleted");
+    const failed = await run([init, success, init, failure]);
+    expect(failed.tags).not.toContain("TurnCompleted");
+    expect(failed.ok).toBe(false);
+  });
+
+  it("launches slim sessions with core tools only, keeping the user's settings", async () => {
+    const seen: Array<ClaudeOptions> = [];
+    const launch = (request: TurnRequest) =>
+      runWithAdapter(
+        ({ options }) => {
+          seen.push(options);
+          return makeFakeHandle([]);
+        },
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runDrain(adapter.runTurn(request));
+        }),
+      );
+    await launch({ ...baseRequest, setup: "slim", mode: "plan" });
+    await launch({ ...baseRequest, setup: "slim", mode: "auto" });
+    await launch({ ...baseRequest, setup: "full" });
+
+    const [readOnly, writer, full] = seen;
+    // Omitted means every source loads, so the user's deny rules bind workers too.
+    expect(readOnly).not.toHaveProperty("settingSources");
+    expect(readOnly?.strictMcpConfig).toBe(true);
+    expect(readOnly?.tools).not.toContain("Edit");
+    expect(writer?.tools).toEqual(expect.arrayContaining(["Read", "Bash", "Edit", "Write"]));
+    expect(full).not.toHaveProperty("tools");
+    expect(full).not.toHaveProperty("strictMcpConfig");
   });
 
   it("rejects non-Claude target with InvalidConfig without calling queryFn", async () => {
@@ -493,6 +633,7 @@ describe("ClaudeAdapter", () => {
             {
               ...baseRequest,
               mode: "plan",
+              setup: "full",
               mcpServers: [
                 {
                   name: "clankers",
@@ -513,6 +654,7 @@ describe("ClaudeAdapter", () => {
         type: "http",
         url: "http://127.0.0.1:3000/mcp",
         headers: { "x-clankers-run": "task-1" },
+        timeout: 3_600_000,
       },
     });
     expect(capturedOptions?.allowedTools).toEqual(["mcp__clankers__update_work_task"]);

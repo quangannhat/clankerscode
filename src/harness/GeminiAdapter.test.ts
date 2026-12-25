@@ -65,6 +65,7 @@ const baseRequest: TurnRequest = {
   prompt: "Hello Gemini",
   cwd: "/tmp/project",
   mode: "plan",
+  setup: "full",
   mcpServers: [],
 };
 
@@ -183,6 +184,53 @@ describe("GeminiAdapter", () => {
       ToolFailed.make({ toolCallId: tc2, error: "exit 1" }),
       TurnCompleted.make({ sessionId: expectedSessionId }),
     ]);
+  });
+
+  it("gives the role as a system prompt on every turn, or once in the prompt if unsupported", async () => {
+    const append = {
+      agentCapabilities: {
+        sessionCapabilities: { resume: {} },
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    };
+    const resumeOnly = { agentCapabilities: { sessionCapabilities: { resume: {} } } };
+    const sessionId = Schema.decodeUnknownSync(SessionId)("gem-role");
+    const run = async (initialize: unknown, resumed: boolean) => {
+      const sent: Array<Record<string, unknown>> = [];
+      const lines = [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: initialize }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ];
+      await runWithAdapter(
+        () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runDrain(
+            adapter.runTurn({
+              ...baseRequest,
+              target: resumed
+                ? { _tag: "Gemini", model: "gemini-4-neon", sessionId }
+                : { _tag: "Gemini", model: "gemini-4-neon" },
+              systemPrompt: "Be brief",
+            }),
+          );
+        }),
+      );
+      return { session: sent[1]?.params, prompt: sent[2]?.params };
+    };
+    const plain = { sessionId, prompt: [{ type: "text", text: "Hello Gemini" }] };
+    const _meta = { antigravity: { systemPrompt: { append: "Be brief" } } };
+
+    for (const resumed of [false, true]) {
+      const { session, prompt } = await run(append, resumed);
+      expect(session).toMatchObject({ _meta });
+      expect(prompt).toEqual(plain);
+    }
+
+    const fallback = await run(resumeOnly, true);
+    expect(fallback.session).not.toHaveProperty("_meta");
+    expect(fallback.prompt).toEqual(plain);
   });
 
   it("handles session/request_permission per permission mode", async () => {

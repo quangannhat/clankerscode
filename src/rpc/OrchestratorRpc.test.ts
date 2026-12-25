@@ -27,7 +27,7 @@ const bot = decodeBot({
   projectId: project.id,
   name: "@lead",
   target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
 describe("OrchestratorRpcs", () => {

@@ -137,6 +137,19 @@ const InitializeResultSchema = Schema.Struct({
 });
 const decodeInitializeResult = Schema.decodeUnknownEffect(InitializeResultSchema);
 
+/** How `agy` says it can append a role to its own system prompt. */
+const advertisesSystemPromptAppend = Schema.is(
+  Schema.Struct({
+    agentCapabilities: Schema.Struct({
+      _meta: Schema.Struct({
+        antigravity: Schema.Struct({
+          systemPrompt: Schema.Struct({ append: Schema.Literal(true) }),
+        }),
+      }),
+    }),
+  }),
+);
+
 const ConfigOptionValueSchema = Schema.Struct({
   value: Schema.optionalKey(Schema.String),
   id: Schema.optionalKey(Schema.String),
@@ -233,7 +246,8 @@ type AcpHarness =
 
 type FailTurn = (message: string) => HarnessError;
 
-const formatAcpPrompt = (request: TurnRequest): string =>
+/** For agents that take no system prompt. */
+const promptWithRole = (request: TurnRequest): string =>
   Predicate.isNotUndefined(request.systemPrompt)
     ? `[Role & Instructions]\n${request.systemPrompt}\n\n[User Request]\n${request.prompt}`
     : request.prompt;
@@ -831,8 +845,7 @@ const establishSession = Effect.fnUntraced(function* (
   sessionReqId: number,
   existingSessionId: SessionId | undefined,
   agentCapabilities: (typeof InitializeResultSchema.Type)["agentCapabilities"],
-  cwd: string,
-  mcpServers: ReadonlyArray<McpServerSpec>,
+  sessionParams: Record<string, unknown>,
   command: AcpHarness["command"],
   toTurnFailed: FailTurn,
 ): Effect.fn.Return<
@@ -853,11 +866,7 @@ const establishSession = Effect.fnUntraced(function* (
       jsonrpc: "2.0",
       id: sessionReqId,
       method,
-      params: {
-        sessionId: existingSessionId,
-        cwd,
-        mcpServers: toAcpMcpServers(mcpServers),
-      },
+      params: { ...sessionParams, sessionId: existingSessionId },
     });
     const resumeRes = yield* waitForResponse(frameQueue, sessionReqId, proc, toTurnFailed);
     const decoded = yield* decodeSessionSetupResult(resumeRes ?? {}).pipe(Effect.option);
@@ -869,7 +878,7 @@ const establishSession = Effect.fnUntraced(function* (
     jsonrpc: "2.0",
     id: sessionReqId,
     method: "session/new",
-    params: { cwd, mcpServers: toAcpMcpServers(mcpServers) },
+    params: sessionParams,
   });
   const sessionRes = yield* waitForResponse(frameQueue, sessionReqId, proc, toTurnFailed);
   const setupResult = yield* decodeSessionSetupResult(sessionRes).pipe(
@@ -966,6 +975,17 @@ export const makeAcpAdapter = (
           ? initParsed.value.agentCapabilities
           : undefined;
 
+        const systemPrompt = request.systemPrompt;
+        const appendsSystemPrompt = advertisesSystemPromptAppend(initRes);
+        const sessionParams: Record<string, unknown> = {
+          cwd: request.cwd,
+          mcpServers: toAcpMcpServers(request.mcpServers),
+        };
+        // Sent on resume too: an unchanged role keeps the prompt cache, an edited one takes effect.
+        if (appendsSystemPrompt && Predicate.isNotUndefined(systemPrompt)) {
+          sessionParams._meta = { antigravity: { systemPrompt: { append: systemPrompt } } };
+        }
+
         const sessionReqId = yield* nextId;
         const { sessionId, setupResult } = yield* establishSession(
           proc,
@@ -973,8 +993,7 @@ export const makeAcpAdapter = (
           sessionReqId,
           target.sessionId,
           agentCapabilities,
-          request.cwd,
-          request.mcpServers,
+          sessionParams,
           harness.command,
           toTurnFailed,
         );
@@ -992,6 +1011,13 @@ export const makeAcpAdapter = (
           toTurnFailed,
         );
 
+        // OpenCode never takes a system prompt, so it gets the role every turn: that is how an
+        // edited role reaches a conversation already under way. An old `agy` gets it once.
+        const roleInPrompt =
+          !appendsSystemPrompt &&
+          (target._tag === "OpenCode" || Predicate.isUndefined(target.sessionId));
+        const promptText = roleInPrompt ? promptWithRole(request) : request.prompt;
+
         const promptRequestId = yield* nextId;
         yield* proc.send({
           jsonrpc: "2.0",
@@ -999,7 +1025,7 @@ export const makeAcpAdapter = (
           method: "session/prompt",
           params: {
             sessionId,
-            prompt: [{ type: "text", text: formatAcpPrompt(request) }],
+            prompt: [{ type: "text", text: promptText }],
           },
         });
 
