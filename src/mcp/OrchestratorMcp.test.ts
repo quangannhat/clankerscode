@@ -11,7 +11,7 @@ import {
 import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { BotConfig, ProjectConfig, UserActor } from "../orchestrator/schema.ts";
-import { makeWebHandler } from "../server/routes.ts";
+import { makeWebHandler } from "../testing/webHandler.ts";
 import { ORCHESTRATOR_MCP_TOOLS, RUN_ID_HEADER } from "./names.ts";
 
 const project = Schema.decodeUnknownSync(ProjectConfig)({
