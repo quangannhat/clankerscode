@@ -865,3 +865,212 @@ body {
   font-family: ui-monospace, monospace;
   font-size: 11px;
 }
+
+/* ── Brand ─────────────────────────────────────────────── */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.brand-logo {
+  width: 44px;
+  height: 30px;
+}
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.brand-name {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  letter-spacing: -0.02em;
+}
+.brand-tagline {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+/* ── Clanker avatars ───────────────────────────────────── */
+.clanker {
+  flex: none;
+  overflow: visible;
+  border-radius: 10px;
+  background: radial-gradient(circle at 50% 35%, var(--surface-hover), var(--bg) 75%);
+  border: 1px solid var(--border);
+}
+.clanker-sm {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+.clanker-md {
+  width: 38px;
+  height: 38px;
+}
+.clanker-lg {
+  width: 44px;
+  height: 44px;
+}
+.clanker-xl {
+  width: 120px;
+  height: 120px;
+  border-radius: 24px;
+}
+.clanker-working {
+  border-color: var(--info);
+}
+.clanker-waiting {
+  border-color: var(--warn);
+}
+.clanker-broken {
+  border-color: var(--danger);
+  filter: saturate(0.55);
+}
+
+.clanker-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: clanker-blink 5.5s infinite;
+}
+.clanker-light {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.clanker-prop {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.clanker-working .clanker-body {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: clanker-rattle 0.9s ease-in-out infinite;
+}
+.clanker-working .clanker-light {
+  animation: clanker-pulse 0.8s ease-in-out infinite;
+}
+.clanker-working .clanker-prop {
+  animation: clanker-spin 0.4s linear infinite;
+}
+.clanker-working .clanker-scan {
+  animation: clanker-scan 1.2s ease-in-out infinite alternate;
+}
+.clanker-steam {
+  animation: clanker-rise 1.6s ease-out infinite;
+}
+.clanker-waiting .clanker-light {
+  animation: clanker-pulse 1.6s ease-in-out infinite;
+}
+.clanker-sweat {
+  animation: clanker-drip 2s ease-in infinite;
+}
+.clanker-smoke {
+  animation: clanker-rise 2.4s ease-out infinite;
+}
+.clanker-broken .clanker-light {
+  opacity: 0.3;
+}
+
+@keyframes clanker-blink {
+  0%,
+  94%,
+  100% {
+    transform: scaleY(1);
+  }
+  97% {
+    transform: scaleY(0.1);
+  }
+}
+@keyframes clanker-rattle {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  25% {
+    transform: translateY(-1px) rotate(-2deg);
+  }
+  75% {
+    transform: translateY(-1px) rotate(2deg);
+  }
+}
+@keyframes clanker-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes clanker-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes clanker-scan {
+  to {
+    transform: translateX(15px);
+  }
+}
+@keyframes clanker-rise {
+  from {
+    opacity: 0.9;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+@keyframes clanker-drip {
+  0%,
+  40% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .clanker * {
+    animation: none !important;
+  }
+}
+
+/* ── Avatar placements ─────────────────────────────────── */
+.bot-item-avatar {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+.bot-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.msg-sender-bot,
+.bot-meta-assignee {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.activity-item > .clanker {
+  align-self: center;
+}
+
+/* ── Empty states ──────────────────────────────────────── */
+.empty-chat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: auto;
+  max-width: 420px;
+}
+.mascot {
+  width: 180px;
+  height: auto;
+  opacity: 0.9;
+}

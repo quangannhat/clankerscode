@@ -16,6 +16,7 @@ import { ApiRoutes } from "./routes.ts";
 
 const entryPath = fileURLToPath(new URL("../ui/web/entry.ts", import.meta.url));
 const stylesPath = fileURLToPath(new URL("../ui/web/styles.css", import.meta.url));
+const assetsDir = fileURLToPath(new URL("../ui/web/assets/", import.meta.url));
 
 const indexHtml = `<!doctype html>
 <html lang="en">
@@ -23,6 +24,7 @@ const indexHtml = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>clankerscode</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
@@ -57,13 +59,38 @@ const loadWebAssets = Effect.gen(function* () {
     try: () => Fs.readFile(stylesPath, "utf8"),
     catch: (cause) => new WebBundleError({ message: "Failed to read styles.css", cause }),
   });
-  return { appJs: chunk.code, appCss };
+  const assetNames = yield* Effect.tryPromise({
+    try: () => Fs.readdir(assetsDir),
+    catch: (cause) => new WebBundleError({ message: "Failed to list web assets", cause }),
+  });
+  const svgAssets = yield* Effect.forEach(
+    assetNames.filter((name) => name.endsWith(".svg")),
+    (name) =>
+      Effect.tryPromise({
+        try: () => Fs.readFile(Path.join(assetsDir, name), "utf8"),
+        catch: (cause) => new WebBundleError({ message: `Failed to read asset ${name}`, cause }),
+      }).pipe(Effect.map((body) => [name, body] as const)),
+  );
+  return { appJs: chunk.code, appCss, svgAssets: new Map(svgAssets) };
 }).pipe(Effect.scoped);
+
+const AssetParams = Schema.Struct({ name: Schema.String });
 
 /** Bundles the browser app once at startup and serves it next to the API. */
 const WebUiRoutes = Layer.unwrap(
-  Effect.map(loadWebAssets, ({ appJs, appCss }) =>
+  Effect.map(loadWebAssets, ({ appJs, appCss, svgAssets }) =>
     Layer.mergeAll(
+      HttpRouter.add(
+        "GET",
+        "/assets/:name",
+        Effect.gen(function* () {
+          const { name } = yield* HttpRouter.schemaPathParams(AssetParams);
+          const body = svgAssets.get(name);
+          return Predicate.isUndefined(body)
+            ? HttpServerResponse.empty({ status: 404 })
+            : HttpServerResponse.text(body, { contentType: "image/svg+xml; charset=utf-8" });
+        }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 404 }))),
+      ),
       HttpRouter.add("GET", "/", HttpServerResponse.html(indexHtml)),
       HttpRouter.add(
         "GET",

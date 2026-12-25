@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 170">
+  <!-- An idle clanker: one wrench, zero tasks, mild existential dread. -->
+  <ellipse cx="96" cy="158" rx="58" ry="7" fill="#000" opacity="0.35"/>
+  <ellipse cx="150" cy="160" rx="16" ry="4" fill="#2a2140" opacity="0.9"/>
+  <g stroke="#1a1d24" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- speech bubble -->
+    <path d="M128 10 h58 a8 8 0 0 1 8 8 v22 a8 8 0 0 1 -8 8 h-40 l-10 10 v-10 h-8 a8 8 0 0 1 -8 -8 v-22 a8 8 0 0 1 8 -8 Z" fill="#181c26" stroke="#8b95a9" stroke-width="2.5"/>
+    <text x="157" y="35" text-anchor="middle" font-family="ui-monospace, monospace" font-size="15" font-weight="700" fill="#e8ecf4" stroke="none">beep?</text>
+    <!-- legs: one wheel, one pogo spring -->
+    <path d="M78 128 V146" fill="none" stroke="#aab3c5" stroke-width="4"/>
+    <circle cx="78" cy="150" r="7" fill="#707070"/>
+    <polyline points="114,128 108,133 120,138 108,143 120,148 114,153" fill="none" stroke="#aab3c5" stroke-width="4"/>
+    <rect x="106" y="152" width="16" height="5" rx="2" fill="#707070"/>
+    <!-- body -->
+    <rect x="62" y="92" width="68" height="40" rx="8" fill="#a85a2c"/>
+    <circle cx="80" cy="111" r="5" fill="#ffd166"/>
+    <circle cx="96" cy="111" r="5" fill="#ff6b6b"/>
+    <rect x="106" y="106" width="16" height="10" rx="2" fill="#1a1d24"/>
+    <!-- arm holding a wrench -->
+    <path d="M130 104 q18 2 22 -14" fill="none" stroke="#aab3c5" stroke-width="4"/>
+    <path d="M150 92 l10 -20" fill="none" stroke="#c9c9c9" stroke-width="7"/>
+    <path d="M150 92 l10 -20" fill="none" stroke="#1a1d24" stroke-width="2"/>
+    <path d="M154 66 a9 9 0 1 0 14 8 l-6 -3 l-2 -7 Z" fill="#c9c9c9"/>
+    <path d="M62 104 q-16 10 -12 26" fill="none" stroke="#aab3c5" stroke-width="4"/>
+    <circle cx="50" cy="132" r="4" fill="#d9824b"/>
+    <!-- head -->
+    <g transform="rotate(-8 96 70)">
+      <path d="M96 40 V24" fill="none" stroke="#aab3c5" stroke-width="4"/>
+      <circle cx="96" cy="20" r="6" fill="#ffd166"/>
+      <rect x="62" y="40" width="68" height="54" rx="10" fill="#d9824b"/>
+      <circle cx="82" cy="64" r="12" fill="#fff" stroke-width="3"/>
+      <circle cx="113" cy="66" r="8" fill="#fff" stroke-width="3"/>
+      <circle cx="85" cy="69" r="5" fill="#1a1d24" stroke="none"/>
+      <circle cx="111" cy="70" r="3.5" fill="#1a1d24" stroke="none"/>
+      <path d="M70 52 l14 4 M104 57 l14 -3" fill="none" stroke-width="3"/>
+      <path d="M84 84 q12 -6 24 0" fill="none"/>
+      <rect x="114" y="42" width="14" height="6" rx="3" fill="#f4c7a1" stroke-width="2" transform="rotate(30 121 45)"/>
+      <circle cx="70" cy="86" r="3" fill="#8b4a22" stroke="none" opacity="0.8"/>
+    </g>
+  </g>
+</svg>

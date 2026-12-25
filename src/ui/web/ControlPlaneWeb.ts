@@ -33,8 +33,20 @@ import {
   type ToolTraceEntry,
   type ToolTraceStatus,
 } from "../ControlPlaneLogic.ts";
+import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 
 const decodeBotRolePresetId = Schema.decodeUnknownOption(BotRolePresetId);
+
+/** How a clanker looks while one of its runs is in this state. */
+const taskMood = Match.type<TaskRecord["state"]>().pipe(
+  Match.tagsExhaustive({
+    Running: (): ClankerMood => "working",
+    WaitingApproval: (): ClankerMood => "waiting",
+    Failed: (): ClankerMood => "broken",
+    Done: (): ClankerMood => "idle",
+    Cancelled: (): ClankerMood => "idle",
+  }),
+);
 
 const formatToolInput = (input: unknown): string => {
   if (Predicate.isString(input)) return input;
@@ -141,7 +153,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const isResolvingApproval = h.isRunning(ResolveApproval);
     const isCancellingTask = h.isRunning(CancelTask);
 
-    const botStatus = (botId: BotConfig["id"]) => {
+    const botStatus = (
+      botId: BotConfig["id"],
+    ): { mood: ClankerMood; badgeClass: string; badgeText: string } => {
       const botTasks = model.tasks.filter((t) => t.state.assignedBotId === botId);
       const approvalCount = botTasks.reduce(
         (acc, t) => acc + (t.state._tag === "WaitingApproval" ? t.state.approvals.length : 0),
@@ -149,7 +163,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       );
       if (approvalCount > 0) {
         return {
-          dot: "dot dot-warn",
+          mood: "waiting",
           badgeClass: "badge badge-warn",
           badgeText: `${approvalCount} approval`,
         };
@@ -157,17 +171,28 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       const runningCount = botTasks.filter((t) => t.state._tag === "Running").length;
       if (runningCount > 0) {
         return {
-          dot: "dot dot-info",
+          mood: "working",
           badgeClass: "badge badge-info",
           badgeText: "working",
         };
       }
+      if (botTasks.at(-1)?.state._tag === "Failed") {
+        return {
+          mood: "broken",
+          badgeClass: "badge badge-danger",
+          badgeText: "broke",
+        };
+      }
       return {
-        dot: "dot dot-muted",
+        mood: "idle",
         badgeClass: "badge badge-muted",
         badgeText: "idle",
       };
     };
+
+    const selectedBotMood: ClankerMood = Predicate.isNotUndefined(selectedBot)
+      ? botStatus(selectedBot.id).mood
+      : "idle";
 
     const botPreview = (botId: BotConfig["id"]): string => {
       const botTasks = model.tasks.filter((t) => t.state.assignedBotId === botId);
@@ -371,12 +396,17 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .class("turn-group")
         .children(
           request,
-          h.div
-            .class("msg msg-bot")
-            .children(
-              h.div.class("msg-sender").children(botLabel),
-              h.div.class("bubble bubble-bot").children(replyContent),
+          h.div.class("msg msg-bot").children(
+            h.div.class("msg-sender msg-sender-bot").children(
+              clankerAvatar(h, {
+                seed: task.state.assignedBotId,
+                mood: taskMood(task.state),
+                size: "sm",
+              }),
+              botLabel,
             ),
+            h.div.class("bubble bubble-bot").children(replyContent),
+          ),
         );
     };
 
@@ -550,8 +580,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .children(
                 h.div.class("drawer-label").children("Assigned Bot"),
                 h.div
-                  .class("drawer-value")
+                  .class("drawer-value row-gap")
                   .children(
+                    clankerAvatar(h, { seed: task.state.assignedBotId, size: "sm" }),
                     Predicate.isNotUndefined(bot)
                       ? `${bot.name} (${bot.target._tag} · ${bot.target.model})`
                       : task.state.assignedBotId,
@@ -629,7 +660,11 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       return h.li
         .key(`${entry._tag}-${entry.at}-${index}`)
         .class(entry._tag === "Note" ? "activity-item activity-note" : "activity-item")
-        .children(h.span.class("activity-time").children(formatTime(entry.at)), body);
+        .children(
+          h.span.class("activity-time").children(formatTime(entry.at)),
+          entry.actor._tag === "Bot" && clankerAvatar(h, { seed: entry.actor.botId, size: "sm" }),
+          body,
+        );
     };
 
     const renderDelegateBar = (workTask: WorkTask) => {
@@ -853,6 +888,17 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           .attr("aria-label", "Bots")
           .class("sidebar")
           .children(
+            h.div
+              .class("brand")
+              .children(
+                h.img.class("brand-logo").attrs({ src: "/assets/clankers-logo.svg", alt: "" }),
+                h.div
+                  .class("brand-text")
+                  .children(
+                    h.strong.class("brand-name").children("clankerscode"),
+                    h.span.class("brand-tagline").children("bring your own clankers"),
+                  ),
+              ),
             h.div.class("sidebar-header").children(
               h.div.class("tab-bar").children(
                 h.button
@@ -930,22 +976,30 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             .attr("type", "button")
                             .attr("aria-label", `${bot.name} (${bot.target._tag})`)
                             .attr("aria-pressed", isSelected ? "true" : "false")
-                            .class(isSelected ? "bot-item bot-item-active" : "bot-item")
+                            .class(
+                              isSelected
+                                ? "bot-item bot-item-avatar bot-item-active"
+                                : "bot-item bot-item-avatar",
+                            )
                             .on("click", ControlPlaneMessage.SelectedBot({ botId: bot.id }))
                             .children(
+                              clankerAvatar(h, { seed: bot.id, mood: status.mood, size: "md" }),
                               h.div
-                                .class("bot-row")
+                                .class("bot-item-body")
                                 .children(
-                                  h.span
-                                    .class("bot-name")
+                                  h.div
+                                    .class("bot-row")
                                     .children(
-                                      h.span.class(status.dot),
-                                      `${bot.name} (${bot.target._tag})`,
+                                      h.span
+                                        .class("bot-name")
+                                        .children(`${bot.name} (${bot.target._tag})`),
+                                      h.span.class(status.badgeClass).children(status.badgeText),
                                     ),
-                                  h.span.class(status.badgeClass).children(status.badgeText),
+                                  h.div
+                                    .class("bot-meta")
+                                    .children(`${bot.target.model} · ${bot.mode}`),
+                                  h.div.class("bot-preview").children(botPreview(bot.id)),
                                 ),
-                              h.div.class("bot-meta").children(`${bot.target.model} · ${bot.mode}`),
-                              h.div.class("bot-preview").children(botPreview(bot.id)),
                             );
                         }),
                       );
@@ -1003,6 +1057,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                           const assignee = Predicate.isNotUndefined(wt.assignedBotId)
                             ? botById.get(wt.assignedBotId)?.name
                             : undefined;
+                          const assigneeId = wt.assignedBotId;
                           return h.button
                             .key(wt.id)
                             .attr("type", "button")
@@ -1017,8 +1072,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                   h.span.class(meta.cls).children(meta.label),
                                 ),
                               h.div
-                                .class("bot-meta")
+                                .class("bot-meta bot-meta-assignee")
                                 .children(
+                                  Predicate.isNotUndefined(assigneeId) &&
+                                    clankerAvatar(h, { seed: assigneeId, size: "sm" }),
                                   `${sourceBadgeLabel(wt.source)}${Predicate.isNotUndefined(assignee) ? ` · ${assignee}` : ""}`,
                                 ),
                             );
@@ -1046,6 +1103,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   h.div
                     .class("empty-chat")
                     .children(
+                      h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
                       "Create a task with + Task and hand it to a bot. The bot reports status, notes and a report here — you only read. Select a task in the sidebar to inspect it.",
                     ),
                 )
@@ -1053,57 +1111,59 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .attr("aria-label", "Tasks")
               .class("chat")
               .children(
-                h.header
-                  .class("chat-header")
-                  .children(
-                    Predicate.isNotUndefined(selectedBot)
-                      ? h.div
-                          .class("chat-header-col")
-                          .children(
-                            h.div
-                              .class("chat-header-row")
-                              .children(
-                                h.div
-                                  .class("row-gap")
-                                  .children(
-                                    h.strong.class("chat-title").children(selectedBot.name),
-                                    Predicate.isNotUndefined(selectedBotProject) &&
-                                      h.span.class("pill").children(selectedBotProject.name),
-                                    h.span
-                                      .class("pill")
-                                      .children(
-                                        `${selectedBot.target._tag} · ${selectedBot.target.model}`,
-                                      ),
-                                    h.span.class("pill").children(selectedBot.mode),
-                                  ),
-                                Predicate.isNotUndefined(effectiveSelectedCwd) &&
-                                  h.span.class("mono-muted").children(effectiveSelectedCwd),
-                              ),
-                            Predicate.isNotUndefined(selectedBot.systemPrompt) &&
-                              h.div
-                                .class("bot-role-bar")
-                                .children(`Role: ${truncateText(selectedBot.systemPrompt, 120)}`),
-                          )
-                      : h.div
-                          .class("chat-header-row")
-                          .children(
-                            h.strong.class("chat-title").children("clankerscode"),
-                            h.span.class("muted-text").children("Select or create a bot"),
+                h.header.class("chat-header").children(
+                  Predicate.isNotUndefined(selectedBot)
+                    ? h.div.class("chat-header-col").children(
+                        h.div.class("chat-header-row").children(
+                          h.div.class("row-gap").children(
+                            clankerAvatar(h, {
+                              seed: selectedBot.id,
+                              mood: selectedBotMood,
+                              size: "lg",
+                            }),
+                            h.strong.class("chat-title").children(selectedBot.name),
+                            Predicate.isNotUndefined(selectedBotProject) &&
+                              h.span.class("pill").children(selectedBotProject.name),
+                            h.span
+                              .class("pill")
+                              .children(`${selectedBot.target._tag} · ${selectedBot.target.model}`),
+                            h.span.class("pill").children(selectedBot.mode),
                           ),
-                  ),
-                h.div
-                  .class("messages")
-                  .children(
-                    visibleTurns.length === 0 &&
-                      h.div
-                        .class("empty-chat")
-                        .children(
-                          Predicate.isNotUndefined(selectedBot)
-                            ? `Start a conversation with ${selectedBot.name}.`
-                            : "Add a bot under a project in the sidebar to begin.",
+                          Predicate.isNotUndefined(effectiveSelectedCwd) &&
+                            h.span.class("mono-muted").children(effectiveSelectedCwd),
                         ),
-                    ...visibleTurns.map(renderSessionTurn),
-                  ),
+                        Predicate.isNotUndefined(selectedBot.systemPrompt) &&
+                          h.div
+                            .class("bot-role-bar")
+                            .children(`Role: ${truncateText(selectedBot.systemPrompt, 120)}`),
+                      )
+                    : h.div
+                        .class("chat-header-row")
+                        .children(
+                          h.strong.class("chat-title").children("clankerscode"),
+                          h.span.class("muted-text").children("Select or create a bot"),
+                        ),
+                ),
+                h.div.class("messages").children(
+                  visibleTurns.length === 0 &&
+                    h.div.class("empty-chat").children(
+                      Predicate.isNotUndefined(selectedBot)
+                        ? clankerAvatar(h, {
+                            seed: selectedBot.id,
+                            mood: selectedBotMood,
+                            size: "xl",
+                          })
+                        : h.img
+                            .class("mascot")
+                            .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                      h.p.children(
+                        Predicate.isNotUndefined(selectedBot)
+                          ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
+                          : "No clanker selected. Add a bot under a project in the sidebar to begin.",
+                      ),
+                    ),
+                  ...visibleTurns.map(renderSessionTurn),
+                ),
                 Predicate.isNotNull(model.error) &&
                   h.p.attr("role", "alert").class("error-banner").children(model.error),
                 h.form
