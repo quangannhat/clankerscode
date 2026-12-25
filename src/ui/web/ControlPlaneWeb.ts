@@ -34,6 +34,9 @@ import {
   DelegateTask,
   DispatchWorkTask,
   ImportJiraIssues,
+  LinkJiraProject,
+  SyncJiraCopies,
+  UnlinkJiraProject,
   freshJiraKeys,
   importedJiraKeys,
   type JiraImportNote,
@@ -48,7 +51,12 @@ import {
   type ToolTraceStatus,
 } from "../ControlPlaneLogic.ts";
 import { JiraProjectKey } from "../../rpc/jira.ts";
-import { jiraFilterToJql } from "../jiraFilter.ts";
+import {
+  JiraAnyStatus,
+  jiraFilterToJql,
+  JiraNotDone,
+  tickedStatuses,
+} from "../../rpc/jiraFilter.ts";
 import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 
 const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
@@ -724,6 +732,160 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         ),
       );
 
+    const clock = (ms: number) =>
+      new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    /** The chosen project's own statuses as chips; "Not done" or "Any" until they load. */
+    const renderJiraStatuses = (panel: typeof JiraImportOpen.Type) => {
+      const statuses = panel.statuses;
+      if (statuses._tag !== "Loaded" || statuses.statuses.length === 0) {
+        return h.div.class("jira-field").children(
+          renderJiraChoice(
+            "Status",
+            "jira-status",
+            panel.filter.status._tag === "Any" ? "Any" : "NotDone",
+            [
+              ["NotDone", "Not done"],
+              ["Any", "Any"],
+            ],
+            (tag) =>
+              ControlPlaneMessage.PickedJiraStatus({
+                status: tag === "Any" ? JiraAnyStatus.make({}) : JiraNotDone.make({}),
+              }),
+          ),
+          statuses._tag === "Loading" &&
+            h.span.class("jira-note").children(`Loading ${statuses.jiraProject} statuses…`),
+          statuses._tag === "Failed" &&
+            h.span.class("jira-note").children(`Couldn't load statuses: ${statuses.message}`),
+        );
+      }
+      const ticked = tickedStatuses(panel.filter.status, statuses.statuses);
+      return h.fieldset.class("jira-choice jira-statuses").children(
+        h.legend.class("field-label").children(`Status in ${statuses.jiraProject}`),
+        h.div.class("jira-status-chips").children(
+          ...statuses.statuses.map((status) => {
+            const on = ticked.includes(status.name);
+            return h.label
+              .key(status.name)
+              .class(
+                ["jira-status-chip", `jira-cat-${status.category}`, on && "jira-status-on"]
+                  .filter(Predicate.isString)
+                  .join(" "),
+              )
+              .children(
+                h.input
+                  .attr("type", "checkbox")
+                  .class("visually-hidden")
+                  .checked(on)
+                  .on("change", () => ControlPlaneMessage.ToggledJiraStatus({ name: status.name })),
+                status.name,
+              );
+          }),
+          h.button
+            .attr("type", "button")
+            .class("btn-link")
+            .disabled(panel.filter.status._tag === "NotDone")
+            .on("click", ControlPlaneMessage.PickedJiraStatus({ status: JiraNotDone.make({}) }))
+            .children("Not done"),
+          h.button
+            .attr("type", "button")
+            .class("btn-link")
+            .disabled(panel.filter.status._tag === "Any")
+            .on("click", ControlPlaneMessage.PickedJiraStatus({ status: JiraAnyStatus.make({}) }))
+            .children("All"),
+        ),
+      );
+    };
+
+    /** Whether the chosen project is kept synced here, and the buttons to change that. */
+    const renderJiraSyncLine = (panel: typeof JiraImportOpen.Type) => {
+      const chosen = panel.filter.project;
+      if (Predicate.isNull(chosen) || panel.links._tag === "Loading") return null;
+      const link =
+        panel.links._tag === "Loaded"
+          ? panel.links.overview.links.find((l) => l.jiraProject === chosen)
+          : undefined;
+      const syncing = h.isRunning(SyncJiraCopies);
+      const button = (label: string, message: ControlPlaneMessage, busy = false) =>
+        h.button
+          .attr("type", "button")
+          .class("btn-link")
+          .disabled(busy)
+          .on("click", message)
+          .children(label);
+      const unlink = button(
+        "Unlink",
+        ControlPlaneMessage.UnlinkedJiraProject({ jiraProject: chosen }),
+        h.isRunning(UnlinkJiraProject),
+      );
+      const line = (text: string, ...actions: ReadonlyArray<ReturnType<typeof button>>) =>
+        h.p
+          .attr("aria-label", "Sync")
+          .class("jira-sync")
+          .children(h.span.children(text), ...actions);
+      if (Predicate.isUndefined(link)) {
+        return line(
+          `Searching Jira live. Keep ${chosen} synced on this machine for instant search.`,
+          button(
+            `Keep ${chosen} synced`,
+            ControlPlaneMessage.LinkedJiraProject({ jiraProject: chosen }),
+            h.isRunning(LinkJiraProject),
+          ),
+        );
+      }
+      const refresh = (label: string) =>
+        button(syncing ? "Syncing…" : label, ControlPlaneMessage.RefreshedJiraCopies(), syncing);
+      return Match.value(link.copy).pipe(
+        Match.tagsExhaustive({
+          Waiting: () => line(`${chosen} will be copied here for instant search.`, unlink),
+          Copying: () =>
+            line(
+              `Copying ${chosen} for instant search. The first sync takes about 30s; searching Jira live meanwhile.`,
+              unlink,
+            ),
+          CopyFailed: ({ message }) =>
+            line(`Couldn't copy ${chosen}: ${message}`, refresh("Retry"), unlink),
+          Ready: ({ syncedAt, issueCount, refreshing, lastError }) =>
+            line(
+              [
+                refreshing ? `Syncing ${chosen}…` : `${chosen} synced ${clock(syncedAt)}`,
+                `${issueCount} items`,
+                Predicate.isNull(lastError) ? null : `last sync failed: ${lastError}`,
+              ]
+                .filter(Predicate.isNotNull)
+                .join(" · "),
+              refresh("Refresh"),
+              unlink,
+            ),
+        }),
+      );
+    };
+
+    /** Jira projects the repository mentions that aren't synced yet. */
+    const renderJiraSuggestions = (panel: typeof JiraImportOpen.Type) => {
+      if (panel.links._tag !== "Loaded") return null;
+      const { suggestions } = panel.links.overview;
+      if (suggestions.length === 0) return null;
+      return h.p
+        .attr("aria-label", "Suggested Jira projects")
+        .class("jira-suggest")
+        .children(
+          h.span.children("Commits here also mention"),
+          ...suggestions.map((suggestion) =>
+            h.button
+              .key(suggestion.jiraProject)
+              .attr("type", "button")
+              .class("btn-link")
+              .disabled(h.isRunning(LinkJiraProject))
+              .on(
+                "click",
+                ControlPlaneMessage.LinkedJiraProject({ jiraProject: suggestion.jiraProject }),
+              )
+              .children(`Keep ${suggestion.jiraProject} synced (${suggestion.mentions}×)`),
+          ),
+        );
+    };
+
     const renderJiraProjectPicker = (panel: typeof JiraImportOpen.Type) => {
       const projects = model.jiraProjects;
       const list = projects._tag === "Loaded" ? projects.list : { recent: [], all: [] };
@@ -759,6 +921,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           ),
         projects._tag === "Failed" &&
           h.p.class("jira-note").children(`Couldn't list projects: ${projects.message}`),
+        renderJiraSyncLine(panel),
       );
     };
 
@@ -787,6 +950,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .class("jira-note")
                   .children("Nothing matches. Try Anyone or Any status, or fewer words.")
               : h.div.class("jira-results").children(
+                  h.p.class("jira-source").children(
+                    Match.value(result.source).pipe(
+                      Match.tagsExhaustive({
+                        Local: ({ syncedAt }) => `From your copy, synced ${clock(syncedAt)}`,
+                        Live: () => "Live from Jira",
+                      }),
+                    ),
+                  ),
                   h.ul
                     .attr("aria-label", "Jira work items")
                     .class("jira-list")
@@ -970,17 +1141,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     ],
                     (assignee) => ControlPlaneMessage.PickedJiraAssignee({ assignee }),
                   ),
-                  renderJiraChoice(
-                    "Status",
-                    "jira-status",
-                    panel.filter.status,
-                    [
-                      ["open", "Not done"],
-                      ["done", "Done"],
-                      ["any", "Any"],
-                    ],
-                    (status) => ControlPlaneMessage.PickedJiraStatus({ status }),
-                  ),
+                  renderJiraStatuses(panel),
                   h.div.class("jira-field jira-field-grow").children(
                     h.label.class("field-label").attr("for", "jira-text").children("Find"),
                     h.div.class("jira-search-row").children(
@@ -1017,6 +1178,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       ),
                   ),
                 ),
+              renderJiraSuggestions(panel),
               h.div
                 .class("jira-body")
                 .children(

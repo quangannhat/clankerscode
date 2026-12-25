@@ -2,15 +2,15 @@ import { Effect, Layer } from "effect";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { UserActor } from "../orchestrator/schema.ts";
 import { DirectoryBrowser } from "../server/DirectoryBrowser.ts";
-import { JiraCli } from "../server/JiraCli.ts";
 import { importJiraIssues } from "../server/JiraImport.ts";
+import { JiraMirror } from "../server/JiraMirror.ts";
 import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
 
 export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
   Effect.gen(function* () {
     const orch = yield* Orchestrator;
     const directories = yield* DirectoryBrowser;
-    const jira = yield* JiraCli;
+    const jira = yield* JiraMirror;
     // RPC callers are the human control plane; bots act through the MCP endpoint instead.
     const user = UserActor.make({});
     return OrchestratorRpcs.of({
@@ -27,15 +27,21 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       CancelTask: ({ taskId }) => orch.cancelTask(taskId),
       ResolveApproval: ({ approvalId, decision }) => orch.resolveApproval(approvalId, decision),
       BrowseDirectory: ({ path }) => directories.list(path),
-      SearchJira: ({ jql }) => jira.search(jql),
+      SearchJira: ({ query }) => jira.find(query),
       ListJiraProjects: () => jira.projects(),
-      GetJiraIssue: ({ key }) => jira.view(key),
+      GetJiraIssue: ({ key }) => jira.get(key),
+      JiraStatuses: ({ jiraProject }) => jira.statuses(jiraProject),
+      JiraLinks: ({ projectId }) => jira.overview(projectId),
+      LinkJiraProject: ({ projectId, jiraProject }) => jira.link(projectId, jiraProject),
+      UnlinkJiraProject: ({ projectId, jiraProject }) => jira.unlink(projectId, jiraProject),
+      SyncJira: ({ projectId }) => jira.sync(projectId),
+      JiraCopyChanged: () => jira.copyChanged,
       ImportJiraIssues: (input) =>
         importJiraIssues(input).pipe(
           Effect.provideService(Orchestrator, orch),
-          Effect.provideService(JiraCli, jira),
+          Effect.provideService(JiraMirror, jira),
         ),
       Events: () => orch.events,
     });
   }),
-).pipe(Layer.provide(Layer.mergeAll(DirectoryBrowser.layer, JiraCli.layer)));
+).pipe(Layer.provide(DirectoryBrowser.layer));

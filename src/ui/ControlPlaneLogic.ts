@@ -34,18 +34,25 @@ import {
   JiraImportResult,
   JiraIssueDetail,
   JiraKey,
+  JiraLinkInput,
+  JiraLinkOverview,
   JiraProjectKey,
   JiraProjectList,
   JiraSearchResult,
+  JiraStatus,
 } from "../rpc/jira.ts";
 import {
   defaultJiraFilter,
   JiraAssigneeFilter,
   JiraFilter,
-  jiraFilterToJql,
+  JiraNotDone,
+  JiraQuery,
+  JiraQueryByFilter,
+  JiraQueryByJql,
   JiraStatusFilter,
-} from "./jiraFilter.ts";
-import { OrchestratorClient } from "./OrchestratorClient.ts";
+  toggleStatus,
+} from "../rpc/jiraFilter.ts";
+import { type ClientError, OrchestratorClient } from "./OrchestratorClient.ts";
 
 export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
 export type SidebarTab = typeof SidebarTab.Type;
@@ -165,7 +172,11 @@ export type JiraPreview = typeof JiraPreview.Type;
 /** `Idle` only while the dialog waits for the project list to pick a default project. */
 export const JiraResultsIdle = Schema.TaggedStruct("Idle", {});
 export const JiraResultsSearching = Schema.TaggedStruct("Searching", {});
-export const JiraResultsListed = Schema.TaggedStruct("Listed", { result: JiraSearchResult });
+export const JiraResultsListed = Schema.TaggedStruct("Listed", {
+  result: JiraSearchResult,
+  /** The search that found these, so a refresh repeats it rather than a half-typed draft. */
+  query: JiraQuery,
+});
 export const JiraResultsFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
 export const JiraResults = Schema.Union([
   JiraResultsIdle,
@@ -183,6 +194,32 @@ export const JiraImportSkippedNote = Schema.TaggedStruct("Skipped", {
 export const JiraImportNote = Schema.Union([JiraImportFailedNote, JiraImportSkippedNote]);
 export type JiraImportNote = typeof JiraImportNote.Type;
 
+/** Which Jira projects the dialog's project keeps synced locally. */
+export const JiraLinksLoading = Schema.TaggedStruct("Loading", {});
+export const JiraLinksLoaded = Schema.TaggedStruct("Loaded", { overview: JiraLinkOverview });
+export const JiraLinksFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
+export const JiraLinksState = Schema.Union([JiraLinksLoading, JiraLinksLoaded, JiraLinksFailed]);
+export type JiraLinksState = typeof JiraLinksState.Type;
+
+/** The chosen Jira project's own statuses, for the Status filter. */
+export const JiraStatusesNone = Schema.TaggedStruct("None", {});
+export const JiraStatusesLoading = Schema.TaggedStruct("Loading", { jiraProject: JiraProjectKey });
+export const JiraStatusesLoaded = Schema.TaggedStruct("Loaded", {
+  jiraProject: JiraProjectKey,
+  statuses: Schema.Array(JiraStatus),
+});
+export const JiraStatusesFailed = Schema.TaggedStruct("Failed", {
+  jiraProject: JiraProjectKey,
+  message: Schema.String,
+});
+export const JiraStatusesState = Schema.Union([
+  JiraStatusesNone,
+  JiraStatusesLoading,
+  JiraStatusesLoaded,
+  JiraStatusesFailed,
+]);
+export type JiraStatusesState = typeof JiraStatusesState.Type;
+
 /** The "Find Jira work" dialog, opened from a project's Tasks tab. */
 export const JiraImportClosed = Schema.TaggedStruct("Closed", {});
 export const JiraImportOpen = Schema.TaggedStruct("Open", {
@@ -196,13 +233,70 @@ export const JiraImportOpen = Schema.TaggedStruct("Open", {
   selected: Schema.Array(JiraKey),
   /** Why the last import added nothing; the panel stays open so you can act on it. */
   note: Schema.NullOr(JiraImportNote),
+  links: JiraLinksState,
+  statuses: JiraStatusesState,
 });
 export const JiraImportState = Schema.Union([JiraImportClosed, JiraImportOpen]);
 export type JiraImportState = typeof JiraImportState.Type;
 
-/** The JQL the dialog searches with right now. `customJql` is never blank. */
-export const jiraSearchJql = (panel: typeof JiraImportOpen.Type): string =>
-  panel.customJql?.trim() ?? jiraFilterToJql(panel.filter);
+/** What the dialog searches for right now. `customJql` is never blank. */
+export const jiraQuery = (panel: typeof JiraImportOpen.Type): JiraQuery =>
+  Predicate.isNull(panel.customJql)
+    ? JiraQueryByFilter.make({ filter: panel.filter })
+    : JiraQueryByJql.make({ jql: panel.customJql.trim() });
+
+/** Jira projects the dialog's project keeps synced; none until the links load. */
+export const linkedJiraProjects = (
+  panel: typeof JiraImportOpen.Type,
+): ReadonlyArray<JiraProjectKey> =>
+  panel.links._tag === "Loaded" ? panel.links.overview.links.map((l) => l.jiraProject) : [];
+
+/**
+ * The project a fresh dialog starts in: one this project keeps synced (the one
+ * you used last if it's among them), else the one you used last, else the one
+ * you looked at last in Jira. Undefined while that still needs loading.
+ */
+const startingJiraProject = (
+  panel: typeof JiraImportOpen.Type,
+  remembered: JiraFilter | null,
+  projects: JiraProjectsState,
+): JiraProjectKey | null | undefined => {
+  if (panel.links._tag === "Loading") return undefined;
+  const linked = linkedJiraProjects(panel);
+  const last = remembered?.project ?? null;
+  const [firstLinked] = linked;
+  if (Predicate.isNotUndefined(firstLinked)) {
+    return Predicate.isNotNull(last) && linked.includes(last) ? last : firstLinked;
+  }
+  if (Predicate.isNotNull(remembered)) return last;
+  return Match.value(projects).pipe(
+    Match.tagsExhaustive({
+      NotLoaded: () => undefined,
+      Loading: () => undefined,
+      Loaded: ({ list }) => list.recent[0]?.key ?? null,
+      Failed: () => null,
+    }),
+  );
+};
+
+/** The first search, once the dialog knows which project to start in. */
+const startJiraSearch = (
+  panel: typeof JiraImportOpen.Type,
+  remembered: JiraFilter | null,
+  projects: JiraProjectsState,
+) => {
+  if (panel.results._tag !== "Idle") return { next: panel, search: false };
+  const project = startingJiraProject(panel, remembered, projects);
+  if (Predicate.isUndefined(project)) return { next: panel, search: false };
+  // Statuses picked in another project don't exist in this one.
+  const status = project === panel.filter.project ? panel.filter.status : JiraNotDone.make({});
+  const next = JiraImportOpen.make({
+    ...panel,
+    filter: { ...panel.filter, project, status },
+    results: JiraResultsSearching.make({}),
+  });
+  return { next, search: true };
+};
 
 /** Listed items this project has no task for yet: the ones worth picking. */
 export const freshJiraKeys = (
@@ -215,8 +309,35 @@ export const freshJiraKeys = (
 };
 
 /**
- * A filter change: search right away, unless the dialog still waits for the
- * project list, which will search with this filter once the project is known.
+ * What follows a change to the dialog: the search, if one is due, and loading
+ * the statuses of a Jira project the dialog hasn't loaded them for.
+ */
+const jiraFollowUps = (panel: typeof JiraImportOpen.Type, search: boolean) => {
+  const current = panel.statuses;
+  const toLoad = Option.filter(
+    Option.fromNullishOr(panel.filter.project),
+    (project) => current._tag === "None" || current.jiraProject !== project,
+  );
+  const statuses: JiraStatusesState = Predicate.isNull(panel.filter.project)
+    ? JiraStatusesNone.make({})
+    : Option.match(toLoad, {
+        onNone: () => current,
+        onSome: (jiraProject) => JiraStatusesLoading.make({ jiraProject }),
+      });
+  return {
+    panel: JiraImportOpen.make({ ...panel, statuses }),
+    commands: [
+      ...(search ? [SearchJira.make({ query: jiraQuery(panel) })] : []),
+      ...Option.toArray(
+        Option.map(toLoad, (jiraProject) => LoadJiraStatuses.make({ jiraProject })),
+      ),
+    ],
+  };
+};
+
+/**
+ * A filter change: search right away, unless the dialog still waits to know
+ * which project to start in; it searches with this filter once it does.
  */
 const refilter = (panel: typeof JiraImportOpen.Type, filter: JiraFilter) => {
   const waiting = panel.results._tag === "Idle";
@@ -391,15 +512,25 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   PickedJiraProject: { project: Schema.NullOr(JiraProjectKey) },
   PickedJiraAssignee: { assignee: JiraAssigneeFilter },
   PickedJiraStatus: { status: JiraStatusFilter },
+  ToggledJiraStatus: { name: Schema.String },
+  LoadedJiraStatuses: { jiraProject: JiraProjectKey, statuses: Schema.Array(JiraStatus) },
+  JiraStatusesLoadFailed: { jiraProject: JiraProjectKey, message: Schema.String },
   ChangedJiraText: { text: Schema.String },
   ChangedJiraJql: { jql: Schema.String },
   SearchedJira: {},
   LoadedJiraProjects: { list: JiraProjectList },
+  LoadedJiraLinks: { overview: JiraLinkOverview },
+  JiraLinksLoadFailed: { projectId: ProjectId, message: Schema.String },
+  LinkedJiraProject: { jiraProject: JiraProjectKey },
+  UnlinkedJiraProject: { jiraProject: JiraProjectKey },
+  RefreshedJiraCopies: {},
+  /** A local copy finished syncing on the server. */
+  ChangedJiraCopy: { jiraProject: JiraProjectKey },
   JiraProjectsLoadFailed: { message: Schema.String },
   PreviewedJiraIssue: { key: JiraKey },
   LoadedJiraPreview: { issue: JiraIssueDetail },
   JiraPreviewLoadFailed: { key: JiraKey, message: Schema.String },
-  LoadedJiraIssues: { result: JiraSearchResult },
+  LoadedJiraIssues: { result: JiraSearchResult, query: JiraQuery },
   JiraSearchFailed: { message: Schema.String },
   ToggledJiraIssue: { key: JiraKey },
   ToggledAllJiraIssues: {},
@@ -520,7 +651,7 @@ export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui
 }
 
 export class SearchJira extends Command.Service<SearchJira>()("clankerscode/ui/SearchJira", {
-  args: { jql: Schema.String },
+  args: { query: JiraQuery },
   success: ControlPlaneMessage,
   // A newer search replaces one still running.
   mode: "switch",
@@ -529,10 +660,10 @@ export class SearchJira extends Command.Service<SearchJira>()("clankerscode/ui/S
     Effect.gen(function* () {
       const client = yield* OrchestratorClient;
       // Failures stay in the Jira panel rather than the global error banner.
-      return ({ jql }) =>
-        client.searchJira(jql).pipe(
+      return ({ query }) =>
+        client.searchJira(query).pipe(
           Effect.match({
-            onSuccess: (result) => ControlPlaneMessage.LoadedJiraIssues({ result }),
+            onSuccess: (result) => ControlPlaneMessage.LoadedJiraIssues({ result, query }),
             onFailure: (err) => ControlPlaneMessage.JiraSearchFailed({ message: err.message }),
           }),
         );
@@ -555,6 +686,82 @@ export class LoadJiraProjects extends Command.Service<LoadJiraProjects>()(
               ControlPlaneMessage.JiraProjectsLoadFailed({ message: err.message }),
           }),
         );
+    }),
+  );
+}
+
+export class LoadJiraStatuses extends Command.Service<LoadJiraStatuses>()(
+  "clankerscode/ui/LoadJiraStatuses",
+  { args: { jiraProject: JiraProjectKey }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ jiraProject }) =>
+        client.jiraStatuses(jiraProject).pipe(
+          Effect.match({
+            onSuccess: (statuses) =>
+              ControlPlaneMessage.LoadedJiraStatuses({ jiraProject, statuses }),
+            onFailure: (err) =>
+              ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject, message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
+const jiraLinksReply = (projectId: ProjectId) =>
+  Effect.match({
+    onSuccess: (overview: JiraLinkOverview) => ControlPlaneMessage.LoadedJiraLinks({ overview }),
+    onFailure: (err: ClientError) =>
+      ControlPlaneMessage.JiraLinksLoadFailed({ projectId, message: err.message }),
+  });
+
+export class LoadJiraLinks extends Command.Service<LoadJiraLinks>()(
+  "clankerscode/ui/LoadJiraLinks",
+  { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ projectId }) => client.jiraLinks(projectId).pipe(jiraLinksReply(projectId));
+    }),
+  );
+}
+
+export class LinkJiraProject extends Command.Service<LinkJiraProject>()(
+  "clankerscode/ui/LinkJiraProject",
+  { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) => client.linkJiraProject(input).pipe(jiraLinksReply(input.projectId));
+    }),
+  );
+}
+
+export class UnlinkJiraProject extends Command.Service<UnlinkJiraProject>()(
+  "clankerscode/ui/UnlinkJiraProject",
+  { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) => client.unlinkJiraProject(input).pipe(jiraLinksReply(input.projectId));
+    }),
+  );
+}
+
+/** Syncs the project's Jira copies now; finished syncs re-run the search via `ChangedJiraCopy`. */
+export class SyncJiraCopies extends Command.Service<SyncJiraCopies>()(
+  "clankerscode/ui/SyncJiraCopies",
+  { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ projectId }) => client.syncJira(projectId).pipe(jiraLinksReply(projectId));
     }),
   );
 }
@@ -689,6 +896,11 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   BrowseDirectory.layer,
   SearchJira.layer,
   LoadJiraProjects.layer,
+  LoadJiraLinks.layer,
+  LoadJiraStatuses.layer,
+  LinkJiraProject.layer,
+  UnlinkJiraProject.layer,
+  SyncJiraCopies.layer,
   PreviewJiraIssue.layer,
   ImportJiraIssues.layer,
   RegisterProject.layer,
@@ -777,6 +989,20 @@ const eventSub = Subscription.make(
   ),
 );
 
+const jiraCopiesSub = Subscription.make(
+  "jira-copies",
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return client.jiraCopyChanged.pipe(
+        Stream.map(({ jiraProject }) => ControlPlaneMessage.ChangedJiraCopy({ jiraProject })),
+        // Copies still work without the live feed; it only saves a click on Refresh.
+        Stream.catch(() => Stream.empty),
+      );
+    }),
+  ),
+);
+
 const decodeHarness = Schema.decodeUnknownOption(HarnessId);
 const decodeClaudeModel = Schema.decodeUnknownOption(ClaudeModel);
 const decodeGeminiModel = Schema.decodeUnknownOption(GeminiModel);
@@ -818,7 +1044,7 @@ export const ControlPlaneLogic = Component.define({
       delegateDraft: emptyDelegateDraft(),
       error: null,
     }).run(LoadSnapshot.make({})),
-  subscriptions: () => [eventSub],
+  subscriptions: () => [eventSub, jiraCopiesSub],
   update: {
     SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
     SelectedProject: ($, { projectId }) =>
@@ -1162,22 +1388,17 @@ export const ControlPlaneLogic = Component.define({
       if (current._tag === "Open" && current.projectId === projectId) return $.model;
       const projects = $.model.jiraProjects;
       const needsProjects = projects._tag === "NotLoaded" || projects._tag === "Failed";
-      // First use: wait for the project list so the search starts in your latest project.
-      const remembered = $.model.jiraFilter;
-      const filter =
-        remembered ??
-        defaultJiraFilter(
-          projects._tag === "Loaded" ? (projects.list.recent[0]?.key ?? null) : null,
-        );
-      const waitForProjects = Predicate.isNull(remembered) && projects._tag !== "Loaded";
+      // The search waits until the links say which Jira project to start in.
       const panel = JiraImportOpen.make({
         projectId,
-        filter,
+        filter: $.model.jiraFilter ?? defaultJiraFilter(null),
         customJql: null,
-        results: waitForProjects ? JiraResultsIdle.make({}) : JiraResultsSearching.make({}),
+        results: JiraResultsIdle.make({}),
         preview: JiraPreviewNone.make({}),
         selected: [],
         note: null,
+        links: JiraLinksLoading.make({}),
+        statuses: JiraStatusesNone.make({}),
       });
       const opened = $.evolve({
         jiraImport: panel,
@@ -1185,11 +1406,8 @@ export const ControlPlaneLogic = Component.define({
         newWorkTaskForm: closedNewWorkTaskForm(),
         sidebarTab: "tasks",
         error: null,
-      });
-      const searched = waitForProjects
-        ? opened
-        : opened.run(SearchJira.make({ jql: jiraSearchJql(panel) }));
-      return needsProjects ? searched.run(LoadJiraProjects.make({})) : searched;
+      }).run(LoadJiraLinks.make({ projectId }));
+      return needsProjects ? opened.run(LoadJiraProjects.make({})) : opened;
     },
     ClosedJiraImport: ($, { outsidePress }) => {
       const panel = $.model.jiraImport;
@@ -1197,56 +1415,163 @@ export const ControlPlaneLogic = Component.define({
       return $.evolve({ jiraImport: closedJiraImport() });
     },
     LoadedJiraProjects: ($, { list }) => {
-      const loaded = $.evolve({ jiraProjects: JiraProjectsLoaded.make({ list }) });
+      const jiraProjects = JiraProjectsLoaded.make({ list });
       const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.results._tag !== "Idle") return loaded;
-      const next = JiraImportOpen.make({
-        ...panel,
-        filter: { ...panel.filter, project: list.recent[0]?.key ?? null },
-        results: JiraResultsSearching.make({}),
-      });
-      return $.evolve({ jiraProjects: JiraProjectsLoaded.make({ list }), jiraImport: next }).run(
-        SearchJira.make({ jql: jiraSearchJql(next) }),
-      );
+      if (panel._tag !== "Open") return $.evolve({ jiraProjects });
+      const { next, search } = startJiraSearch(panel, $.model.jiraFilter, jiraProjects);
+      const step = jiraFollowUps(next, search);
+      return $.evolve({ jiraProjects, jiraImport: step.panel }).run(...step.commands);
     },
     JiraProjectsLoadFailed: ($, { message }) => {
-      const failed = JiraProjectsFailed.make({ message });
+      const jiraProjects = JiraProjectsFailed.make({ message });
       const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.evolve({ jiraProjects });
       // No project list: search everywhere rather than not at all.
-      if (panel._tag !== "Open" || panel.results._tag !== "Idle") {
-        return $.evolve({ jiraProjects: failed });
+      const { next, search } = startJiraSearch(panel, $.model.jiraFilter, jiraProjects);
+      const step = jiraFollowUps(next, search);
+      return $.evolve({ jiraProjects, jiraImport: step.panel }).run(...step.commands);
+    },
+    LoadedJiraLinks: ($, { overview }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.projectId !== overview.projectId) return $.model;
+      const withLinks = JiraImportOpen.make({
+        ...panel,
+        links: JiraLinksLoaded.make({ overview }),
+      });
+      const { next, search } = startJiraSearch(withLinks, $.model.jiraFilter, $.model.jiraProjects);
+      const step = jiraFollowUps(next, search);
+      return $.evolve({ jiraImport: step.panel }).run(...step.commands);
+    },
+    JiraLinksLoadFailed: ($, { projectId, message }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.projectId !== projectId) return $.model;
+      // A link change that failed keeps the links already shown.
+      if (panel.links._tag === "Loaded") {
+        return $.evolve({ error: `Couldn't update Jira links: ${message}` });
       }
-      const next = JiraImportOpen.make({ ...panel, results: JiraResultsSearching.make({}) });
-      return $.evolve({ jiraProjects: failed, jiraImport: next }).run(
-        SearchJira.make({ jql: jiraSearchJql(next) }),
+      // Links are a speed-up: without them, search Jira directly.
+      const withFailure = JiraImportOpen.make({
+        ...panel,
+        links: JiraLinksFailed.make({ message }),
+      });
+      const { next, search } = startJiraSearch(
+        withFailure,
+        $.model.jiraFilter,
+        $.model.jiraProjects,
+      );
+      const step = jiraFollowUps(next, search);
+      return $.evolve({ jiraImport: step.panel }).run(...step.commands);
+    },
+    LinkedJiraProject: ($, { jiraProject }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      return $.run(LinkJiraProject.make({ input: { projectId: panel.projectId, jiraProject } }));
+    },
+    UnlinkedJiraProject: ($, { jiraProject }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      return $.run(UnlinkJiraProject.make({ input: { projectId: panel.projectId, jiraProject } }));
+    },
+    RefreshedJiraCopies: ($) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open") return $.model;
+      return $.run(SyncJiraCopies.make({ projectId: panel.projectId }));
+    },
+    ChangedJiraCopy: ($, { jiraProject }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || !linkedJiraProjects(panel).includes(jiraProject)) {
+        return $.model;
+      }
+      // Showing that project: refresh its statuses, and quietly repeat the search
+      // that's listed, keeping picks and preview.
+      const shown = panel.filter.project === jiraProject;
+      const listed = panel.results;
+      const searchAgain =
+        listed._tag === "Listed" &&
+        listed.query._tag === "Filter" &&
+        listed.query.filter.project === jiraProject
+          ? [SearchJira.make({ query: listed.query })]
+          : [];
+      return $.run(
+        LoadJiraLinks.make({ projectId: panel.projectId }),
+        ...(shown ? [LoadJiraStatuses.make({ jiraProject })] : []),
+        ...searchAgain,
       );
     },
     PickedJiraProject: ($, { project }) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
-      const { next, search } = refilter(panel, { ...panel.filter, project });
-      if (!search) return $.evolve({ jiraImport: next });
-      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
-        SearchJira.make({ jql: jiraSearchJql(next) }),
-      );
+      // Another project has other statuses: go back to "not done".
+      const status = project === panel.filter.project ? panel.filter.status : JiraNotDone.make({});
+      const { next, search } = refilter(panel, { ...panel.filter, project, status });
+      const step = jiraFollowUps(next, search);
+      return $.evolve({
+        jiraImport: step.panel,
+        jiraFilter: search ? next.filter : $.model.jiraFilter,
+      }).run(...step.commands);
     },
     PickedJiraAssignee: ($, { assignee }) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
       const { next, search } = refilter(panel, { ...panel.filter, assignee });
-      if (!search) return $.evolve({ jiraImport: next });
-      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
-        SearchJira.make({ jql: jiraSearchJql(next) }),
-      );
+      const step = jiraFollowUps(next, search);
+      return $.evolve({
+        jiraImport: step.panel,
+        jiraFilter: search ? next.filter : $.model.jiraFilter,
+      }).run(...step.commands);
     },
     PickedJiraStatus: ($, { status }) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
       const { next, search } = refilter(panel, { ...panel.filter, status });
-      if (!search) return $.evolve({ jiraImport: next });
-      return $.evolve({ jiraImport: next, jiraFilter: next.filter }).run(
-        SearchJira.make({ jql: jiraSearchJql(next) }),
-      );
+      const step = jiraFollowUps(next, search);
+      return $.evolve({
+        jiraImport: step.panel,
+        jiraFilter: search ? next.filter : $.model.jiraFilter,
+      }).run(...step.commands);
+    },
+    ToggledJiraStatus: ($, { name }) => {
+      const panel = $.model.jiraImport;
+      if (panel._tag !== "Open" || panel.statuses._tag !== "Loaded") return $.model;
+      const status = toggleStatus(panel.filter.status, panel.statuses.statuses, name);
+      const { next, search } = refilter(panel, { ...panel.filter, status });
+      const step = jiraFollowUps(next, search);
+      return $.evolve({
+        jiraImport: step.panel,
+        jiraFilter: search ? next.filter : $.model.jiraFilter,
+      }).run(...step.commands);
+    },
+    LoadedJiraStatuses: ($, { jiraProject, statuses }) => {
+      const panel = $.model.jiraImport;
+      if (
+        panel._tag !== "Open" ||
+        panel.statuses._tag === "None" ||
+        panel.statuses.jiraProject !== jiraProject
+      ) {
+        return $.model;
+      }
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          statuses: JiraStatusesLoaded.make({ jiraProject, statuses }),
+        }),
+      });
+    },
+    JiraStatusesLoadFailed: ($, { jiraProject, message }) => {
+      const panel = $.model.jiraImport;
+      if (
+        panel._tag !== "Open" ||
+        panel.statuses._tag === "None" ||
+        panel.statuses.jiraProject !== jiraProject
+      ) {
+        return $.model;
+      }
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          statuses: JiraStatusesFailed.make({ jiraProject, message }),
+        }),
+      });
     },
     ChangedJiraText: ($, { text }) => {
       const panel = $.model.jiraImport;
@@ -1281,18 +1606,23 @@ export const ControlPlaneLogic = Component.define({
       return $.evolve({
         jiraImport: next,
         jiraFilter: Predicate.isNull(panel.customJql) ? panel.filter : $.model.jiraFilter,
-      }).run(SearchJira.make({ jql: jiraSearchJql(next) }));
+      }).run(SearchJira.make({ query: jiraQuery(next) }));
     },
-    LoadedJiraIssues: ($, { result }) => {
+    LoadedJiraIssues: ($, { result, query }) => {
       const panel = $.model.jiraImport;
-      // Only the search the dialog is waiting on may land; it may have closed meanwhile.
-      if (panel._tag !== "Open" || panel.results._tag !== "Searching") return $.model;
+      // The dialog may have closed meanwhile. A listing may be refreshed quietly after a
+      // sync; searches replace each other, so whatever lands is the latest.
+      if (panel._tag !== "Open" || panel.results._tag === "Idle") return $.model;
       return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, results: JiraResultsListed.make({ result }) }),
+        jiraImport: JiraImportOpen.make({
+          ...panel,
+          results: JiraResultsListed.make({ result, query }),
+        }),
       });
     },
     JiraSearchFailed: ($, { message }) => {
       const panel = $.model.jiraImport;
+      // A quiet refresh that failed keeps what's listed.
       if (panel._tag !== "Open" || panel.results._tag !== "Searching") return $.model;
       return $.evolve({
         jiraImport: JiraImportOpen.make({ ...panel, results: JiraResultsFailed.make({ message }) }),

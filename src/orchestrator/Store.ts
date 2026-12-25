@@ -63,6 +63,38 @@ const Migrations = SqliteMigrator.layer({
         updated_at INTEGER NOT NULL
       )`;
     }),
+    // A local copy of the Jira projects linked to clankerscode projects (see JiraMirror).
+    "0002_jira_copy": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE jira_links (
+        project_id TEXT NOT NULL,
+        jira_project TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('linked', 'dismissed')),
+        PRIMARY KEY (project_id, jira_project)
+      )`;
+      yield* sql`CREATE TABLE jira_issues (
+        key TEXT PRIMARY KEY,
+        jira_project TEXT NOT NULL,
+        data TEXT NOT NULL,
+        status TEXT NOT NULL,
+        status_category TEXT NOT NULL,
+        assignee_id TEXT,
+        search_text TEXT NOT NULL,
+        rank INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE INDEX jira_issues_by_project ON jira_issues (jira_project, rank DESC)`;
+      yield* sql`CREATE TABLE jira_sync (
+        jira_project TEXT PRIMARY KEY,
+        synced_at INTEGER NOT NULL,
+        full_synced_at INTEGER NOT NULL,
+        issue_count INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE TABLE jira_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+    }),
   }),
 });
 
@@ -82,6 +114,17 @@ const ensureParentDirectory = (filename: string) =>
       const path = yield* Path.Path;
       yield* fs.makeDirectory(path.dirname(filename), { recursive: true });
     }),
+  );
+
+/**
+ * The app's SQLite database (a file, or `":memory:"`), migrated on open. Build it
+ * once and share it: every service that persists reads the same `SqlClient`.
+ * Needs a `FileSystem` and `Path` (e.g. `NodeServices.layer`) to create the folder.
+ */
+export const sqliteDatabase = (filename: string) =>
+  Layer.mergeAll(Migrations, SqlitePragmas).pipe(
+    Layer.provideMerge(SqliteClient.layer({ filename })),
+    Layer.provide(ensureParentDirectory(filename)),
   );
 
 const extractMaxNumber = (ids: ReadonlyArray<string>, prefix: string): number => {
@@ -233,9 +276,5 @@ export class OrchestratorStore extends Context.Service<
    * Needs a `FileSystem` and `Path` (e.g. `NodeServices.layer`) to create the folder.
    */
   static readonly layerSqlite = (filename: string) =>
-    OrchestratorStore.layerSql.pipe(
-      Layer.provide(Layer.mergeAll(Migrations, SqlitePragmas)),
-      Layer.provide(SqliteClient.layer({ filename })),
-      Layer.provide(ensureParentDirectory(filename)),
-    );
+    OrchestratorStore.layerSql.pipe(Layer.provide(sqliteDatabase(filename)));
 }

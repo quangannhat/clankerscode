@@ -30,6 +30,21 @@ export const JiraProjectList = Schema.Struct({
 });
 export type JiraProjectList = typeof JiraProjectList.Type;
 
+/** Jira's grouping of statuses: to do, in progress, done. Sites don't always use it well. */
+export const JiraStatusCategory = Schema.Literals(["new", "indeterminate", "done", "unknown"]);
+export type JiraStatusCategory = typeof JiraStatusCategory.Type;
+
+/** A status a Jira project's work items use. */
+export const JiraStatus = Schema.Struct({ name: Schema.String, category: JiraStatusCategory });
+export type JiraStatus = typeof JiraStatus.Type;
+
+/**
+ * Finished work, by Jira's category or by the name "Done": some sites keep
+ * "Done" in the in-progress category.
+ */
+export const isDoneStatus = (status: JiraStatus): boolean =>
+  status.category === "done" || status.name.trim().toLowerCase() === "done";
+
 /**
  * Browser-safe contract for pulling Jira work items into a project. The server
  * talks to Jira through the Atlassian CLI (`acli`) the user is signed in to.
@@ -39,6 +54,7 @@ export const JiraIssue = Schema.Struct({
   summary: Schema.String,
   /** Jira's own status name, shown as-is; imported tasks always start as `todo`. */
   status: Schema.String,
+  statusCategory: JiraStatusCategory,
   issueType: Schema.String,
   /** Display name; null when nobody has it yet. */
   assignee: Schema.NullOr(Schema.String),
@@ -55,11 +71,22 @@ export const JiraIssueDetail = Schema.Struct({
 });
 export type JiraIssueDetail = typeof JiraIssueDetail.Type;
 
+/** Where a result came from: this machine's copy of a linked project, or Jira itself. */
+export const JiraFromCopy = Schema.TaggedStruct("Local", {
+  /** Epoch milliseconds of the copy's last sync. */
+  syncedAt: Schema.Number,
+});
+export const JiraFromJira = Schema.TaggedStruct("Live", {});
+export const JiraResultSource = Schema.Union([JiraFromCopy, JiraFromJira]);
+export type JiraResultSource = typeof JiraResultSource.Type;
+
 export const JiraSearchResult = Schema.Struct({
+  /** The JQL the search stands for, shown so you can tweak it. */
   jql: Schema.String,
   issues: Schema.Array(JiraIssue),
   /** The search hit the result limit, so there may be more. */
   truncated: Schema.Boolean,
+  source: JiraResultSource,
 });
 export type JiraSearchResult = typeof JiraSearchResult.Type;
 
@@ -76,6 +103,57 @@ export const JiraImportResult = Schema.Struct({
   alreadyImported: Schema.Array(JiraKey),
 });
 export type JiraImportResult = typeof JiraImportResult.Type;
+
+/**
+ * The local copy of one Jira project's work items. Only projects linked to a
+ * clankerscode project are copied.
+ */
+export const JiraCopyWaiting = Schema.TaggedStruct("Waiting", {});
+/** The first copy is being made; searches go to Jira until it lands. */
+export const JiraCopying = Schema.TaggedStruct("Copying", {});
+export const JiraCopyFailed = Schema.TaggedStruct("CopyFailed", { message: Schema.String });
+export const JiraCopyReady = Schema.TaggedStruct("Ready", {
+  /** Epoch milliseconds. */
+  syncedAt: Schema.Number,
+  issueCount: Schema.Number,
+  /** A sync is running now. */
+  refreshing: Schema.Boolean,
+  /** Why the latest sync failed; the copy from `syncedAt` is still used. */
+  lastError: Schema.NullOr(Schema.String),
+});
+export const JiraCopyState = Schema.Union([
+  JiraCopyWaiting,
+  JiraCopying,
+  JiraCopyFailed,
+  JiraCopyReady,
+]);
+export type JiraCopyState = typeof JiraCopyState.Type;
+
+export const JiraLink = Schema.Struct({ jiraProject: JiraProjectKey, copy: JiraCopyState });
+export type JiraLink = typeof JiraLink.Type;
+
+/** A Jira project the repository's commits and branches mention. */
+export const JiraSuggestion = Schema.Struct({
+  jiraProject: JiraProjectKey,
+  mentions: Schema.Number,
+});
+export type JiraSuggestion = typeof JiraSuggestion.Type;
+
+/** Which Jira projects a clankerscode project keeps synced, and which it might. */
+export const JiraLinkOverview = Schema.Struct({
+  projectId: ProjectId,
+  links: Schema.Array(JiraLink),
+  /** Not linked and never unlinked here, most mentioned first. */
+  suggestions: Schema.Array(JiraSuggestion),
+});
+export type JiraLinkOverview = typeof JiraLinkOverview.Type;
+
+export const JiraLinkInput = Schema.Struct({ projectId: ProjectId, jiraProject: JiraProjectKey });
+export type JiraLinkInput = typeof JiraLinkInput.Type;
+
+/** A copy finished syncing, or failed to: screens showing it should look again. */
+export const JiraCopyChanged = Schema.Struct({ jiraProject: JiraProjectKey });
+export type JiraCopyChanged = typeof JiraCopyChanged.Type;
 
 /** `acli` is missing, signed out, or rejected the request (bad JQL, unknown key). */
 export class JiraUnavailable extends Schema.TaggedError<JiraUnavailable>()("JiraUnavailable", {

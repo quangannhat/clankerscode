@@ -5,9 +5,10 @@ import { NonBlankString } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
-import { type JiraIssueDetail, JiraKey, JiraUnavailable } from "../rpc/jira.ts";
-import { JiraCli } from "./JiraCli.ts";
+import { type JiraIssueDetail, JiraKey } from "../rpc/jira.ts";
+import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
 import { importJiraIssues } from "./JiraImport.ts";
+import { JiraMirror } from "./JiraMirror.ts";
 
 const key = Schema.decodeUnknownSync(JiraKey);
 const text = Schema.decodeUnknownSync(NonBlankString);
@@ -21,6 +22,7 @@ const issues: ReadonlyMap<string, JiraIssueDetail> = new Map([
       key: key("ABC-1"),
       summary: "Fix the flux capacitor",
       status: "In Progress",
+      statusCategory: "indeterminate",
       issueType: "Bug",
       assignee: null,
       url: text("https://acme.atlassian.net/browse/ABC-1"),
@@ -33,6 +35,7 @@ const issues: ReadonlyMap<string, JiraIssueDetail> = new Map([
       key: key("ABC-2"),
       summary: "  ",
       status: "To Do",
+      statusCategory: "new",
       issueType: "Task",
       assignee: "Ana",
       url: null,
@@ -41,40 +44,23 @@ const issues: ReadonlyMap<string, JiraIssueDetail> = new Map([
   ],
 ]);
 
-const viewed: Array<string> = [];
-const fakeJira = Layer.succeed(
-  JiraCli,
-  JiraCli.of({
-    search: () => Effect.die("not used"),
-    projects: () => Effect.die("not used"),
-    view: (k) => {
-      viewed.push(k);
-      const issue = issues.get(k);
-      return issue === undefined
-        ? Effect.fail(new JiraUnavailable({ message: `${k} does not exist` }))
-        : Effect.succeed(issue);
-    },
-  }),
+const jira = makeFakeJiraState({ issues: new Map(issues) });
+const viewed = () =>
+  jira.calls.filter((call) => call.startsWith("view ")).map((call) => call.slice(5));
+
+const OrchestratorLive = Orchestrator.layer.pipe(
+  Layer.provide(OrchestratorStore.layerMemory),
+  Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
 );
 
-const run = <A, E>(body: Effect.Effect<A, E, Orchestrator | JiraCli>) =>
+const run = <A, E>(body: Effect.Effect<A, E, Orchestrator | JiraMirror>) =>
   Effect.runPromise(
-    body.pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
-          ),
-          fakeJira,
-        ),
-      ),
-    ),
+    body.pipe(Effect.provide(fakeJiraMirror(jira).pipe(Layer.provideMerge(OrchestratorLive)))),
   );
 
 describe("importJiraIssues", () => {
   it("creates todo tasks linked to Jira, once per key per project", async () => {
-    viewed.length = 0;
+    jira.calls.length = 0;
     const outcome = await run(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
@@ -113,7 +99,7 @@ describe("importJiraIssues", () => {
     // another project is its own list
     expect(outcome.elsewhere.imported.map((t) => t.projectId)).toEqual(["p2"]);
     // already-imported keys are not even fetched
-    expect(viewed).toEqual(["ABC-1", "ABC-2", "ABC-1"]);
+    expect(viewed()).toEqual(["ABC-1", "ABC-2", "ABC-1"]);
   });
 
   it("only accepts real Jira keys, so nothing flag-like reaches acli", () => {

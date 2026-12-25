@@ -22,12 +22,15 @@ import {
   ControlPlaneMessage,
   DelegateTask,
   ImportJiraIssues,
+  LoadJiraLinks,
   LoadJiraProjects,
+  LoadJiraStatuses,
   LoadSnapshot,
   PreviewJiraIssue,
   RegisterBot,
   ResolveApproval,
   SearchJira,
+  UnlinkJiraProject,
 } from "../ControlPlaneLogic.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
 
@@ -246,6 +249,27 @@ describe("ControlPlaneWeb", () => {
         );
         s.expect(HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" })).toExist();
         s.resolve(
+          LoadJiraLinks,
+          ControlPlaneMessage.LoadedJiraLinks({
+            overview: {
+              projectId: mainProject.id,
+              links: [
+                {
+                  jiraProject: projectKey("ABC"),
+                  copy: {
+                    _tag: "Ready",
+                    syncedAt: 0,
+                    issueCount: 12,
+                    refreshing: false,
+                    lastError: null,
+                  },
+                },
+              ],
+              suggestions: [{ jiraProject: projectKey("XYZ"), mentions: 4 }],
+            },
+          }),
+        );
+        s.resolve(
           LoadJiraProjects,
           ControlPlaneMessage.LoadedJiraProjects({
             list: {
@@ -263,8 +287,28 @@ describe("ControlPlaneWeb", () => {
         expect(HtmlLocator.checked(s.get(HtmlLocator.role("radio", { name: "Nobody" })))).toBe(
           true,
         );
-        expect(HtmlLocator.checked(s.get(HtmlLocator.role("radio", { name: "Not done" })))).toBe(
+        // The synced copy and what else the repository mentions
+        const sync = textWithin(s.get(HtmlLocator.role("paragraph", { name: "Sync" })));
+        expect(sync).toMatch(/ABC synced .* · 12 items/);
+        s.expect(HtmlLocator.role("button", { name: "Refresh" })).toExist();
+        s.expect(HtmlLocator.role("button", { name: "Keep XYZ synced (4×)" })).toExist();
+        // The project's own statuses, unfinished ones ticked
+        s.resolve(
+          LoadJiraStatuses,
+          ControlPlaneMessage.LoadedJiraStatuses({
+            jiraProject: projectKey("ABC"),
+            statuses: [
+              { name: "To Do", category: "new" },
+              { name: "In Review", category: "indeterminate" },
+              { name: "Done", category: "done" },
+            ],
+          }),
+        );
+        expect(HtmlLocator.checked(s.get(HtmlLocator.role("checkbox", { name: "To Do" })))).toBe(
           true,
+        );
+        expect(HtmlLocator.checked(s.get(HtmlLocator.role("checkbox", { name: "Done" })))).toBe(
+          false,
         );
         s.resolve(
           SearchJira,
@@ -276,6 +320,7 @@ describe("ControlPlaneWeb", () => {
                   key: key("ABC-1"),
                   summary: "Already here",
                   status: "To Do",
+                  statusCategory: "new",
                   issueType: "Task",
                   assignee: null,
                   url: null,
@@ -284,14 +329,25 @@ describe("ControlPlaneWeb", () => {
                   key: key("ABC-2"),
                   summary: "Fresh work",
                   status: "To Do",
+                  statusCategory: "new",
                   issueType: "Bug",
                   assignee: null,
                   url: null,
                 },
               ],
               truncated: false,
+              source: { _tag: "Local", syncedAt: 0 },
             },
+            query: { _tag: "Jql", jql: "x" },
           }),
+        );
+        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Results" })))).toContain(
+          "From your copy, synced",
+        );
+        s.click(HtmlLocator.role("button", { name: "Unlink" })).expectExact(UnlinkJiraProject);
+        s.resolve(
+          UnlinkJiraProject,
+          ControlPlaneMessage.JiraLinksLoadFailed({ projectId: mainProject.id, message: "x" }),
         );
 
         // Already a task here: listed, but nothing to pick
@@ -307,6 +363,7 @@ describe("ControlPlaneWeb", () => {
               key: key("ABC-2"),
               summary: "Fresh work",
               status: "To Do",
+              statusCategory: "new",
               issueType: "Bug",
               assignee: null,
               url: text("https://acme.atlassian.net/browse/ABC-2"),
@@ -328,7 +385,9 @@ describe("ControlPlaneWeb", () => {
         s.click(HtmlLocator.role("checkbox", { name: "Pick ABC-2" }));
         s.expect(HtmlLocator.role("button", { name: "Unpick ABC-2" })).toExist();
 
-        // A filter click searches again
+        // A filter click searches again, statuses too
+        s.click(HtmlLocator.role("checkbox", { name: "Done" })).expectExact(SearchJira);
+        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "offline" }));
         s.click(HtmlLocator.role("radio", { name: "Me" })).expectExact(SearchJira);
         s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "offline" }));
 

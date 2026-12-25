@@ -1,13 +1,16 @@
-import { Context, Effect, Layer, Option, Ref, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { NonBlankString } from "../harness/schema.ts";
 import {
   type JiraIssue,
+  JiraFromJira,
   type JiraIssueDetail,
   JiraKey,
   type JiraProject,
   JiraProjectKey,
   type JiraProjectList,
+  type JiraStatus,
+  JiraStatusCategory,
   type JiraSearchResult,
   JiraUnavailable,
 } from "../rpc/jira.ts";
@@ -16,15 +19,42 @@ import { adfToText } from "./adf.ts";
 /** Enough to pick from; narrow the JQL to see the rest. */
 export const JIRA_SEARCH_LIMIT = 50;
 const ACLI_TIMEOUT = "45 seconds";
+/** Copying a whole project pages through hundreds of items (~30s for 600). */
+const ACLI_COPY_TIMEOUT = "4 minutes";
+const ISSUE_FIELDS = "key,summary,status,issuetype,assignee";
+const DETAIL_FIELDS = `${ISSUE_FIELDS},description`;
+
+/** A work item as copied locally: its detail plus who has it, for "mine". */
+export interface JiraCopiedIssue {
+  readonly detail: JiraIssueDetail;
+  /** Jira account id; null when nobody has it. */
+  readonly assigneeId: string | null;
+}
 
 /** The slice of acli's `--json` output we read; everything else is ignored. */
 const AcliIssue = Schema.Struct({
   key: JiraKey,
   fields: Schema.Struct({
     summary: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    status: Schema.optionalKey(Schema.NullOr(Schema.Struct({ name: Schema.String }))),
+    status: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          name: Schema.String,
+          statusCategory: Schema.optionalKey(
+            Schema.NullOr(Schema.Struct({ key: Schema.optionalKey(Schema.String) })),
+          ),
+        }),
+      ),
+    ),
     issuetype: Schema.optionalKey(Schema.NullOr(Schema.Struct({ name: Schema.String }))),
-    assignee: Schema.optionalKey(Schema.NullOr(Schema.Struct({ displayName: Schema.String }))),
+    assignee: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          displayName: Schema.String,
+          accountId: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    ),
     description: Schema.optionalKey(Schema.Unknown),
   }),
 });
@@ -64,10 +94,38 @@ export const parseSite = (statusText: string): Option.Option<string> => {
   return Option.fromNullishOr(match?.[1]);
 };
 
+const decodeCategory = Schema.decodeUnknownOption(JiraStatusCategory);
+const categoryOf = (raw: AcliIssue): JiraStatusCategory =>
+  Option.getOrElse(
+    decodeCategory(raw.fields.status?.statusCategory?.key),
+    (): JiraStatusCategory => "unknown",
+  );
+
+const CATEGORY_ORDER: ReadonlyArray<JiraStatusCategory> = [
+  "new",
+  "indeterminate",
+  "done",
+  "unknown",
+];
+
+/** A project's statuses in workflow order (to do, in progress, done), busiest first within each. */
+export const orderStatuses = (
+  counted: ReadonlyArray<{ readonly status: JiraStatus; readonly count: number }>,
+): ReadonlyArray<JiraStatus> =>
+  [...counted]
+    .sort(
+      (a, b) =>
+        CATEGORY_ORDER.indexOf(a.status.category) - CATEGORY_ORDER.indexOf(b.status.category) ||
+        b.count - a.count ||
+        a.status.name.localeCompare(b.status.name),
+    )
+    .map((entry) => entry.status);
+
 const toIssue = (raw: AcliIssue, site: Option.Option<string>): JiraIssue => ({
   key: raw.key,
   summary: raw.fields.summary ?? "",
   status: raw.fields.status?.name ?? "",
+  statusCategory: categoryOf(raw),
   issueType: raw.fields.issuetype?.name ?? "",
   assignee: raw.fields.assignee?.displayName ?? null,
   url: Option.getOrNull(
@@ -82,6 +140,16 @@ export class JiraCli extends Context.Service<
     readonly search: (jql: string) => Effect.Effect<JiraSearchResult, JiraUnavailable>;
     readonly view: (key: JiraKey) => Effect.Effect<JiraIssueDetail, JiraUnavailable>;
     readonly projects: () => Effect.Effect<JiraProjectList, JiraUnavailable>;
+    /** Every match with its description, however many pages that takes. */
+    readonly searchAll: (
+      jql: string,
+    ) => Effect.Effect<ReadonlyArray<JiraCopiedIssue>, JiraUnavailable>;
+    /** Statuses the project's recently updated work items use. */
+    readonly statuses: (
+      jiraProject: JiraProjectKey,
+    ) => Effect.Effect<ReadonlyArray<JiraStatus>, JiraUnavailable>;
+    /** The signed-in user's account id; none when no work item is assigned to them. */
+    readonly myAccountId: () => Effect.Effect<Option.Option<string>, JiraUnavailable>;
   }
 >()("clankerscode/server/JiraCli") {
   static readonly layer = Layer.effect(
@@ -98,7 +166,10 @@ export class JiraCli extends Context.Service<
         });
 
       /** Runs `acli <args>` and returns stdout; a non-zero exit carries acli's own message. */
-      const acli = (args: ReadonlyArray<string>) =>
+      const acli = (
+        args: ReadonlyArray<string>,
+        timeout: typeof ACLI_TIMEOUT | typeof ACLI_COPY_TIMEOUT = ACLI_TIMEOUT,
+      ) =>
         Effect.gen(function* () {
           const [stdout, stderr, exitCode] = yield* Effect.scoped(
             Effect.gen(function* () {
@@ -122,10 +193,12 @@ export class JiraCli extends Context.Service<
           return stdout;
         }).pipe(
           Effect.timeoutOrElse({
-            duration: ACLI_TIMEOUT,
+            duration: timeout,
             orElse: () =>
               Effect.fail(
-                new JiraUnavailable({ message: `acli took longer than ${ACLI_TIMEOUT}` }),
+                new JiraUnavailable({
+                  message: `acli took longer than ${timeout}`,
+                }),
               ),
           }),
         );
@@ -157,7 +230,7 @@ export class JiraCli extends Context.Service<
                 "--jql",
                 jql,
                 "--fields",
-                "key,summary,status,issuetype,assignee",
+                ISSUE_FIELDS,
                 "--limit",
                 String(JIRA_SEARCH_LIMIT + 1),
                 "--json",
@@ -173,22 +246,12 @@ export class JiraCli extends Context.Service<
             jql,
             issues: raw.slice(0, JIRA_SEARCH_LIMIT).map((issue) => toIssue(issue, host)),
             truncated: raw.length > JIRA_SEARCH_LIMIT,
+            source: JiraFromJira.make({}),
           };
         }),
         view: Effect.fn("JiraCli.view")(function* (key: JiraKey) {
           const [stdout, host] = yield* Effect.all(
-            [
-              acli([
-                "jira",
-                "workitem",
-                "view",
-                key,
-                "--fields",
-                "key,summary,status,issuetype,assignee,description",
-                "--json",
-              ]),
-              site,
-            ],
+            [acli(["jira", "workitem", "view", key, "--fields", DETAIL_FIELDS, "--json"]), site],
             { concurrency: "unbounded" },
           );
           const raw = yield* decodeView(stdout).pipe(
@@ -213,6 +276,82 @@ export class JiraCli extends Context.Service<
               Effect.mapError(unreadable("projects")),
             );
           return { recent: yield* read(recent), all: [...(yield* read(all))].sort(byName) };
+        }),
+        searchAll: Effect.fn("JiraCli.searchAll")(function* (jql: string) {
+          const [stdout, host] = yield* Effect.all(
+            [
+              acli(
+                [
+                  "jira",
+                  "workitem",
+                  "search",
+                  "--jql",
+                  jql,
+                  "--fields",
+                  DETAIL_FIELDS,
+                  "--paginate",
+                  "--json",
+                ],
+                ACLI_COPY_TIMEOUT,
+              ),
+              site,
+            ],
+            { concurrency: "unbounded" },
+          );
+          const raw = yield* decodeSearch(stdout).pipe(
+            Effect.mapError(unreadable("search results")),
+          );
+          return raw.map((issue) => ({
+            detail: { ...toIssue(issue, host), description: adfToText(issue.fields.description) },
+            assigneeId: issue.fields.assignee?.accountId ?? null,
+          }));
+        }),
+        statuses: Effect.fn("JiraCli.statuses")(function* (jiraProject: JiraProjectKey) {
+          // acli has no "list statuses"; a sample of recent work shows the ones in use.
+          const stdout = yield* acli([
+            "jira",
+            "workitem",
+            "search",
+            "--jql",
+            `project = "${jiraProject}" AND updated >= -180d ORDER BY updated DESC`,
+            "--fields",
+            "key,status",
+            "--limit",
+            "100",
+            "--json",
+          ]);
+          const raw = yield* decodeSearch(stdout).pipe(
+            Effect.mapError(unreadable("search results")),
+          );
+          const counts = new Map<string, { status: JiraStatus; count: number }>();
+          for (const issue of raw) {
+            const name = issue.fields.status?.name;
+            if (Predicate.isUndefined(name)) continue;
+            const entry = counts.get(name) ?? {
+              status: { name, category: categoryOf(issue) },
+              count: 0,
+            };
+            counts.set(name, { ...entry, count: entry.count + 1 });
+          }
+          return orderStatuses([...counts.values()]);
+        }),
+        myAccountId: Effect.fn("JiraCli.myAccountId")(function* () {
+          const stdout = yield* acli([
+            "jira",
+            "workitem",
+            "search",
+            "--jql",
+            "assignee = currentUser() ORDER BY updated DESC",
+            "--fields",
+            "key,assignee",
+            "--limit",
+            "1",
+            "--json",
+          ]);
+          const raw = yield* decodeSearch(stdout).pipe(
+            Effect.mapError(unreadable("search results")),
+          );
+          return Option.fromNullishOr(raw[0]?.fields.assignee?.accountId);
         }),
       });
     }),

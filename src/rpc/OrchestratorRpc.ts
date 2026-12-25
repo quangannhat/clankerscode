@@ -10,6 +10,7 @@ import {
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
+  ProjectId,
   TaskId,
   TaskRecord,
   WorkTask,
@@ -20,10 +21,16 @@ import {
   JiraImportResult,
   JiraIssueDetail,
   JiraKey,
+  JiraLinkInput,
+  JiraLinkOverview,
+  JiraProjectKey,
   JiraProjectList,
   JiraSearchResult,
+  JiraStatus,
+  JiraCopyChanged,
   JiraUnavailable,
 } from "./jira.ts";
+import { JiraQuery } from "./jiraFilter.ts";
 
 /**
  * Browser-safe shared EffectRPC contract spanning all control-plane transports
@@ -84,7 +91,7 @@ export class OrchestratorRpcs extends RpcGroup.make(
     error: DirectoryUnreadable,
   }),
   Rpc.make("SearchJira", {
-    payload: { jql: Schema.String },
+    payload: { query: JiraQuery },
     success: JiraSearchResult,
     error: JiraUnavailable,
   }),
@@ -96,6 +103,31 @@ export class OrchestratorRpcs extends RpcGroup.make(
     payload: { key: JiraKey },
     success: JiraIssueDetail,
     error: JiraUnavailable,
+  }),
+  Rpc.make("JiraStatuses", {
+    payload: { jiraProject: JiraProjectKey },
+    success: Schema.Array(JiraStatus),
+    error: JiraUnavailable,
+  }),
+  Rpc.make("JiraLinks", {
+    payload: { projectId: ProjectId },
+    success: JiraLinkOverview,
+  }),
+  Rpc.make("LinkJiraProject", {
+    payload: JiraLinkInput,
+    success: JiraLinkOverview,
+  }),
+  Rpc.make("UnlinkJiraProject", {
+    payload: JiraLinkInput,
+    success: JiraLinkOverview,
+  }),
+  Rpc.make("SyncJira", {
+    payload: { projectId: ProjectId },
+    success: JiraLinkOverview,
+  }),
+  Rpc.make("JiraCopyChanged", {
+    success: JiraCopyChanged,
+    stream: true,
   }),
   Rpc.make("ImportJiraIssues", {
     payload: ImportJiraIssuesInput,

@@ -12,7 +12,14 @@ import {
 } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
-import { JiraKey, JiraProjectKey } from "../rpc/jira.ts";
+import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
+import {
+  defaultJiraFilter,
+  type JiraFilter,
+  type JiraQuery,
+  JiraQueryByFilter,
+} from "../rpc/jiraFilter.ts";
+import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
 import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 import {
   ApprovalId,
@@ -41,7 +48,11 @@ import {
   CreateWorkTask,
   DelegateTask,
   ImportJiraIssues,
+  LinkJiraProject,
+  LoadJiraLinks,
   LoadJiraProjects,
+  LoadJiraStatuses,
+  SyncJiraCopies,
   LoadSnapshot,
   PreviewJiraIssue,
   SearchJira,
@@ -103,7 +114,7 @@ describe("ControlPlaneLogic", () => {
           }),
         );
         expect(s.model.selectedBotId).toBe(claudeBot.id);
-        expect(s.subscriptions).toEqual(["orchestrator-events"]);
+        expect(s.subscriptions).toEqual(["orchestrator-events", "jira-copies"]);
 
         // Blank prompt is ignored
         s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "   " })).send(
@@ -434,6 +445,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
     });
 
     const rpcServerLayer = OrchestratorRpcHandlersLayer.pipe(
+      Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -622,10 +634,18 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           }),
         );
         s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id }))
-          .expectExact(LoadJiraProjects)
-          .keepPending(LoadJiraProjects);
+          .expectExact(LoadJiraLinks, LoadJiraProjects)
+          .keepPending(LoadJiraProjects)
+          .resolve(
+            LoadJiraLinks,
+            ControlPlaneMessage.LoadedJiraLinks({
+              overview: { projectId: mainProject.id, links: [], suggestions: [] },
+            }),
+          )
+          // Nothing linked or remembered: the project list decides where to start
+          .expectExact(LoadJiraProjects);
         // No search yet, and nothing remembered with a guessed project
-        s.send(ControlPlaneMessage.PickedJiraStatus({ status: "any" }));
+        s.send(ControlPlaneMessage.PickedJiraStatus({ status: { _tag: "Any" } }));
         expect(s.pending.map((p) => p.command)).toHaveLength(1);
         expect(s.model.jiraFilter).toBeNull();
         // Clearing hand-written JQL goes back to the filters
@@ -637,7 +657,10 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.JiraProjectsLoadFailed({ message: "old acli" }),
         ).expectExact(SearchJira);
         expect(s.pending[0]?.command.args).toEqual({
-          jql: "assignee is EMPTY ORDER BY updated DESC",
+          query: {
+            _tag: "Filter",
+            filter: { project: null, assignee: "unassigned", status: { _tag: "Any" }, text: "" },
+          },
         });
         s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "x" }));
         expect(s.model.jiraProjects).toEqual({ _tag: "Failed", message: "old acli" });
@@ -673,34 +696,122 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           key: decodeKey(key),
           summary: `Work ${key}`,
           status: "To Do",
+          statusCategory: "new" as const,
           issueType: "Bug",
           assignee: null,
           url: null,
         });
-        const listed = (jql: string, keys: ReadonlyArray<string>) =>
+        const abcFilter = JiraQueryByFilter.make({
+          filter: defaultJiraFilter(Schema.decodeUnknownSync(JiraProjectKey)("ABC")),
+        });
+        const listed = (jql: string, keys: ReadonlyArray<string>, query: JiraQuery = abcFilter) =>
           ControlPlaneMessage.LoadedJiraIssues({
-            result: { jql, issues: keys.map(issue), truncated: false },
+            result: { jql, issues: keys.map(issue), truncated: false, source: { _tag: "Live" } },
+            query,
           });
         const panel = () => s.model.jiraImport;
         const projectKey = Schema.decodeUnknownSync(JiraProjectKey);
         const abc = { key: projectKey("ABC"), name: "Alphabet" };
         const xyz = { key: projectKey("XYZ"), name: "Last letters" };
 
-        // First open: the project list loads, then the search starts in your latest project,
-        // looking for open work nobody has taken yet
+        const byFilter = (filter: Partial<JiraFilter>) => ({
+          query: {
+            _tag: "Filter",
+            filter: { ...defaultJiraFilter(abc.key), ...filter },
+          },
+        });
+        const statuses = [
+          { name: "To Do", category: "new" as const },
+          { name: "In Progress", category: "indeterminate" as const },
+          { name: "Done", category: "done" as const },
+        ];
+
+        const abcOverview: JiraLinkOverview = {
+          projectId: mainProject.id,
+          links: [
+            {
+              jiraProject: abc.key,
+              copy: {
+                _tag: "Ready",
+                syncedAt: 1,
+                issueCount: 3,
+                refreshing: false,
+                lastError: null,
+              },
+            },
+          ],
+          suggestions: [{ jiraProject: xyz.key, mentions: 4 }],
+        };
+
+        // First open: the links and the project list load; the search starts in the
+        // Jira project this project keeps synced, over the one you looked at last
         s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id })).expectExact(
+          LoadJiraLinks,
           LoadJiraProjects,
         );
         expect(panel()).toMatchObject({ _tag: "Open", results: { _tag: "Idle" } });
         s.resolve(
           LoadJiraProjects,
-          ControlPlaneMessage.LoadedJiraProjects({ list: { recent: [abc], all: [abc, xyz] } }),
-        ).expectExact(SearchJira);
-        const firstJql =
-          'project = "ABC" AND assignee is EMPTY AND status != Done ORDER BY updated DESC';
-        expect(s.pending[0]?.command.args).toEqual({ jql: firstJql });
-        s.resolve(SearchJira, listed(firstJql, ["ABC-1", "ABC-2", "ABC-3"]));
+          ControlPlaneMessage.LoadedJiraProjects({ list: { recent: [xyz], all: [abc, xyz] } }),
+        ).expectExact(LoadJiraLinks);
+        s.resolve(
+          LoadJiraLinks,
+          ControlPlaneMessage.LoadedJiraLinks({
+            overview: abcOverview,
+          }),
+        ).expectExact(SearchJira, LoadJiraStatuses);
+        // open work nobody has taken yet
+        expect(s.pending.map((p) => p.command.args)).toEqual([
+          byFilter({}),
+          { jiraProject: "ABC" },
+        ]);
+        s.resolve(SearchJira, listed("first", ["ABC-1", "ABC-2", "ABC-3"])).resolve(
+          LoadJiraStatuses,
+          ControlPlaneMessage.LoadedJiraStatuses({ jiraProject: abc.key, statuses }),
+        );
+        expect(panel()).toMatchObject({
+          results: { _tag: "Listed" },
+          statuses: { _tag: "Loaded", jiraProject: "ABC" },
+        });
+
+        // A finished sync of that project repeats the listed search quietly (not words
+        // still being typed) and refreshes the sync line
+        s.send(ControlPlaneMessage.ChangedJiraCopy({ jiraProject: xyz.key })).expectNone();
+        s.send(ControlPlaneMessage.ChangedJiraText({ text: "half-ty" }));
+        s.send(ControlPlaneMessage.ChangedJiraCopy({ jiraProject: abc.key })).expectExact(
+          LoadJiraLinks,
+          LoadJiraStatuses,
+          SearchJira,
+        );
         expect(panel()).toMatchObject({ results: { _tag: "Listed" } });
+        expect(s.pending[2]?.command.args).toEqual(byFilter({}));
+        s.resolve(SearchJira, listed("again", ["ABC-1", "ABC-2", "ABC-3"]))
+          .resolve(
+            LoadJiraStatuses,
+            ControlPlaneMessage.LoadedJiraStatuses({ jiraProject: abc.key, statuses }),
+          )
+          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
+        expect(panel()).toMatchObject({ results: { _tag: "Listed" } });
+        s.send(ControlPlaneMessage.ChangedJiraText({ text: "" }));
+
+        // Refresh, keep synced and unlink go to the server
+        s.send(ControlPlaneMessage.RefreshedJiraCopies()).expectExact(
+          SyncJiraCopies.make({ projectId: mainProject.id }),
+        );
+        s.resolve(SyncJiraCopies, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
+        s.send(ControlPlaneMessage.LinkedJiraProject({ jiraProject: xyz.key })).expectExact(
+          LinkJiraProject.make({ input: { projectId: mainProject.id, jiraProject: xyz.key } }),
+        );
+        s.resolve(LinkJiraProject, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
+
+        // The project's own statuses: unticking one names the rest
+        s.send(ControlPlaneMessage.ToggledJiraStatus({ name: "In Progress" })).expectExact(
+          SearchJira,
+        );
+        expect(s.pending[0]?.command.args).toEqual(
+          byFilter({ status: { _tag: "Named", names: ["To Do"] } }),
+        );
+        s.resolve(SearchJira, listed("named", ["ABC-1", "ABC-2", "ABC-3"]));
 
         // Already-imported items can't be picked; "pick all listed" takes only new ones
         s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("ABC-1") }));
@@ -731,9 +842,9 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         s.send(ControlPlaneMessage.PickedJiraAssignee({ assignee: "mine" })).expectExact(
           SearchJira,
         );
-        expect(s.pending[0]?.command.args).toEqual({
-          jql: 'project = "ABC" AND assignee = currentUser() AND status != Done ORDER BY updated DESC',
-        });
+        expect(s.pending[0]?.command.args).toEqual(
+          byFilter({ assignee: "mine", status: { _tag: "Named", names: ["To Do"] } }),
+        );
         s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "not logged in" }));
         expect(panel()).toMatchObject({ results: { _tag: "Failed", message: "not logged in" } });
         expect(s.model.error).toBeNull();
@@ -743,9 +854,11 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           .resolve(SearchJira, listed("x", ["XYZ-1"]))
           .send(ControlPlaneMessage.SearchedJira())
           .expectExact(SearchJira);
-        expect(s.pending[0]?.command.args).toEqual({
-          jql: 'assignee = currentUser() AND status != Done AND text ~ "lock" ORDER BY updated DESC',
-        });
+        // another project has other statuses: back to "not done"
+        expect(s.pending[0]?.command.args).toEqual(
+          byFilter({ project: null, assignee: "mine", text: "lock" }),
+        );
+        expect(panel()).toMatchObject({ statuses: { _tag: "None" } });
         s.resolve(SearchJira, listed("y", ["XYZ-2"])).send(
           ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("XYZ-2") }),
         );
@@ -755,7 +868,9 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         s.send(ControlPlaneMessage.ChangedJiraJql({ jql: " labels = later " }))
           .send(ControlPlaneMessage.SearchedJira())
           .expectExact(SearchJira);
-        expect(s.pending[0]?.command.args).toEqual({ jql: "labels = later" });
+        expect(s.pending[0]?.command.args).toEqual({
+          query: { _tag: "Jql", jql: "labels = later" },
+        });
         s.resolve(SearchJira, listed("labels = later", []));
 
         // A stray outside click doesn't throw away picks
@@ -819,13 +934,20 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         expect(s.model.workTasks.map((t) => t.id)).toEqual(["wt-1", "wt-2"]);
         expect(s.model.drawer).toEqual({ _tag: "WorkTaskDetail", workTaskId: "wt-2" });
 
-        // Reopening: projects are known and the last filter comes back, so it searches at once
-        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id })).expectExact(
-          SearchJira,
+        // Reopening: projects are known and the last filter comes back once the links say
+        // nothing is synced
+        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id }))
+          .expectExact(LoadJiraLinks)
+          .resolve(
+            LoadJiraLinks,
+            ControlPlaneMessage.LoadedJiraLinks({
+              overview: { projectId: mainProject.id, links: [], suggestions: [] },
+            }),
+          )
+          .expectExact(SearchJira);
+        expect(s.pending[0]?.command.args).toEqual(
+          byFilter({ project: null, assignee: "mine", text: "lock" }),
         );
-        expect(s.pending[0]?.command.args).toEqual({
-          jql: 'assignee = currentUser() AND status != Done AND text ~ "lock" ORDER BY updated DESC',
-        });
         s.resolve(SearchJira, listed("z", []));
       }).pipe(Effect.scoped),
     );

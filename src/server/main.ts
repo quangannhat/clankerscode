@@ -8,7 +8,9 @@ import { NonBlankString } from "../harness/schema.ts";
 import { ORCHESTRATOR_MCP_PATH } from "../mcp/names.ts";
 import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
+import { OrchestratorStore, sqliteDatabase } from "../orchestrator/Store.ts";
+import { JiraCli } from "./JiraCli.ts";
+import { JiraMirror } from "./JiraMirror.ts";
 import { ApiRoutes } from "./routes.ts";
 
 const indexHtml = `<!doctype html>
@@ -167,6 +169,8 @@ const ServerLive = Layer.unwrap(
       localMcpUrl(hostname, port),
     ).pipe(Effect.orDie);
 
+    // One database for everything that persists.
+    const Database = sqliteDatabase(dbPath);
     const OrchestratorLive = Orchestrator.layer.pipe(
       Layer.tap((ctx) =>
         Effect.gen(function* () {
@@ -174,12 +178,15 @@ const ServerLive = Layer.unwrap(
           yield* Effect.logInfo(`sqlite: ${dbPath} · bots' MCP endpoint: ${mcpUrl}`);
         }).pipe(Effect.provide(ctx)),
       ),
-      Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+      Layer.provide(OrchestratorStore.layerSql.pipe(Layer.provide(Database))),
       Layer.provide(RoutingAdapterLayer),
       Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
     );
 
+    const JiraLive = JiraMirror.layer.pipe(Layer.provide(JiraCli.layer), Layer.provide(Database));
+
     return HttpRouter.serve(Layer.mergeAll(ApiRoutes, WebUiRoutes)).pipe(
+      Layer.provide(JiraLive),
       Layer.provide(OrchestratorLive),
       Layer.provide(
         NodeHttpServer.layer(createServer, {

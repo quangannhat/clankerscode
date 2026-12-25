@@ -8,6 +8,7 @@ import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { BotConfig, ProjectConfig } from "../orchestrator/schema.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
+import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
 import { OrchestratorRpcHandlersLayer } from "./OrchestratorRpcHandlers.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
@@ -42,6 +43,7 @@ describe("OrchestratorRpcs", () => {
     });
 
     const serverLayer = OrchestratorRpcHandlersLayer.pipe(
+      Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),

@@ -11,6 +11,7 @@ import {
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
+  type ProjectId,
   TaskId,
   TaskRecord,
   WorkTask,
@@ -21,9 +22,15 @@ import type {
   JiraImportResult,
   JiraIssueDetail,
   JiraKey,
+  JiraLinkInput,
+  JiraLinkOverview,
+  JiraProjectKey,
   JiraProjectList,
   JiraSearchResult,
+  JiraStatus,
+  JiraCopyChanged,
 } from "../rpc/jira.ts";
+import type { JiraQuery } from "../rpc/jiraFilter.ts";
 import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
 
 export class ClientError extends Schema.TaggedError<ClientError>()("ClientError", {
@@ -64,7 +71,20 @@ export class OrchestratorClient extends Context.Service<
       decision: ApprovalDecision,
     ) => Effect.Effect<void, ClientError>;
     readonly browseDirectory: (path: string | null) => Effect.Effect<DirectoryListing, ClientError>;
-    readonly searchJira: (jql: string) => Effect.Effect<JiraSearchResult, ClientError>;
+    readonly searchJira: (query: JiraQuery) => Effect.Effect<JiraSearchResult, ClientError>;
+    readonly jiraStatuses: (
+      jiraProject: JiraProjectKey,
+    ) => Effect.Effect<ReadonlyArray<JiraStatus>, ClientError>;
+    readonly jiraLinks: (projectId: ProjectId) => Effect.Effect<JiraLinkOverview, ClientError>;
+    readonly linkJiraProject: (
+      input: JiraLinkInput,
+    ) => Effect.Effect<JiraLinkOverview, ClientError>;
+    readonly unlinkJiraProject: (
+      input: JiraLinkInput,
+    ) => Effect.Effect<JiraLinkOverview, ClientError>;
+    readonly syncJira: (projectId: ProjectId) => Effect.Effect<JiraLinkOverview, ClientError>;
+    /** Each finished sync of a Jira copy; reconnects like `events`. */
+    readonly jiraCopyChanged: Stream.Stream<JiraCopyChanged, ClientError>;
     readonly listJiraProjects: () => Effect.Effect<JiraProjectList, ClientError>;
     readonly getJiraIssue: (key: JiraKey) => Effect.Effect<JiraIssueDetail, ClientError>;
     readonly importJiraIssues: (
@@ -90,7 +110,21 @@ export class OrchestratorClient extends Context.Service<
       resolveApproval: (approvalId, decision) =>
         rpc.ResolveApproval({ approvalId, decision }).pipe(Effect.mapError(toClientError)),
       browseDirectory: (path) => rpc.BrowseDirectory({ path }).pipe(Effect.mapError(toClientError)),
-      searchJira: (jql) => rpc.SearchJira({ jql }).pipe(Effect.mapError(toClientError)),
+      searchJira: (query) => rpc.SearchJira({ query }).pipe(Effect.mapError(toClientError)),
+      jiraStatuses: (jiraProject) =>
+        rpc.JiraStatuses({ jiraProject }).pipe(Effect.mapError(toClientError)),
+      jiraLinks: (projectId) => rpc.JiraLinks({ projectId }).pipe(Effect.mapError(toClientError)),
+      linkJiraProject: (input) => rpc.LinkJiraProject(input).pipe(Effect.mapError(toClientError)),
+      unlinkJiraProject: (input) =>
+        rpc.UnlinkJiraProject(input).pipe(Effect.mapError(toClientError)),
+      syncJira: (projectId) => rpc.SyncJira({ projectId }).pipe(Effect.mapError(toClientError)),
+      jiraCopyChanged: rpc
+        .JiraCopyChanged()
+        .pipe(
+          Stream.mapError(toClientError),
+          Stream.repeat(Schedule.spaced("2 seconds")),
+          Stream.retry(Schedule.spaced("2 seconds")),
+        ),
       listJiraProjects: () => rpc.ListJiraProjects().pipe(Effect.mapError(toClientError)),
       getJiraIssue: (key) => rpc.GetJiraIssue({ key }).pipe(Effect.mapError(toClientError)),
       importJiraIssues: (input) => rpc.ImportJiraIssues(input).pipe(Effect.mapError(toClientError)),
