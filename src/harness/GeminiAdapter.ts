@@ -16,6 +16,8 @@ import {
   ToolSucceeded,
   TurnCompleted,
   TurnFailed,
+  ContextUsage,
+  ContextUsageUpdated,
   type HarnessEvent,
   type McpServerSpec,
   type PermissionMode,
@@ -521,6 +523,19 @@ const mapSessionUpdate = Effect.fnUntraced(function* (
         ? ToolSucceeded.make({ toolCallId, detail })
         : ToolSucceeded.make({ toolCallId }),
     ];
+  }
+
+  if (kind === "usage_update") {
+    const used = update.used;
+    const size = update.size;
+    if (Predicate.isNumber(used) && Number.isFinite(used) && used >= 0) {
+      const usage =
+        Predicate.isNumber(size) && Number.isFinite(size) && size > 0
+          ? ContextUsage.make({ usedTokens: used, maxTokens: size })
+          : ContextUsage.make({ usedTokens: used });
+      return [ContextUsageUpdated.make({ usage })];
+    }
+    return [];
   }
 
   return [];

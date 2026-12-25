@@ -106,6 +106,17 @@ export const ToolFailed = Schema.TaggedStruct("ToolFailed", {
 });
 export type ToolFailed = typeof ToolFailed.Type;
 
+export const ContextUsage = Schema.Struct({
+  usedTokens: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  maxTokens: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
+});
+export type ContextUsage = typeof ContextUsage.Type;
+
+export const ContextUsageUpdated = Schema.TaggedStruct("ContextUsageUpdated", {
+  usage: ContextUsage,
+});
+export type ContextUsageUpdated = typeof ContextUsageUpdated.Type;
+
 export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
   sessionId: SessionId,
   costUsd: Schema.optionalKey(Schema.Finite),
@@ -118,6 +129,7 @@ export const HarnessEvent = Schema.Union([
   ToolStarted,
   ToolSucceeded,
   ToolFailed,
+  ContextUsageUpdated,
   TurnCompleted,
 ]);
 export type HarnessEvent = typeof HarnessEvent.Type;

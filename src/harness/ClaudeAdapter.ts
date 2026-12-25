@@ -8,6 +8,8 @@ import {
 import { Deferred, Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
+  ContextUsage,
+  ContextUsageUpdated,
   HarnessError,
   InvalidConfig,
   NonBlankString,
@@ -181,9 +183,41 @@ const extractToolResultText = (content: unknown): string => {
   return parts.join("\n");
 };
 
+const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000;
+
+const extractClaudeUsedTokens = (usage: unknown): number | undefined => {
+  if (!Predicate.isObject(usage)) return undefined;
+  const num = (v: unknown): number =>
+    Predicate.isNumber(v) && Number.isFinite(v) && v >= 0 ? v : 0;
+  const input =
+    num(usage.input_tokens) +
+    num(usage.cache_creation_input_tokens) +
+    num(usage.cache_read_input_tokens);
+  const output = num(usage.output_tokens);
+  const total = input + output;
+  return total > 0 ? total : undefined;
+};
+
+const extractClaudeContextWindow = (modelUsage: unknown): number => {
+  if (Predicate.isObject(modelUsage)) {
+    for (const entry of Object.values(modelUsage)) {
+      if (
+        Predicate.isObject(entry) &&
+        Predicate.isNumber(entry.contextWindow) &&
+        Number.isFinite(entry.contextWindow) &&
+        entry.contextWindow > 0
+      ) {
+        return entry.contextWindow;
+      }
+    }
+  }
+  return DEFAULT_CLAUDE_CONTEXT_WINDOW;
+};
+
 const mapSdkMessage = Effect.fnUntraced(function* (
   msg: SDKMessage,
   sessionRef: Ref.Ref<Option.Option<SessionId>>,
+  lastUsedTokensRef: Ref.Ref<Option.Option<number>>,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   if (msg.type === "system" && msg.subtype === "init") {
     const sessionId = yield* decodeSessionId(msg.session_id).pipe(
@@ -204,6 +238,20 @@ const mapSdkMessage = Effect.fnUntraced(function* (
 
   if (msg.type === "assistant") {
     const events: Array<HarnessEvent> = [];
+    if (Predicate.isNull(msg.parent_tool_use_id)) {
+      const usedTokens = extractClaudeUsedTokens(msg.message.usage);
+      if (Predicate.isNotUndefined(usedTokens)) {
+        yield* Ref.set(lastUsedTokensRef, Option.some(usedTokens));
+        events.push(
+          ContextUsageUpdated.make({
+            usage: ContextUsage.make({
+              usedTokens,
+              maxTokens: DEFAULT_CLAUDE_CONTEXT_WINDOW,
+            }),
+          }),
+        );
+      }
+    }
     for (const block of msg.message.content) {
       if (block.type === "tool_use") {
         const toolCallId = yield* decodeToolCallId(block.id).pipe(
@@ -268,11 +316,26 @@ const mapSdkMessage = Effect.fnUntraced(function* (
           ),
         );
 
-    return [
+    const events: Array<HarnessEvent> = [];
+    const lastUsed = yield* Ref.get(lastUsedTokensRef);
+    const usedTokens = Option.isSome(lastUsed)
+      ? lastUsed.value
+      : extractClaudeUsedTokens(msg.usage);
+    if (Predicate.isNotUndefined(usedTokens)) {
+      const maxTokens = extractClaudeContextWindow(msg.modelUsage);
+      events.push(
+        ContextUsageUpdated.make({
+          usage: ContextUsage.make({ usedTokens, maxTokens }),
+        }),
+      );
+    }
+
+    events.push(
       Number.isFinite(msg.total_cost_usd)
         ? TurnCompleted.make({ sessionId, costUsd: msg.total_cost_usd })
         : TurnCompleted.make({ sessionId }),
-    ];
+    );
+    return events;
   }
 
   return [];
@@ -299,6 +362,7 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
         const ctx = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(ctx);
         const sessionRef = yield* Ref.make(Option.none<SessionId>());
+        const lastUsedTokensRef = yield* Ref.make(Option.none<number>());
         const turnClosed = yield* Deferred.make<void>();
         const options = buildClaudeOptions(
           { ...request, target: claudeTarget },
@@ -328,7 +392,7 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
         return Stream.fromAsyncIterable(handle, (cause) =>
           toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
         ).pipe(
-          Stream.mapEffect((msg) => mapSdkMessage(msg, sessionRef)),
+          Stream.mapEffect((msg) => mapSdkMessage(msg, sessionRef, lastUsedTokensRef)),
           Stream.flatMap((events) => Stream.fromIterable(events)),
         );
       }),

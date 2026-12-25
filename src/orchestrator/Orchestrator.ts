@@ -1331,6 +1331,27 @@ export class Orchestrator extends Context.Service<
                   pubsub,
                   TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: false }),
                 ),
+              ContextUsageUpdated: (e) =>
+                Effect.gen(function* () {
+                  const now = Date.now();
+                  const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
+                    const current = m.get(chatSession.id);
+                    if (Predicate.isUndefined(current)) {
+                      return [Option.none<ChatSession>(), m] as const;
+                    }
+                    const nextSession = ChatSession.make({
+                      ...current,
+                      contextUsage: e.usage,
+                      updatedAt: now,
+                    });
+                    const next = new Map(m);
+                    next.set(chatSession.id, nextSession);
+                    return [Option.some(nextSession), next] as const;
+                  });
+                  if (Option.isSome(updatedSession)) {
+                    yield* commitChatSession(updatedSession.value);
+                  }
+                }),
               TurnCompleted: (e) =>
                 Effect.gen(function* () {
                   const output = yield* Ref.get(outputRef);

@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   ApprovalDecision,
+  ContextUsage,
   HarnessTarget,
   NonBlankString,
   PermissionMode,
@@ -271,6 +272,7 @@ export const ChatSession = Schema.Struct({
   cwd: NonBlankString,
   mode: PermissionMode,
   systemPrompt: Schema.optionalKey(NonBlankString),
+  contextUsage: Schema.optionalKey(ContextUsage),
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
@@ -291,6 +293,22 @@ export const SendToChatSessionInput = Schema.Struct({
   prompt: NonBlankString,
 });
 export type SendToChatSessionInput = typeof SendToChatSessionInput.Type;
+
+/** Renames a bot and picks its model; its sessions take the model from their next turn. */
+export const UpdateBotInput = Schema.Struct({
+  botId: BotId,
+  name: NonBlankString,
+  target: HarnessTarget,
+});
+export type UpdateBotInput = typeof UpdateBotInput.Type;
+
+/** Renames a one-off chat and picks its model. Another harness starts a fresh context. */
+export const UpdateChatSessionInput = Schema.Struct({
+  chatSessionId: ChatSessionId,
+  title: NonBlankString,
+  target: HarnessTarget,
+});
+export type UpdateChatSessionInput = typeof UpdateChatSessionInput.Type;
 
 export const ApprovalOwner = Schema.Union([
   Schema.TaggedStruct("Bot", { botId: BotId }),
@@ -484,6 +502,12 @@ export class ChatSessionArchived extends Schema.TaggedError<ChatSessionArchived>
   { chatSessionId: ChatSessionId },
 ) {}
 
+/** Only a one-off chat is renamed or deleted on its own; a bot's sessions go with the bot. */
+export class ChatSessionNotOneOff extends Schema.TaggedError<ChatSessionNotOneOff>()(
+  "ChatSessionNotOneOff",
+  { chatSessionId: ChatSessionId },
+) {}
+
 export class AutoTurnLimitReached extends Schema.TaggedError<AutoTurnLimitReached>()(
   "AutoTurnLimitReached",
   { botId: BotId, limit: Schema.Int },
@@ -507,6 +531,7 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       ChatSessionNotFound,
       ChatSessionBusy,
       ChatSessionArchived,
+      ChatSessionNotOneOff,
       AutoTurnLimitReached,
     ]),
   },

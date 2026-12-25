@@ -5,10 +5,12 @@ import { NonBlankString, PermissionMode } from "../harness/schema.ts";
 import { STARTER_ROLES } from "./roles.ts";
 import {
   BotConfig,
+  type BotId,
   BotOwnRole,
   BotRole,
   BotSharedRole,
   ChatSession,
+  type ChatSessionId,
   ProjectConfig,
   Role,
   type RoleId,
@@ -347,6 +349,13 @@ export class OrchestratorStore extends Context.Service<
     readonly saveRole: (role: Role) => Effect.Effect<void>;
     readonly deleteRole: (roleId: RoleId) => Effect.Effect<void>;
     readonly saveChatSession: (session: ChatSession) => Effect.Effect<void>;
+    /** Removes a bot with its sessions and their runs. */
+    readonly deleteBot: (
+      botId: BotId,
+      chatSessionIds: ReadonlyArray<ChatSessionId>,
+    ) => Effect.Effect<void>;
+    /** Removes a session with its runs. */
+    readonly deleteChatSession: (chatSessionId: ChatSessionId) => Effect.Effect<void>;
     readonly saveTask: (task: TaskRecord) => Effect.Effect<void>;
     readonly saveWorkTask: (workTask: WorkTask) => Effect.Effect<void>;
   }
@@ -372,6 +381,8 @@ export class OrchestratorStore extends Context.Service<
       saveRole: () => Effect.void,
       deleteRole: () => Effect.void,
       saveChatSession: () => Effect.void,
+      deleteBot: () => Effect.void,
+      deleteChatSession: () => Effect.void,
       saveTask: () => Effect.void,
       saveWorkTask: () => Effect.void,
     }),
@@ -492,6 +503,40 @@ export class OrchestratorStore extends Context.Service<
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
+        // Runs first: they point at the sessions and the bot.
+        const deleteBot = Effect.fn("OrchestratorStore.sql.deleteBot")(function* (
+          botId: BotId,
+          chatSessionIds: ReadonlyArray<ChatSessionId>,
+        ) {
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`DELETE FROM tasks WHERE bot_id = ${botId}`;
+                yield* Effect.forEach(chatSessionIds, (id) =>
+                  Effect.gen(function* () {
+                    yield* sql`DELETE FROM tasks WHERE chat_session_id = ${id}`;
+                    yield* sql`DELETE FROM chat_sessions WHERE id = ${id}`;
+                  }),
+                );
+                yield* sql`DELETE FROM bots WHERE id = ${botId}`;
+              }),
+            )
+            .pipe(Effect.orDie);
+        });
+
+        const deleteChatSession = Effect.fn("OrchestratorStore.sql.deleteChatSession")(function* (
+          chatSessionId: ChatSessionId,
+        ) {
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`DELETE FROM tasks WHERE chat_session_id = ${chatSessionId}`;
+                yield* sql`DELETE FROM chat_sessions WHERE id = ${chatSessionId}`;
+              }),
+            )
+            .pipe(Effect.orDie);
+        });
+
         const saveTask = Effect.fn("OrchestratorStore.sql.saveTask")(function* (task: TaskRecord) {
           const json = yield* encodeTask(task).pipe(Effect.orDie);
           const now = yield* Clock.currentTimeMillis;
@@ -521,6 +566,8 @@ export class OrchestratorStore extends Context.Service<
           saveBot,
           saveRole,
           deleteRole,
+          deleteBot,
+          deleteChatSession,
           saveChatSession,
           saveTask,
           saveWorkTask,

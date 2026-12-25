@@ -70,6 +70,9 @@ import { type ClientError, OrchestratorClient } from "./OrchestratorClient.ts";
 export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
 export type SidebarTab = typeof SidebarTab.Type;
 
+export const SidebarGroup = Schema.Literals(["task_based", "persistent", "one_off"]);
+export type SidebarGroup = typeof SidebarGroup.Type;
+
 export const WorkspaceArea = Schema.Literals(["projects", "routines"]);
 export type WorkspaceArea = typeof WorkspaceArea.Type;
 
@@ -87,11 +90,10 @@ export const ToolTraceEntry = Schema.Struct({
 export type ToolTraceEntry = typeof ToolTraceEntry.Type;
 
 export const DrawerClosed = Schema.TaggedStruct("Closed", {});
-export const DrawerRunDetail = Schema.TaggedStruct("RunDetail", { taskId: TaskId });
 export const DrawerWorkTaskDetail = Schema.TaggedStruct("WorkTaskDetail", {
   workTaskId: WorkTaskId,
 });
-export const DrawerState = Schema.Union([DrawerClosed, DrawerRunDetail, DrawerWorkTaskDetail]);
+export const DrawerState = Schema.Union([DrawerClosed, DrawerWorkTaskDetail]);
 export type DrawerState = typeof DrawerState.Type;
 
 export const SelectionNone = Schema.TaggedStruct("None", {});
@@ -153,8 +155,7 @@ export const NewBotOwnRole = Schema.TaggedStruct("Own", {
 export const NewBotRole = Schema.Union([NewBotSharedRole, NewBotOwnRole]);
 export type NewBotRole = typeof NewBotRole.Type;
 
-export const NewBotFormClosed = Schema.TaggedStruct("Closed", {});
-export const NewBotFormOpen = Schema.TaggedStruct("Open", {
+export const NewBotForm = Schema.Struct({
   projectId: ProjectId,
   name: Schema.String,
   target: HarnessTarget,
@@ -166,8 +167,7 @@ export const NewBotFormOpen = Schema.TaggedStruct("Open", {
   /** Which batch of candidate faces the picker shows; Shuffle moves to the next. */
   avatarRound: Schema.Int,
 });
-export const NewBotFormState = Schema.Union([NewBotFormClosed, NewBotFormOpen]);
-export type NewBotFormState = typeof NewBotFormState.Type;
+export type NewBotForm = typeof NewBotForm.Type;
 
 /** What a role editor field changes; the gear parts take the part's value. */
 export const RoleField = Schema.Literals([
@@ -213,15 +213,40 @@ export type RolesDialogState = typeof RolesDialogState.Type;
 export const NewSessionField = Schema.Literals(["title", "harness", "model", "mode"]);
 export type NewSessionField = typeof NewSessionField.Type;
 
-export const NewSessionFormClosed = Schema.TaggedStruct("Closed", {});
-export const NewSessionFormOpen = Schema.TaggedStruct("Open", {
+export const NewSessionForm = Schema.Struct({
   projectId: ProjectId,
   title: Schema.String,
   target: HarnessTarget,
   mode: PermissionMode,
 });
-export const NewSessionFormState = Schema.Union([NewSessionFormClosed, NewSessionFormOpen]);
-export type NewSessionFormState = typeof NewSessionFormState.Type;
+export type NewSessionForm = typeof NewSessionForm.Type;
+
+/** The two bot archetypes offered in step 1 of the create dialog. */
+export const CreateBotKind = Schema.Literals(["task_bot", "persistent_bot"]);
+export type CreateBotKind = typeof CreateBotKind.Type;
+
+/** All three creation options offered in step 1 of the create dialog. */
+export const CreateKind = Schema.Literals(["task_bot", "persistent_bot", "one_off"]);
+export type CreateKind = typeof CreateKind.Type;
+
+export const CreateDialogClosed = Schema.TaggedStruct("Closed", {});
+export const CreateDialogChooseType = Schema.TaggedStruct("ChooseType", {
+  projectId: ProjectId,
+});
+export const CreateDialogBot = Schema.TaggedStruct("Bot", {
+  kind: CreateBotKind,
+  form: NewBotForm,
+});
+export const CreateDialogOneOff = Schema.TaggedStruct("OneOff", {
+  form: NewSessionForm,
+});
+export const CreateDialogState = Schema.Union([
+  CreateDialogClosed,
+  CreateDialogChooseType,
+  CreateDialogBot,
+  CreateDialogOneOff,
+]);
+export type CreateDialogState = typeof CreateDialogState.Type;
 
 export const NewWorkTaskField = Schema.Literals(["title", "description", "delegateToBotId"]);
 export type NewWorkTaskField = typeof NewWorkTaskField.Type;
@@ -511,28 +536,35 @@ export const folderName = (path: string): string =>
     .split(/[\\/]/)
     .filter((part) => part.length > 0)
     .at(-1) ?? "";
-const closedNewBotForm = (): NewBotFormState => NewBotFormClosed.make({});
-const ownBotRole = (): NewBotRole =>
-  NewBotOwnRole.make({ mode: "default", sessionScope: "per_task", systemPrompt: "" });
-/** A new bot starts in the first role, named as that role suggests. */
+/** Whether a session scope belongs to the given bot creation kind. */
+export const scopeMatchesBotKind = (scope: SessionScope, kind: CreateBotKind): boolean =>
+  kind === "persistent_bot" ? scope === "persistent" : scope !== "persistent";
+
+const closedCreateDialog = (): CreateDialogState => CreateDialogClosed.make({});
+const ownBotRole = (sessionScope: SessionScope = "per_task"): NewBotRole =>
+  NewBotOwnRole.make({ mode: "default", sessionScope, systemPrompt: "" });
+/** A new bot starts in the first role matching its kind, named as that role suggests. */
 const openNewBotForm = (
   projectId: ProjectId,
   botCount: number,
   roles: ReadonlyArray<Role>,
-): NewBotFormState =>
-  NewBotFormOpen.make({
+  kind: CreateBotKind,
+): NewBotForm => {
+  const defaultRole = roles.find((r) => scopeMatchesBotKind(r.sessionScope, kind));
+  const fallbackScope: SessionScope = kind === "persistent_bot" ? "persistent" : "per_task";
+  return NewBotForm.make({
     projectId,
-    name: roles[0]?.botName ?? "",
+    name: defaultRole?.botName ?? "",
     target: defaultTargetForHarness("claude"),
-    role: Predicate.isUndefined(roles[0])
-      ? ownBotRole()
-      : NewBotSharedRole.make({ roleId: roles[0].id }),
+    role: Predicate.isUndefined(defaultRole)
+      ? ownBotRole(fallbackScope)
+      : NewBotSharedRole.make({ roleId: defaultRole.id }),
     avatarSeed: null,
     // Bots are never removed, so the count only grows and each form gets fresh faces.
     avatarNonce: NonBlankString.make(`${projectId}.${botCount}`),
     avatarRound: 0,
   });
-const closedNewSessionForm = (): NewSessionFormState => NewSessionFormClosed.make({});
+};
 
 const draftOfRole = (role: Role): RoleDraft => ({
   name: role.name,
@@ -598,21 +630,26 @@ const withRoles = (model: ControlPlaneModel, roles: ReadonlyArray<Role>) => {
         }),
     });
   const dialog = model.rolesDialog;
-  const form = model.newBotForm;
+  const create = model.createDialog;
   return {
     roles,
     rolesDialog:
       dialog._tag === "Open" && dialog.editing._tag === "Existing" && !exists(dialog.editing.roleId)
         ? rolesDialogAt(roles, null)
         : dialog,
-    newBotForm:
-      form._tag === "Open" && form.role._tag === "Shared" && !exists(form.role.roleId)
-        ? NewBotFormOpen.make({ ...form, role: ownFrom(form.role.roleId) })
-        : form,
+    createDialog:
+      create._tag === "Bot" &&
+      create.form.role._tag === "Shared" &&
+      !exists(create.form.role.roleId)
+        ? CreateDialogBot.make({
+            kind: create.kind,
+            form: NewBotForm.make({ ...create.form, role: ownFrom(create.form.role.roleId) }),
+          })
+        : create,
   };
 };
-const openNewSessionForm = (projectId: ProjectId): NewSessionFormState =>
-  NewSessionFormOpen.make({
+const openNewSessionForm = (projectId: ProjectId): NewSessionForm =>
+  NewSessionForm.make({
     projectId,
     title: "",
     target: defaultTargetForHarness("claude"),
@@ -717,17 +754,18 @@ export const newBotId = (projectId: ProjectId, name: string): string => {
  * `update` stays pure. Ids never contain ".", so a picked face can't equal another
  * bot's automatic (id-seeded) one.
  */
-export const avatarCandidates = (form: typeof NewBotFormOpen.Type): ReadonlyArray<NonBlankString> =>
+export const avatarCandidates = (form: NewBotForm): ReadonlyArray<NonBlankString> =>
   Array.from({ length: 5 }, (_, i) =>
     NonBlankString.make(`face.${form.avatarNonce}.${form.avatarRound}.${i}`),
   );
 
 /** The face the new bot will get: the picked one, else the automatic one from its id. */
-export const newBotAvatarSeed = (form: typeof NewBotFormOpen.Type): string =>
+export const newBotAvatarSeed = (form: NewBotForm): string =>
   form.avatarSeed ?? (newBotId(form.projectId, form.name) || `${form.projectId}-new-bot`);
 
 export const ControlPlaneMessage = UiSchema.TaggedEnum({
   SelectedTab: { tab: SidebarTab },
+  ToggledSidebarGroup: { group: SidebarGroup },
   SelectedBot: { botId: BotId },
   SelectedChatSession: { chatSessionId: ChatSessionId },
   OpenedTask: { taskId: TaskId },
@@ -744,8 +782,10 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedNewProjectField: { field: NewProjectField, value: Schema.String },
   SubmittedNewProject: {},
   ProjectRegistered: { project: ProjectConfig },
-  OpenedNewBotForm: { projectId: ProjectId },
-  ClosedNewBotForm: {},
+  OpenedCreateDialog: { projectId: ProjectId },
+  PickedCreateKind: { kind: CreateKind },
+  ReturnedToCreateType: {},
+  ClosedCreateDialog: {},
   PickedBotRole: { roleId: Schema.NullOr(RoleId) },
   OpenedRoles: {},
   ClosedRoles: {},
@@ -762,8 +802,6 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ShuffledAvatars: {},
   SubmittedNewBot: {},
   BotRegistered: { bot: BotConfig },
-  OpenedNewSessionForm: { projectId: ProjectId },
-  ClosedNewSessionForm: {},
   ChangedNewSessionField: { field: NewSessionField, value: Schema.String },
   SubmittedNewSession: {},
   ChatSessionCreated: { session: ChatSession },
@@ -832,6 +870,8 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   RequestedRefreshRoutines: {},
   RequestedRunRoutine: { routineId: RoutineId },
   RequestedToggleRoutinePaused: { routineId: RoutineId, paused: Schema.Boolean },
+  RequestedCopyRoutineOutput: { runId: RoutineRunId, text: Schema.String },
+  RoutineOutputCopied: { runId: RoutineRunId },
   LoadedRoutines: { result: RoutineListResult },
   LoadedRoutineRuns: { routineId: RoutineId, runs: Schema.Array(RoutineRun) },
   RoutineRan: { run: RoutineRun },
@@ -1361,12 +1401,40 @@ export class SetRoutinePaused extends Command.Service<SetRoutinePaused>()(
   );
 }
 
+export class CopyRoutineOutput extends Command.Service<CopyRoutineOutput>()(
+  "clankerscode/ui/CopyRoutineOutput",
+  { args: { runId: RoutineRunId, text: Schema.String }, success: ControlPlaneMessage },
+) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ runId, text }) =>
+      Effect.tryPromise({
+        try: async () => {
+          const clipboard = globalThis.navigator?.clipboard;
+          if (Predicate.isUndefined(clipboard)) {
+            throw new Error("Clipboard API unavailable in this browser context");
+          }
+          await clipboard.writeText(text);
+        },
+        catch: (cause) => ({
+          message: Predicate.isError(cause) ? cause.message : String(cause),
+        }),
+      }).pipe(
+        Effect.match({
+          onSuccess: () => ControlPlaneMessage.RoutineOutputCopied({ runId }),
+          onFailure: (err) => ControlPlaneMessage.CommandFailed({ message: err.message }),
+        }),
+      ),
+    ),
+  );
+}
+
 export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadSnapshot.layer,
   LoadRoutines.layer,
   LoadRoutineRuns.layer,
   RunRoutine.layer,
   SetRoutinePaused.layer,
+  CopyRoutineOutput.layer,
   BrowseDirectory.layer,
   SearchJira.layer,
   LoadJiraProjects.layer,
@@ -1396,6 +1464,7 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
 export const ControlPlaneModel = Schema.Struct({
   workspaceArea: WorkspaceArea,
   sidebarTab: SidebarTab,
+  collapsedSidebarGroups: Schema.Array(SidebarGroup),
   /** Everything on screen is scoped to this project. */
   selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
@@ -1411,9 +1480,8 @@ export const ControlPlaneModel = Schema.Struct({
   toolTraces: Schema.Record(TaskId, Schema.Array(ToolTraceEntry)),
   prompt: Schema.String,
   newProjectForm: NewProjectFormState,
-  newBotForm: NewBotFormState,
+  createDialog: CreateDialogState,
   rolesDialog: RolesDialogState,
-  newSessionForm: NewSessionFormState,
   newWorkTaskForm: NewWorkTaskFormState,
   jiraImport: JiraImportState,
   /** The last filter searched, so reopening picks up where you were; null until first use. */
@@ -1427,6 +1495,7 @@ export const ControlPlaneModel = Schema.Struct({
   routineRuns: Schema.Array(RoutineRun),
   selectedRoutineRunId: Schema.NullOr(RoutineRunId),
   routineOutputTab: RoutineOutputTab,
+  copiedRoutineRunId: Schema.NullOr(RoutineRunId),
   error: Schema.NullOr(Schema.String),
 });
 export type ControlPlaneModel = typeof ControlPlaneModel.Type;
@@ -1472,8 +1541,7 @@ const switchProject = (model: ControlPlaneModel, projectId: ProjectId) => {
     selectedProjectId: projectId,
     selection: nextSelection,
     drawer: model.selectedProjectId === projectId ? model.drawer : closedDrawer(),
-    newBotForm: closedNewBotForm(),
-    newSessionForm: closedNewSessionForm(),
+    createDialog: closedCreateDialog(),
     newWorkTaskForm: closedNewWorkTaskForm(),
     jiraImport: closedJiraImport(),
     delegateDraft: emptyDelegateDraft(),
@@ -1557,6 +1625,7 @@ export const ControlPlaneLogic = Component.define({
     $.set({
       workspaceArea: "projects",
       sidebarTab: "sessions",
+      collapsedSidebarGroups: [],
       selectedProjectId: null,
       projects: [],
       roles: [],
@@ -1570,9 +1639,8 @@ export const ControlPlaneLogic = Component.define({
       toolTraces: {},
       prompt: "",
       newProjectForm: closedNewProjectForm(),
-      newBotForm: closedNewBotForm(),
+      createDialog: closedCreateDialog(),
       rolesDialog: RolesDialogClosed.make({}),
-      newSessionForm: closedNewSessionForm(),
       newWorkTaskForm: closedNewWorkTaskForm(),
       jiraImport: closedJiraImport(),
       jiraFilter: null,
@@ -1585,11 +1653,20 @@ export const ControlPlaneLogic = Component.define({
       routineRuns: [],
       selectedRoutineRunId: null,
       routineOutputTab: "output",
+      copiedRoutineRunId: null,
       error: null,
     }).run(LoadSnapshot.make({})),
   subscriptions: () => [eventSub, jiraCopiesSub, routinesSub],
   update: {
     SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
+    ToggledSidebarGroup: ($, { group }) => {
+      const collapsed = $.model.collapsedSidebarGroups;
+      return $.evolve({
+        collapsedSidebarGroups: collapsed.includes(group)
+          ? collapsed.filter((g) => g !== group)
+          : [...collapsed, group],
+      });
+    },
     SelectedProject: ($, { projectId }) =>
       $.evolve({
         ...switchProject($.model, projectId),
@@ -1627,7 +1704,7 @@ export const ControlPlaneLogic = Component.define({
             return $.evolve({
               ...switchProject($.model, bot.projectId),
               sidebarTab: "sessions",
-              drawer: DrawerRunDetail.make({ taskId }),
+              drawer: closedDrawer(),
               selection: SelectionBot.make({ botId: bot.id }),
               error: null,
             });
@@ -1641,7 +1718,7 @@ export const ControlPlaneLogic = Component.define({
             return $.evolve({
               ...switchProject($.model, oneOff.projectId),
               sidebarTab: "sessions",
-              drawer: DrawerRunDetail.make({ taskId }),
+              drawer: closedDrawer(),
               selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
               error: null,
             });
@@ -1650,7 +1727,7 @@ export const ControlPlaneLogic = Component.define({
       }
       return $.evolve({
         sidebarTab: "sessions",
-        drawer: DrawerRunDetail.make({ taskId }),
+        drawer: closedDrawer(),
         error: null,
       });
     },
@@ -1767,23 +1844,59 @@ export const ControlPlaneLogic = Component.define({
         selection: SelectionNone.make({}),
         drawer: closedDrawer(),
         newProjectForm: closedNewProjectForm(),
-        newBotForm: openNewBotForm(project.id, $.model.bots.length, $.model.roles),
-        newSessionForm: closedNewSessionForm(),
+        createDialog: CreateDialogChooseType.make({ projectId: project.id }),
         error: null,
       }),
-    OpenedNewBotForm: ($, { projectId }) =>
+    OpenedCreateDialog: ($, { projectId }) =>
       $.evolve({
-        newBotForm:
-          $.model.newBotForm._tag === "Open" && $.model.newBotForm.projectId === projectId
-            ? closedNewBotForm()
-            : openNewBotForm(projectId, $.model.bots.length, $.model.roles),
-        newSessionForm: closedNewSessionForm(),
+        createDialog: CreateDialogChooseType.make({ projectId }),
         error: null,
       }),
-    ClosedNewBotForm: ($) => $.evolve({ newBotForm: closedNewBotForm(), error: null }),
+    PickedCreateKind: ($, { kind }) => {
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "ChooseType") return $.model;
+      const next: CreateDialogState = Match.value(kind).pipe(
+        Match.when("task_bot", () =>
+          CreateDialogBot.make({
+            kind: "task_bot",
+            form: openNewBotForm(dialog.projectId, $.model.bots.length, $.model.roles, "task_bot"),
+          }),
+        ),
+        Match.when("persistent_bot", () =>
+          CreateDialogBot.make({
+            kind: "persistent_bot",
+            form: openNewBotForm(
+              dialog.projectId,
+              $.model.bots.length,
+              $.model.roles,
+              "persistent_bot",
+            ),
+          }),
+        ),
+        Match.when("one_off", () =>
+          CreateDialogOneOff.make({
+            form: openNewSessionForm(dialog.projectId),
+          }),
+        ),
+        Match.exhaustive,
+      );
+      return $.evolve({ createDialog: next, error: null });
+    },
+    ReturnedToCreateType: ($) => {
+      const dialog = $.model.createDialog;
+      if (dialog._tag === "Bot" || dialog._tag === "OneOff") {
+        return $.evolve({
+          createDialog: CreateDialogChooseType.make({ projectId: dialog.form.projectId }),
+          error: null,
+        });
+      }
+      return $.model;
+    },
+    ClosedCreateDialog: ($) => $.evolve({ createDialog: closedCreateDialog(), error: null }),
     PickedBotRole: ($, { roleId }) => {
-      const form = $.model.newBotForm;
-      if (form._tag !== "Open") return $.model;
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "Bot") return $.model;
+      const form = dialog.form;
       const roles = $.model.roles;
       const current = form.role;
       const currentRole =
@@ -1792,24 +1905,39 @@ export const ControlPlaneLogic = Component.define({
         if (current._tag === "Own") return $.model;
         // Its own settings start from the role it had, to tweak from there.
         const own = Predicate.isUndefined(currentRole)
-          ? ownBotRole()
+          ? ownBotRole(dialog.kind === "persistent_bot" ? "persistent" : "per_task")
           : NewBotOwnRole.make({
               mode: currentRole.mode,
-              sessionScope: currentRole.sessionScope,
+              sessionScope: scopeMatchesBotKind(currentRole.sessionScope, dialog.kind)
+                ? currentRole.sessionScope
+                : dialog.kind === "persistent_bot"
+                  ? "persistent"
+                  : "per_task",
               systemPrompt: currentRole.systemPrompt,
             });
-        return $.evolve({ newBotForm: NewBotFormOpen.make({ ...form, role: own }), error: null });
+        return $.evolve({
+          createDialog: CreateDialogBot.make({
+            kind: dialog.kind,
+            form: NewBotForm.make({ ...form, role: own }),
+          }),
+          error: null,
+        });
       }
-      const role = roles.find((r) => r.id === roleId);
+      const role = roles.find(
+        (r) => r.id === roleId && scopeMatchesBotKind(r.sessionScope, dialog.kind),
+      );
       if (Predicate.isUndefined(role)) return $.model;
       // A name you typed stays; one a role suggested follows the new role.
       const name = form.name.trim();
       const suggested = name.length === 0 || roles.some((r) => r.botName === name);
       return $.evolve({
-        newBotForm: NewBotFormOpen.make({
-          ...form,
-          name: suggested ? role.botName : form.name,
-          role: NewBotSharedRole.make({ roleId: role.id }),
+        createDialog: CreateDialogBot.make({
+          kind: dialog.kind,
+          form: NewBotForm.make({
+            ...form,
+            name: suggested ? role.botName : form.name,
+            role: NewBotSharedRole.make({ roleId: role.id }),
+          }),
         }),
         error: null,
       });
@@ -1919,13 +2047,14 @@ export const ControlPlaneLogic = Component.define({
         ),
       ),
     ChangedNewBotField: ($, { field, value }) => {
-      const form = $.model.newBotForm;
-      if (form._tag !== "Open") return $.model;
-      const nextForm: NewBotFormState = Match.value(field).pipe(
-        Match.when("name", () => NewBotFormOpen.make({ ...form, name: value })),
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "Bot") return $.model;
+      const form = dialog.form;
+      const nextForm: NewBotForm = Match.value(field).pipe(
+        Match.when("name", () => NewBotForm.make({ ...form, name: value })),
         Match.when("systemPrompt", () =>
           form.role._tag === "Own"
-            ? NewBotFormOpen.make({ ...form, role: { ...form.role, systemPrompt: value } })
+            ? NewBotForm.make({ ...form, role: { ...form.role, systemPrompt: value } })
             : form,
         ),
         Match.when("model", () =>
@@ -1934,7 +2063,7 @@ export const ControlPlaneLogic = Component.define({
               Claude: () => {
                 const parsed = decodeClaudeModel(value);
                 return Option.isSome(parsed)
-                  ? NewBotFormOpen.make({
+                  ? NewBotForm.make({
                       ...form,
                       target: ClaudeTarget.make({ model: parsed.value }),
                     })
@@ -1943,7 +2072,7 @@ export const ControlPlaneLogic = Component.define({
               Gemini: () => {
                 const parsed = decodeGeminiModel(value);
                 return Option.isSome(parsed)
-                  ? NewBotFormOpen.make({
+                  ? NewBotForm.make({
                       ...form,
                       target: GeminiTarget.make({ model: parsed.value }),
                     })
@@ -1955,46 +2084,60 @@ export const ControlPlaneLogic = Component.define({
         Match.when("harness", () => {
           const parsed = decodeHarness(value);
           return Option.isSome(parsed)
-            ? NewBotFormOpen.make({ ...form, target: defaultTargetForHarness(parsed.value) })
+            ? NewBotForm.make({ ...form, target: defaultTargetForHarness(parsed.value) })
             : form;
         }),
         // Mode, scope and prompt are a shared role's to set; only a bot's own settings change here.
         Match.when("mode", () => {
           const parsed = decodePermissionMode(value);
           return Option.isSome(parsed) && form.role._tag === "Own"
-            ? NewBotFormOpen.make({ ...form, role: { ...form.role, mode: parsed.value } })
+            ? NewBotForm.make({ ...form, role: { ...form.role, mode: parsed.value } })
             : form;
         }),
         Match.when("sessionScope", () => {
           const parsed = decodeSessionScope(value);
-          return Option.isSome(parsed) && form.role._tag === "Own"
-            ? NewBotFormOpen.make({ ...form, role: { ...form.role, sessionScope: parsed.value } })
+          return Option.isSome(parsed) &&
+            form.role._tag === "Own" &&
+            scopeMatchesBotKind(parsed.value, dialog.kind)
+            ? NewBotForm.make({ ...form, role: { ...form.role, sessionScope: parsed.value } })
             : form;
         }),
         Match.exhaustive,
       );
-      return $.evolve({ newBotForm: nextForm, error: null });
+      return $.evolve({
+        createDialog: CreateDialogBot.make({ kind: dialog.kind, form: nextForm }),
+        error: null,
+      });
     },
     PickedAvatar: ($, { seed }) => {
-      const form = $.model.newBotForm;
-      if (form._tag !== "Open") return $.model;
-      return $.evolve({ newBotForm: NewBotFormOpen.make({ ...form, avatarSeed: seed }) });
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "Bot") return $.model;
+      return $.evolve({
+        createDialog: CreateDialogBot.make({
+          kind: dialog.kind,
+          form: NewBotForm.make({ ...dialog.form, avatarSeed: seed }),
+        }),
+      });
     },
     ShuffledAvatars: ($) => {
-      const form = $.model.newBotForm;
-      if (form._tag !== "Open") return $.model;
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "Bot") return $.model;
       // A picked face from the old batch would vanish from view, so fall back to automatic.
       return $.evolve({
-        newBotForm: NewBotFormOpen.make({
-          ...form,
-          avatarRound: form.avatarRound + 1,
-          avatarSeed: null,
+        createDialog: CreateDialogBot.make({
+          kind: dialog.kind,
+          form: NewBotForm.make({
+            ...dialog.form,
+            avatarRound: dialog.form.avatarRound + 1,
+            avatarSeed: null,
+          }),
         }),
       });
     },
     SubmittedNewBot: ($) => {
-      const form = $.model.newBotForm;
-      if (form._tag !== "Open") return $.model;
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "Bot") return $.model;
+      const form = dialog.form;
       const rawId = newBotId(form.projectId, form.name);
       const avatarSeed = newBotAvatarSeed(form);
       const role = Match.value(form.role).pipe(
@@ -2025,37 +2168,38 @@ export const ControlPlaneLogic = Component.define({
       }
       return $.evolve({ error: null }).run(RegisterBot.make({ bot: botOpt.value }));
     },
-    BotRegistered: ($, { bot }) =>
-      $.evolve({
+    BotRegistered: ($, { bot }) => {
+      const scope: SessionScope = Match.value(bot.role).pipe(
+        Match.tagsExhaustive({
+          Own: (own) => own.sessionScope,
+          Shared: ({ roleId }) =>
+            $.model.roles.find((r) => r.id === roleId)?.sessionScope ?? "per_task",
+        }),
+      );
+      const group: SidebarGroup = scope === "persistent" ? "persistent" : "task_based";
+      return $.evolve({
         bots: upsertById($.model.bots, bot),
         selectedProjectId: bot.projectId,
         selection: SelectionBot.make({ botId: bot.id }),
         sidebarTab: "sessions",
-        newBotForm: closedNewBotForm(),
+        collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== group),
+        createDialog: closedCreateDialog(),
         error: null,
-      }),
-    OpenedNewSessionForm: ($, { projectId }) =>
-      $.evolve({
-        newSessionForm:
-          $.model.newSessionForm._tag === "Open" && $.model.newSessionForm.projectId === projectId
-            ? closedNewSessionForm()
-            : openNewSessionForm(projectId),
-        newBotForm: closedNewBotForm(),
-        error: null,
-      }),
-    ClosedNewSessionForm: ($) => $.evolve({ newSessionForm: closedNewSessionForm(), error: null }),
+      });
+    },
     ChangedNewSessionField: ($, { field, value }) => {
-      const form = $.model.newSessionForm;
-      if (form._tag !== "Open") return $.model;
-      const nextForm: NewSessionFormState = Match.value(field).pipe(
-        Match.when("title", () => NewSessionFormOpen.make({ ...form, title: value })),
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "OneOff") return $.model;
+      const form = dialog.form;
+      const nextForm: NewSessionForm = Match.value(field).pipe(
+        Match.when("title", () => NewSessionForm.make({ ...form, title: value })),
         Match.when("model", () =>
           Match.type<HarnessTarget>().pipe(
             Match.tagsExhaustive({
               Claude: () => {
                 const parsed = decodeClaudeModel(value);
                 return Option.isSome(parsed)
-                  ? NewSessionFormOpen.make({
+                  ? NewSessionForm.make({
                       ...form,
                       target: ClaudeTarget.make({ model: parsed.value }),
                     })
@@ -2064,7 +2208,7 @@ export const ControlPlaneLogic = Component.define({
               Gemini: () => {
                 const parsed = decodeGeminiModel(value);
                 return Option.isSome(parsed)
-                  ? NewSessionFormOpen.make({
+                  ? NewSessionForm.make({
                       ...form,
                       target: GeminiTarget.make({ model: parsed.value }),
                     })
@@ -2076,22 +2220,23 @@ export const ControlPlaneLogic = Component.define({
         Match.when("harness", () => {
           const parsed = decodeHarness(value);
           return Option.isSome(parsed)
-            ? NewSessionFormOpen.make({ ...form, target: defaultTargetForHarness(parsed.value) })
+            ? NewSessionForm.make({ ...form, target: defaultTargetForHarness(parsed.value) })
             : form;
         }),
         Match.when("mode", () => {
           const parsed = decodePermissionMode(value);
           return Option.isSome(parsed)
-            ? NewSessionFormOpen.make({ ...form, mode: parsed.value })
+            ? NewSessionForm.make({ ...form, mode: parsed.value })
             : form;
         }),
         Match.exhaustive,
       );
-      return $.evolve({ newSessionForm: nextForm, error: null });
+      return $.evolve({ createDialog: CreateDialogOneOff.make({ form: nextForm }), error: null });
     },
     SubmittedNewSession: ($) => {
-      const form = $.model.newSessionForm;
-      if (form._tag !== "Open") return $.model;
+      const dialog = $.model.createDialog;
+      if (dialog._tag !== "OneOff") return $.model;
+      const form = dialog.form;
       const title = form.title.trim() || "Quick chat";
       const inputOpt = decodeCreateChatSessionInput({
         projectId: form.projectId,
@@ -2110,7 +2255,11 @@ export const ControlPlaneLogic = Component.define({
         selectedProjectId: session.projectId,
         selection: SelectionChatSession.make({ chatSessionId: session.id }),
         sidebarTab: "sessions",
-        newSessionForm: closedNewSessionForm(),
+        collapsedSidebarGroups:
+          session.owner._tag === "OneOff"
+            ? $.model.collapsedSidebarGroups.filter((g) => g !== "one_off")
+            : $.model.collapsedSidebarGroups,
+        createDialog: closedCreateDialog(),
         error: null,
       }),
     RequestedArchiveSession: ($, { chatSessionId }) =>
@@ -2693,11 +2842,17 @@ export const ControlPlaneLogic = Component.define({
         selectedRoutineId: routineId,
         selectedRoutineRunId: null,
         routineOutputTab: "output",
+        copiedRoutineRunId: null,
         error: null,
       }).run(LoadRoutineRuns.make({ routineId })),
     SelectedRoutineRun: ($, { runId }) =>
-      $.evolve({ selectedRoutineRunId: runId, routineOutputTab: "output" }),
-    SelectedRoutineOutputTab: ($, { tab }) => $.evolve({ routineOutputTab: tab }),
+      $.evolve({
+        selectedRoutineRunId: runId,
+        routineOutputTab: "output",
+        copiedRoutineRunId: null,
+      }),
+    SelectedRoutineOutputTab: ($, { tab }) =>
+      $.evolve({ routineOutputTab: tab, copiedRoutineRunId: null }),
     RequestedRefreshRoutines: ($) =>
       $.evolve({ error: null }).run(
         LoadRoutines.make({}),
@@ -2706,9 +2861,12 @@ export const ControlPlaneLogic = Component.define({
           : []),
       ),
     RequestedRunRoutine: ($, { routineId }) =>
-      $.evolve({ error: null }).run(RunRoutine.make({ routineId })),
+      $.evolve({ error: null, copiedRoutineRunId: null }).run(RunRoutine.make({ routineId })),
     RequestedToggleRoutinePaused: ($, { routineId, paused }) =>
       $.evolve({ error: null }).run(SetRoutinePaused.make({ routineId, paused })),
+    RequestedCopyRoutineOutput: ($, { runId, text }) =>
+      $.evolve({ error: null }).run(CopyRoutineOutput.make({ runId, text })),
+    RoutineOutputCopied: ($, { runId }) => $.evolve({ copiedRoutineRunId: runId, error: null }),
     LoadedRoutines: ($, { result }) => {
       const stillExists =
         Predicate.isNotNull($.model.selectedRoutineId) &&

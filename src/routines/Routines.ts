@@ -174,6 +174,7 @@ const makeRoutineLlm = (adapter: HarnessAdapter["Service"], defaultCwd: string) 
                     ToolStarted: () => acc,
                     ToolSucceeded: () => acc,
                     ToolFailed: () => acc,
+                    ContextUsageUpdated: () => acc,
                     TurnCompleted: () => acc,
                   }),
                 )(event),
@@ -528,7 +529,31 @@ export class Routines extends Context.Service<
           }
         });
 
+        const recoverOrphanedRuns = Effect.gen(function* () {
+          const rows = yield* sql`SELECT data FROM routine_runs`;
+          const decoded = yield* decodeRunRows(rows);
+          const now = yield* Clock.currentTimeMillis;
+          for (const row of decoded) {
+            const run = row.data;
+            if (run.state._tag === "Running" && run.trigger !== "cli") {
+              yield* saveRun(
+                RoutineRun.make({
+                  id: run.id,
+                  routineId: run.routineId,
+                  trigger: run.trigger,
+                  state: RoutineRunFailed.make({
+                    startedAt: run.state.startedAt,
+                    finishedAt: now,
+                    error: "Interrupted by server restart",
+                  }),
+                }),
+              );
+            }
+          }
+        }).pipe(Effect.orDie);
+
         if (enableScheduler) {
+          yield* recoverOrphanedRuns;
           yield* tickScheduler.pipe(
             Effect.repeat(Schedule.spaced(CRON_TICK_INTERVAL)),
             Effect.forkScoped,

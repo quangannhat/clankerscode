@@ -214,18 +214,24 @@ describe("ControlPlaneLogic", () => {
         });
 
         // A new bot in a role that then goes away keeps what the role said, as its own
-        s.send(ControlPlaneMessage.OpenedNewBotForm({ projectId: mainProject.id })).send(
-          ControlPlaneMessage.PickedBotRole({ roleId: docs.id }),
-        );
-        expect(s.model.newBotForm).toMatchObject({ role: { roleId: "role-1" } });
+        s.send(ControlPlaneMessage.OpenedCreateDialog({ projectId: mainProject.id }))
+          .send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }))
+          .send(ControlPlaneMessage.PickedBotRole({ roleId: docs.id }));
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          form: { role: { roleId: "role-1" } },
+        });
         s.send(ControlPlaneMessage.RequestedRoleRemoval({ roleId: docs.id })).expectExact(
           RemoveRole,
         );
         s.resolve(RemoveRole, ControlPlaneMessage.RoleDeleted({ roleId: docs.id }));
         expect(s.model.rolesDialog).toMatchObject({ editing: { roleId: "lead" } });
-        expect(s.model.newBotForm).toMatchObject({
-          name: docs.botName,
-          role: { _tag: "Own", mode: docs.mode, systemPrompt: docs.systemPrompt },
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          form: {
+            name: docs.botName,
+            role: { _tag: "Own", mode: docs.mode, systemPrompt: docs.systemPrompt },
+          },
         });
 
         // Removed elsewhere: the event does the same
@@ -279,7 +285,7 @@ describe("ControlPlaneLogic", () => {
     );
   });
 
-  it("tracks tool traces, opens/closes task drawer, and registers new bots", async () => {
+  it("tracks tool traces, jumps to a run's bot, and registers new bots", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* Story.make(ControlPlaneLogic, {});
@@ -341,11 +347,9 @@ describe("ControlPlaneLogic", () => {
         s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" })).send(
           ControlPlaneMessage.OpenedTask({ taskId }),
         );
-        // Runs belong to a bot's session, so opening one leaves the Tasks tab
+        // Runs belong to a bot's session, so opening one jumps to that bot on the Sessions tab
         expect(s.model.sidebarTab).toBe("sessions");
-        expect(s.model.drawer._tag).toBe("RunDetail");
-
-        s.send(ControlPlaneMessage.ClosedDrawer());
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
         expect(s.model.drawer._tag).toBe("Closed");
 
         // Invalid project form shows validation error
@@ -355,7 +359,7 @@ describe("ControlPlaneLogic", () => {
         expect(s.model.error).toContain("Invalid project configuration");
         expect(s.pending).toHaveLength(0);
 
-        // Registering a project adds it and opens the inline bot form for that project
+        // Registering a project adds it and opens step 1 of the create dialog for that project
         s.send(ControlPlaneMessage.ChangedNewProjectField({ field: "name", value: "api-repo" }))
           .send(ControlPlaneMessage.ChangedNewProjectField({ field: "cwd", value: "/tmp/api" }))
           .send(ControlPlaneMessage.SubmittedNewProject())
@@ -364,15 +368,32 @@ describe("ControlPlaneLogic", () => {
         const newProj = (yield* decodeRegisterProjectArgs(s.pending[0]?.command.args)).project;
         s.resolve(RegisterProject, ControlPlaneMessage.ProjectRegistered({ project: newProj }));
         expect(s.model.projects).toHaveLength(2);
-        expect(s.model.newBotForm._tag).toBe("Open");
-        if (s.model.newBotForm._tag === "Open") {
-          expect(s.model.newBotForm.projectId).toBe(newProj.id);
-        }
+        expect(s.model.createDialog).toEqual({ _tag: "ChooseType", projectId: newProj.id });
 
-        // A new bot starts in the first role, named as it suggests
-        expect(s.model.newBotForm).toMatchObject({
-          name: "@lead",
-          role: { _tag: "Shared", roleId: "lead" },
+        // Choosing persistent bot starts in the first persistent role (@lead)
+        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "persistent_bot" }));
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          kind: "persistent_bot",
+          form: {
+            projectId: newProj.id,
+            name: "@lead",
+            role: { _tag: "Shared", roleId: "lead" },
+          },
+        });
+
+        // Stepping back returns to ChooseType; choosing task-based bot starts in @builder
+        s.send(ControlPlaneMessage.ReturnedToCreateType());
+        expect(s.model.createDialog).toEqual({ _tag: "ChooseType", projectId: newProj.id });
+        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }));
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          kind: "task_bot",
+          form: {
+            projectId: newProj.id,
+            name: "@builder",
+            role: { _tag: "Shared", roleId: "builder" },
+          },
         });
 
         // Invalid bot form shows validation error without issuing command
@@ -386,16 +407,22 @@ describe("ControlPlaneLogic", () => {
         s.send(ControlPlaneMessage.PickedBotRole({ roleId: STARTER_ROLES[2]!.id })).send(
           ControlPlaneMessage.ChangedNewBotField({ field: "mode", value: "default" }),
         );
-        expect(s.model.newBotForm).toMatchObject({
-          name: "@reviewer",
-          role: { _tag: "Shared", roleId: "reviewer" },
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          form: {
+            name: "@reviewer",
+            role: { _tag: "Shared", roleId: "reviewer" },
+          },
         });
 
         // Its own settings start from that role, to change from there
         s.send(ControlPlaneMessage.PickedBotRole({ roleId: null }));
-        expect(s.model.newBotForm).toMatchObject({
-          name: "@reviewer",
-          role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+        expect(s.model.createDialog).toMatchObject({
+          _tag: "Bot",
+          form: {
+            name: "@reviewer",
+            role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+          },
         });
 
         s.send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
@@ -423,7 +450,7 @@ describe("ControlPlaneLogic", () => {
         expect(registered.avatarSeed).toBe(registered.id);
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: registered }));
         expect(s.model.bots).toHaveLength(2);
-        expect(s.model.newBotForm._tag).toBe("Closed");
+        expect(s.model.createDialog._tag).toBe("Closed");
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: registered.id });
 
         // Create independent WorkTask under newProj
@@ -498,7 +525,7 @@ describe("ControlPlaneLogic", () => {
         // Opening the run from the task's activity jumps to the Sessions tab
         s.send(ControlPlaneMessage.OpenedTask({ taskId: runId }));
         expect(s.model.sidebarTab).toBe("sessions");
-        expect(s.model.drawer._tag).toBe("RunDetail");
+        expect(s.model.drawer._tag).toBe("Closed");
 
         // A late, older copy of the task (e.g. an RPC reply after newer SSE) never wins
         s.send(
@@ -619,11 +646,11 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
 
         // Switching project picks that project's first bot and drops the old drawer
         s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }))
-          .send(ControlPlaneMessage.OpenedNewBotForm({ projectId: mainProject.id }))
+          .send(ControlPlaneMessage.OpenedCreateDialog({ projectId: mainProject.id }))
           .send(ControlPlaneMessage.SelectedProject({ projectId: sideProject.id }));
         expect(s.model.selectedProjectId).toBe(sideProject.id);
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: sideBot.id });
-        expect(s.model.newBotForm._tag).toBe("Closed");
+        expect(s.model.createDialog._tag).toBe("Closed");
 
         // Selecting a bot from another project brings its project along
         s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }));

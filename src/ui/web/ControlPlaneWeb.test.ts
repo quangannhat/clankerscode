@@ -31,6 +31,7 @@ import {
 import {
   ArchiveChatSession,
   ControlPlaneMessage,
+  CopyRoutineOutput,
   CreateChatSession,
   DelegateTask,
   ImportJiraIssues,
@@ -203,16 +204,17 @@ describe("ControlPlaneWeb", () => {
           }),
         );
 
-        s.click(HtmlLocator.role("button", { name: "View details →" }));
-        s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toExist();
-        s.click(HtmlLocator.role("button", { name: "Close task details" }));
+        s.expect(HtmlLocator.role("button", { name: "View details →" })).toBeAbsent();
+        s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toBeAbsent();
 
         s.click(HtmlLocator.role("button", { name: "Tasks (0)" }));
         s.expect(HtmlLocator.role("textbox", { name: "Prompt" })).toBeAbsent();
 
-        s.click(HtmlLocator.role("button", { name: "Bots (1)" })).click(
-          HtmlLocator.role("button", { name: "+ Bot in clankerscode" }),
-        );
+        s.click(HtmlLocator.role("button", { name: "Bots (1)" }))
+          .click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
+          .click(HtmlLocator.role("button", { name: /Task-based bot/ }))
+          .click(HtmlLocator.role("button", { name: "← Back" }))
+          .click(HtmlLocator.role("button", { name: /Task-based bot/ }));
         // A shared role: named after it, its settings shown rather than edited here
         s.change(HtmlLocator.role("combobox", { name: "Role" }), "reviewer");
         expect(HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Bot name" })))).toBe(
@@ -244,6 +246,23 @@ describe("ControlPlaneWeb", () => {
         expect(createdBot.role).toEqual({ _tag: "Shared", roleId: "reviewer" });
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
+        s.expect(HtmlLocator.role("region", { name: "Task-based" })).toExist();
+
+        // Collapsing and re-expanding a sidebar group hides and restores its cards
+        s.click(HtmlLocator.role("button", { name: /Task-based/ }));
+        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toBeAbsent();
+        s.click(HtmlLocator.role("button", { name: /Task-based/ }));
+        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
+
+        // Creating a persistent bot places it in the Persistent group
+        s.click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
+          .click(HtmlLocator.role("button", { name: /Persistent bot/ }))
+          .click(HtmlLocator.role("button", { name: "Create Bot" }))
+          .expectExact(RegisterBot);
+        const createdLead = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
+        expect(createdLead.role).toEqual({ _tag: "Shared", roleId: "lead" });
+        s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdLead }));
+        s.expect(HtmlLocator.role("region", { name: "Persistent" })).toExist();
       }).pipe(Effect.scoped),
     );
   });
@@ -525,7 +544,7 @@ describe("ControlPlaneWeb", () => {
     );
   });
 
-  it("renders bot cards with role, current work and track record", async () => {
+  it("keeps bot cards to avatar, name, status, role and model", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* HtmlScene.make(ControlPlaneWeb, {});
@@ -592,19 +611,22 @@ describe("ControlPlaneWeb", () => {
         const builderCard = HtmlLocator.role("button", { name: "@builder (Claude)" });
         s.expect(builderCard).toHaveText(/Builder/);
         s.expect(builderCard).toHaveText(/working/);
-        s.expect(builderCard).toHaveText(/Wire the flux capacitor/);
-        s.expect(builderCard).toHaveText(/0 shipped · 1 broke · 2 runs/);
+        s.expect(builderCard).toHaveText(/claude-sonnet-4-6/);
+        // Small cards: no current work, last message or run stats.
+        expect(textWithin(s.get(builderCard))).not.toMatch(
+          /Wire the flux capacitor|Wire it|shipped|per task/i,
+        );
         // Builders wear the hard hat; bots without a preset role wear nothing.
         expect(classesWithin(s.get(builderCard))).toContain("clanker-gear-builder");
 
         const geminiCard = HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" });
-        s.expect(geminiCard).toHaveText(/Freelancer/);
-        s.expect(geminiCard).toHaveText(/read-only/);
-        s.expect(geminiCard).toHaveText(/Fresh out of the box/);
+        s.expect(geminiCard).toHaveText(/gemini-4-neon/);
+        expect(textWithin(s.get(geminiCard))).not.toMatch(
+          /read-only|Fresh out of the box|Freelancer/,
+        );
 
         const tinkererCard = HtmlLocator.role("button", { name: "tinkerer (Claude)" });
-        s.expect(tinkererCard).toHaveText(/Custom role/);
-        s.expect(tinkererCard).toHaveText(/No messages yet/);
+        expect(textWithin(s.get(tinkererCard))).not.toMatch(/Custom role|Freelancer/);
         expect(classesWithin(s.get(tinkererCard)).some((c) => c.startsWith("clanker-gear"))).toBe(
           false,
         );
@@ -623,6 +645,7 @@ describe("ControlPlaneWeb", () => {
           target: claudeBot.target,
           cwd: mainProject.cwd,
           mode: "default",
+          contextUsage: { usedTokens: 42_000, maxTokens: 200_000 },
           archived: false,
           createdAt: 1,
           updatedAt: 1,
@@ -640,13 +663,17 @@ describe("ControlPlaneWeb", () => {
           }),
         );
 
+        // Context meter shows current session usage in the chat header
+        s.expect(HtmlLocator.role("status", { name: "Context 42k / 200k (21%)" })).toExist();
+
         // Reset session button appears for bots with an active bot session
         s.click(HtmlLocator.role("button", { name: "Reset session" }))
           .expectExact(ResetBotSession)
           .resolve(ResetBotSession, ControlPlaneMessage.CommandSucceeded());
 
-        // Start a one-off chat session
-        s.click(HtmlLocator.role("button", { name: "+ Chat in clankerscode" }))
+        // Start a one-off chat session via the step-by-step create dialog
+        s.click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
+          .click(HtmlLocator.role("button", { name: /One-off chat/ }))
           .type(HtmlLocator.role("textbox", { name: "Chat title" }), "Quick triage")
           .click(HtmlLocator.role("button", { name: "Start Chat" }))
           .expectExact(CreateChatSession);
@@ -663,6 +690,7 @@ describe("ControlPlaneWeb", () => {
           updatedAt: 2,
         });
         s.resolve(CreateChatSession, ControlPlaneMessage.ChatSessionCreated({ session: created }));
+        s.expect(HtmlLocator.role("region", { name: "One-off" })).toExist();
 
         // Sending a prompt dispatches SendToChatSession instead of DelegateTask
         s.type(HtmlLocator.role("textbox", { name: "Prompt" }), "Explain this stack trace")
@@ -745,7 +773,18 @@ describe("ControlPlaneWeb", () => {
 
         const routinesRegion = HtmlLocator.role("region", { name: "Routines" });
         expect(textWithin(s.get(routinesRegion))).toContain("Friday weekly recap");
+        expect(textWithin(s.get(routinesRegion))).toContain("Every Friday at 17:00");
+        expect(textWithin(s.get(routinesRegion))).toContain("Next: ");
         expect(textWithin(s.get(routinesRegion))).toContain("## Shipped");
+
+        // Copy output to clipboard
+        s.click(HtmlLocator.role("button", { name: "Copy" })).expectExact(CopyRoutineOutput);
+        expect(s.pending[0]?.command.args).toEqual({
+          runId: run.id,
+          text: "## Shipped\n- PROJ-1",
+        });
+        s.resolve(CopyRoutineOutput, ControlPlaneMessage.RoutineOutputCopied({ runId: run.id }));
+        s.expect(HtmlLocator.role("button", { name: "Copied ✓" })).toExist();
 
         // Switch to Raw input tab
         s.click(HtmlLocator.role("button", { name: "Raw input" }));

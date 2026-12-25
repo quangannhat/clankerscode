@@ -10,6 +10,10 @@ const logEvent = Match.type<HarnessEvent>().pipe(
     ToolStarted: (e) => Effect.logInfo(`tool started: ${e.name} (${e.toolCallId})`),
     ToolSucceeded: (e) => Effect.logInfo(`tool ok: ${e.toolCallId}`),
     ToolFailed: (e) => Effect.logWarning(`tool failed: ${e.toolCallId} -> ${e.error}`),
+    ContextUsageUpdated: (e) =>
+      Effect.logInfo(
+        `context: ${e.usage.usedTokens}${Predicate.isNotUndefined(e.usage.maxTokens) ? `/${e.usage.maxTokens}` : ""}`,
+      ),
     TurnCompleted: (e) =>
       Effect.logInfo(
         `turn completed: ${e.sessionId}${Predicate.isNotUndefined(e.costUsd) ? ` ($${e.costUsd.toFixed(4)})` : ""}`,

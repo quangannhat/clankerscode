@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Layer, Stream } from "effect";
+import { Effect, Layer, Schema, Stream } from "effect";
+import { SqlClient } from "effect/sql";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
@@ -16,7 +17,7 @@ import { sqliteDatabase } from "../orchestrator/Store.ts";
 import { CRONTAB_BEGIN, CRONTAB_END, mergeCrontab, renderCrontabBlock } from "./generateCron.ts";
 import { loadRoutinesFromDir } from "./loader.ts";
 import { Routines } from "./Routines.ts";
-import { RoutineId } from "./schema.ts";
+import { RoutineId, RoutineRun, RoutineRunId, RoutineRunRunning } from "./schema.ts";
 
 const tempDirs: Array<string> = [];
 const makeTempDir = (): string => {
@@ -183,6 +184,50 @@ export default defineRoutine({
           expect(history[0].state.error).toContain("boom");
         }
       }).pipe(Effect.provide(RoutinesLive)),
+    );
+  });
+
+  it("marks orphaned server-owned Running runs as Failed on startup", async () => {
+    const dir = makeTempDir();
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: () => Stream.empty,
+    });
+    const dbLayer = sqliteDatabase(":memory:");
+    const routineId = RoutineId.make("friday-recap");
+    const orphanedRun = RoutineRun.make({
+      id: RoutineRunId.make("run-orphan-1"),
+      routineId,
+      trigger: "manual",
+      state: RoutineRunRunning.make({ startedAt: 1_700_000_000_000 }),
+    });
+    const encodeRun = Schema.encodeEffect(Schema.fromJsonString(RoutineRun));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const encoded = yield* encodeRun(orphanedRun);
+        yield* sql`INSERT INTO routine_runs (id, routine_id, data, started_at)
+          VALUES (${orphanedRun.id}, ${routineId}, ${encoded}, ${orphanedRun.state.startedAt})`;
+
+        const history = yield* Effect.gen(function* () {
+          const routines = yield* Routines;
+          return yield* routines.listRuns(routineId);
+        }).pipe(
+          Effect.provide(
+            Routines.layer({ routinesDir: dir, enableScheduler: true }).pipe(
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(fakeAdapter),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        );
+
+        expect(history).toHaveLength(1);
+        expect(history[0]?.state._tag).toBe("Failed");
+        if (history[0]?.state._tag === "Failed") {
+          expect(history[0].state.error).toBe("Interrupted by server restart");
+        }
+      }).pipe(Effect.provide(dbLayer.pipe(Layer.provide(NodeServices.layer)))),
     );
   });
 });

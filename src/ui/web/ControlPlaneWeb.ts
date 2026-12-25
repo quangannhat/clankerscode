@@ -3,6 +3,7 @@ import { Html } from "effect/ui/html";
 import { Dialog, DialogTrigger } from "effect/ui/kit";
 import {
   ClaudeModel,
+  type ContextUsage,
   type NonBlankString,
   GeminiModel,
   type HarnessId,
@@ -22,6 +23,7 @@ import type {
   WorkTaskActor,
   WorkTaskStatus,
 } from "../../orchestrator/schema.ts";
+import { describeCron, formatTimeUntil } from "../../routines/describeCron.ts";
 import type { RoutineRun, RoutineSummary } from "../../routines/schema.ts";
 import { type Role, type RoleGear, RoleId } from "../../orchestrator/schema.ts";
 import {
@@ -31,13 +33,19 @@ import {
   type NewProjectFormOpen,
   avatarCandidates,
   newBotAvatarSeed,
-  type NewBotFormOpen,
+  type NewBotForm,
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
+  CopyRoutineOutput,
+  type CreateBotKind,
   CreateChatSession,
+  type CreateDialogState,
   CreateRole,
   CreateWorkTask,
+  type NewSessionForm,
+  scopeMatchesBotKind,
+  type SidebarGroup,
   RemoveRole,
   type RoleField,
   roleInputOf,
@@ -75,6 +83,7 @@ import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
 const JIRA_DIALOG_ID = "jira-dialog";
 const ROLES_DIALOG_ID = "roles-dialog";
+const CREATE_DIALOG_ID = "create-dialog";
 
 const HAT_LABELS: Record<RoleGear["hat"], string> = {
   none: "No hat",
@@ -129,30 +138,12 @@ const formatToolInput = (input: unknown): string => {
   }
 };
 
-const truncateText = (text: string, maxLen: number): string =>
-  text.length <= maxLen ? text : `${text.slice(0, maxLen).trimEnd()}...`;
-
-const runStatusLabel = (state: TaskRecord["state"]): string =>
-  Match.type<TaskRecord["state"]>().pipe(
-    Match.tagsExhaustive({
-      Running: () => "Running",
-      WaitingApproval: () => "Needs approval",
-      Done: () => "Done",
-      Failed: () => "Failed",
-      Cancelled: () => "Cancelled",
-    }),
-  )(state);
-
-const runStatusClass = (state: TaskRecord["state"]): string =>
-  Match.type<TaskRecord["state"]>().pipe(
-    Match.tagsExhaustive({
-      Running: () => "badge badge-info",
-      WaitingApproval: () => "badge badge-warn",
-      Done: () => "badge badge-ok",
-      Failed: () => "badge badge-danger",
-      Cancelled: () => "badge badge-muted",
-    }),
-  )(state);
+const formatTokens = (n: number): string => {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+};
 
 const workTaskStatusMeta = (
   status: WorkTaskStatus,
@@ -266,16 +257,24 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     );
 
     const drawer = model.drawer;
-    const selectedRun =
-      drawer._tag === "RunDetail" ? model.tasks.find((t) => t.id === drawer.taskId) : undefined;
     const selectedWorkTask =
       drawer._tag === "WorkTaskDetail"
         ? model.workTasks.find((w) => w.id === drawer.workTaskId)
         : undefined;
-    const hasDrawer =
-      model.workspaceArea === "projects" &&
-      model.sidebarTab === "sessions" &&
-      Predicate.isNotUndefined(selectedRun);
+    const activeBotSession = Predicate.isNotUndefined(selectedBot)
+      ? model.chatSessions
+          .filter(
+            (s) =>
+              !s.archived &&
+              (s.owner._tag === "Bot" || s.owner._tag === "WorkTask") &&
+              s.owner.botId === selectedBot.id,
+          )
+          .reduce<ChatSession | undefined>(
+            (latest, s) =>
+              Predicate.isUndefined(latest) || s.updatedAt > latest.updatedAt ? s : latest,
+            undefined,
+          )
+      : undefined;
 
     const allApprovals: Array<PendingApproval> = model.tasks.flatMap((t) =>
       t.state._tag === "WaitingApproval" ? [...t.state.approvals] : [],
@@ -336,90 +335,53 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       ? botStatus(selectedBot.id).mood
       : "idle";
 
-    /** A bot's card: who it is, what it is chewing on right now, and its track record. */
+    /** A bot's card, kept small: avatar, name, status, role and model. */
     const renderBotCard = (bot: BotConfig) => {
       const status = botStatus(bot.id);
       const isSelected = model.selection._tag === "Bot" && model.selection.botId === bot.id;
-      const settings = botSettings(bot, roleById);
+      // Only a shared role is worth naming; a bot with its own settings shows none.
       const roleLabel = Match.value(bot.role).pipe(
         Match.tagsExhaustive({
           Shared: () =>
-            Option.match(sharedRoleOf(bot, roleById), {
-              onNone: () => "Missing role",
-              onSome: (role) => role.shortName,
-            }),
-          Own: ({ systemPrompt }) =>
-            Predicate.isUndefined(systemPrompt) ? "Freelancer" : "Custom role",
+            Option.some(
+              Option.match(sharedRoleOf(bot, roleById), {
+                onNone: () => "Missing role",
+                onSome: (role) => role.shortName,
+              }),
+            ),
+          Own: () => Option.none<string>(),
         }),
       );
-      // A bot can have several tasks in progress; show the one it touched last.
-      const currentWork = model.workTasks
-        .filter((w) => w.assignedBotId === bot.id && w.status === "in_progress")
-        .reduce<WorkTask | undefined>(
-          (latest, w) =>
-            Predicate.isUndefined(latest) || w.updatedAt > latest.updatedAt ? w : latest,
-          undefined,
-        );
       // The card is one button named by its aria-label; its details become the description.
       const descId = (part: string) => `bot-card-${bot.id}-${part}`;
-      const runs = model.tasks.filter((t) => t.owner._tag === "Bot" && t.owner.botId === bot.id);
-      const shipped = runs.filter((t) => t.state._tag === "Done").length;
-      const broke = runs.filter((t) => t.state._tag === "Failed").length;
       return h.button
         .key(bot.id)
         .attr("type", "button")
         .attr("aria-label", `${bot.name} (${bot.target._tag})`)
         .attr("aria-pressed", isSelected ? "true" : "false")
-        .attr(
-          "aria-describedby",
-          `${descId("role")} ${descId("status")} ${descId("now")} ${descId("stats")}`,
-        )
+        .attr("aria-describedby", `${descId("meta")} ${descId("status")}`)
         .class(`bot-card bot-card-${status.mood}${isSelected ? " bot-card-active" : ""}`)
         .on("click", ControlPlaneMessage.SelectedBot({ botId: bot.id }))
         .children(
-          h.div.class("bot-card-head").children(
-            clankerAvatar(h, {
-              seed: avatarSeedOf(bot.id),
-              gear: gearOf(bot.id),
-              mood: status.mood,
-              size: "lg",
-            }),
-            h.div
-              .class("bot-card-title")
+          clankerAvatar(h, {
+            seed: avatarSeedOf(bot.id),
+            gear: gearOf(bot.id),
+            mood: status.mood,
+            size: "md",
+          }),
+          h.div.class("bot-card-title").children(
+            h.span.class("bot-name").children(bot.name),
+            h.span
+              .id(descId("meta"))
+              .class("bot-card-meta")
               .children(
-                h.span.class("bot-name").children(bot.name),
-                h.span.id(descId("role")).class("bot-role").children(roleLabel),
+                ...Option.toArray(
+                  Option.map(roleLabel, (label) => h.span.class("bot-role").children(label)),
+                ),
+                h.span.class("bot-card-model").children(bot.target.model),
               ),
-            h.span.id(descId("status")).class(status.badgeClass).children(status.badgeText),
           ),
-          h.div
-            .class("bot-card-chips")
-            .children(
-              h.span.class("chip").children(bot.target.model),
-              ...Option.toArray(settings).flatMap(({ sessionScope, mode }) => [
-                h.span.class("chip").children(sessionScopeLabel(sessionScope)),
-                mode === "plan" && h.span.class("chip chip-readonly").children("read-only"),
-                mode === "auto" && h.span.class("chip").children("auto"),
-              ]),
-            ),
-          Predicate.isNotUndefined(currentWork)
-            ? h.div
-                .id(descId("now"))
-                .class("bot-card-now")
-                .children(
-                  h.span.class("bot-card-now-label").children("On"),
-                  h.span.class("bot-card-now-title").children(currentWork.title),
-                )
-            : h.div.id(descId("now")).class("bot-preview").children(botPreview(bot.id)),
-          h.div
-            .id(descId("stats"))
-            .class("bot-card-stats")
-            .children(
-              runs.length === 0
-                ? "Fresh out of the box"
-                : `${shipped} shipped · ${broke} broke · ${runs.length} ${runs.length === 1 ? "run" : "runs"}`,
-            ),
-          status.mood === "working" && h.div.class("bot-card-progress").attr("aria-hidden", "true"),
+          h.span.id(descId("status")).class(status.badgeClass).children(status.badgeText),
         );
     };
 
@@ -479,21 +441,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         );
     };
 
-    const botPreview = (botId: BotConfig["id"]): string => {
-      const botTasks = model.tasks.filter((t) => t.owner._tag === "Bot" && t.owner.botId === botId);
-      const last = botTasks.at(-1);
-      if (Predicate.isUndefined(last)) return "No messages yet";
-      return Match.type<TaskRecord["state"]>().pipe(
-        Match.tagsExhaustive({
-          Running: (s) => truncateText(model.deltas[last.id] || s.prompt, 48),
-          WaitingApproval: (s) => `Waiting: ${s.approvals[0].toolName}`,
-          Done: (s) => truncateText(s.output || s.prompt, 48),
-          Failed: (s) => `Failed: ${truncateText(s.error, 40)}`,
-          Cancelled: () => "Cancelled",
-        }),
-      )(last.state);
-    };
-
     const renderApprovalCard = (approval: PendingApproval) =>
       h.div
         .key(approval.id)
@@ -546,6 +493,41 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         }),
       );
 
+    const renderContextMeter = (usage: ContextUsage | undefined) => {
+      if (Predicate.isUndefined(usage)) return false;
+      const pct = Predicate.isNotUndefined(usage.maxTokens)
+        ? Math.min(100, Math.round((usage.usedTokens / usage.maxTokens) * 100))
+        : undefined;
+      const tone = Predicate.isUndefined(pct)
+        ? ""
+        : pct >= 90
+          ? " context-meter-danger"
+          : pct >= 70
+            ? " context-meter-warn"
+            : "";
+      const label =
+        Predicate.isNotUndefined(usage.maxTokens) && Predicate.isNotUndefined(pct)
+          ? `${formatTokens(usage.usedTokens)} / ${formatTokens(usage.maxTokens)} (${pct}%)`
+          : `${formatTokens(usage.usedTokens)} tokens`;
+      const tooltip =
+        Predicate.isNotUndefined(usage.maxTokens) && Predicate.isNotUndefined(pct)
+          ? `Context: ${usage.usedTokens.toLocaleString()} / ${usage.maxTokens.toLocaleString()} tokens (${pct}%)`
+          : `Context: ${usage.usedTokens.toLocaleString()} tokens`;
+      return h.div
+        .class(`context-meter${tone}`)
+        .attr("role", "status")
+        .attr("aria-label", `Context ${label}`)
+        .attr("title", tooltip)
+        .children(
+          h.span.class("context-meter-label").children(`Context ${label}`),
+          Predicate.isNotUndefined(pct) &&
+            h.span
+              .class("context-meter-bar")
+              .attr("aria-hidden", "true")
+              .children(h.span.class("context-meter-fill").attr("style", `width: ${pct}%`)),
+        );
+    };
+
     const renderSessionTurn = (task: TaskRecord) => {
       const streamingDelta = model.deltas[task.id];
       const traces = model.toolTraces[task.id] ?? [];
@@ -557,11 +539,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               h.p.class("turn-text").children(streamingDelta ?? "Running..."),
               renderToolTraceChips(traces),
               h.div.class("turn-actions").children(
-                h.button
-                  .attr("type", "button")
-                  .class("btn-link")
-                  .on("click", ControlPlaneMessage.OpenedTask({ taskId: task.id }))
-                  .children("View details →"),
                 h.button
                   .attr("type", "button")
                   .class("btn btn-danger")
@@ -579,11 +556,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               h.div.class("turn-actions").children(
                 h.button
                   .attr("type", "button")
-                  .class("btn-link")
-                  .on("click", ControlPlaneMessage.OpenedTask({ taskId: task.id }))
-                  .children("View details →"),
-                h.button
-                  .attr("type", "button")
                   .class("btn btn-danger")
                   .disabled(isCancellingTask)
                   .on("click", ControlPlaneMessage.RequestedCancel({ taskId: task.id }))
@@ -591,52 +563,49 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               ),
             ),
           Done: (s) =>
-            h.div.class("turn-body").children(
-              h.p.class("turn-text").children(truncateText(s.output || "Completed.", 280)),
-              renderToolTraceChips(traces),
-              h.div.class("turn-card").children(
+            h.div
+              .class("turn-body")
+              .children(
+                h.p.class("turn-text").children(s.output || "Completed."),
+                renderToolTraceChips(traces),
                 h.div
-                  .class("turn-card-meta")
+                  .class("turn-card")
                   .children(
-                    h.span.class("badge badge-ok").children("Done"),
-                    Predicate.isNotUndefined(s.costUsd) &&
-                      h.span.class("mono-muted").children(`$${s.costUsd.toFixed(4)}`),
+                    h.div
+                      .class("turn-card-meta")
+                      .children(
+                        h.span.class("badge badge-ok").children("Done"),
+                        Predicate.isNotUndefined(s.costUsd) &&
+                          h.span.class("mono-muted").children(`$${s.costUsd.toFixed(4)}`),
+                      ),
                   ),
-                h.button
-                  .attr("type", "button")
-                  .class("btn-link")
-                  .on("click", ControlPlaneMessage.OpenedTask({ taskId: task.id }))
-                  .children("View details →"),
               ),
-            ),
           Failed: (s) =>
-            h.div.class("turn-body").children(
-              h.p.attr("role", "alert").class("alert-inline").children(s.error),
-              h.div.class("turn-card").children(
+            h.div
+              .class("turn-body")
+              .children(
+                h.p.attr("role", "alert").class("alert-inline").children(s.error),
                 h.div
-                  .class("turn-card-meta")
-                  .children(h.span.class("badge badge-danger").children("Failed")),
-                h.button
-                  .attr("type", "button")
-                  .class("btn-link")
-                  .on("click", ControlPlaneMessage.OpenedTask({ taskId: task.id }))
-                  .children("Inspect run →"),
+                  .class("turn-card")
+                  .children(
+                    h.div
+                      .class("turn-card-meta")
+                      .children(h.span.class("badge badge-danger").children("Failed")),
+                  ),
               ),
-            ),
           Cancelled: () =>
-            h.div.class("turn-body").children(
-              h.p.class("muted-text").children("Cancelled"),
-              h.div.class("turn-card").children(
+            h.div
+              .class("turn-body")
+              .children(
+                h.p.class("muted-text").children("Cancelled"),
                 h.div
-                  .class("turn-card-meta")
-                  .children(h.span.class("badge badge-muted").children("Cancelled")),
-                h.button
-                  .attr("type", "button")
-                  .class("btn-link")
-                  .on("click", ControlPlaneMessage.OpenedTask({ taskId: task.id }))
-                  .children("Inspect run →"),
+                  .class("turn-card")
+                  .children(
+                    h.div
+                      .class("turn-card-meta")
+                      .children(h.span.class("badge badge-muted").children("Cancelled")),
+                  ),
               ),
-            ),
         }),
       )(task.state);
 
@@ -806,9 +775,12 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.div
             .class("bot-meta")
             .children(
-              h.span.class("chip").children(routine.cron),
-              Predicate.isNotNull(routine.latestRun) &&
-                h.span.children(formatTimestamp(routine.latestRun.state.startedAt)),
+              h.span.class("chip").attr("title", routine.cron).children(describeCron(routine.cron)),
+              !routine.paused &&
+                Predicate.isNotNull(routine.nextRunAt) &&
+                h.span
+                  .attr("title", formatTimestamp(routine.nextRunAt))
+                  .children(`Next ${formatTimeUntil(routine.nextRunAt)}`),
             ),
         );
     };
@@ -888,6 +860,20 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         selectedRunRecord.state._tag === "Done" &&
         Predicate.isNotUndefined(selectedRunRecord.state.rawInput) &&
         selectedRunRecord.state.rawInput.length > 0;
+      const copyableText: string | undefined = Predicate.isNull(selectedRunRecord)
+        ? undefined
+        : Match.type<RoutineRun["state"]>().pipe(
+            Match.tagsExhaustive({
+              Running: () => undefined,
+              Done: (s) =>
+                model.routineOutputTab === "raw" && Predicate.isNotUndefined(s.rawInput)
+                  ? s.rawInput
+                  : s.output,
+              Failed: (s) => s.error,
+            }),
+          )(selectedRunRecord.state);
+      const isCopied =
+        Predicate.isNotNull(selectedRunRecord) && model.copiedRoutineRunId === selectedRunRecord.id;
 
       return h.section
         .attr("aria-label", "Routines")
@@ -899,13 +885,18 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 .class("row-gap")
                 .children(
                   h.strong.class("chat-title").children(selectedRoutine.name),
-                  h.span.class("chip").children(selectedRoutine.cron),
+                  h.span
+                    .class("chip")
+                    .attr("title", selectedRoutine.cron)
+                    .children(describeCron(selectedRoutine.cron)),
                   selectedRoutine.paused
                     ? h.span.class("badge badge-muted").children("Paused")
                     : Predicate.isNotNull(selectedRoutine.nextRunAt) &&
                         h.span
                           .class("muted-text")
-                          .children(`Next: ${formatTimestamp(selectedRoutine.nextRunAt)}`),
+                          .children(
+                            `Next: ${formatTimeUntil(selectedRoutine.nextRunAt)} (${formatTimestamp(selectedRoutine.nextRunAt)})`,
+                          ),
                 ),
               h.div.class("row-gap").children(
                 h.button
@@ -971,26 +962,37 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                           .on("click", ControlPlaneMessage.SelectedRoutineOutputTab({ tab: "raw" }))
                           .children("Raw input"),
                     ),
-                    h.div
-                      .class("row-gap")
-                      .children(
-                        h.span
-                          .class(routineRunBadge(selectedRunRecord, false).cls)
-                          .children(routineRunBadge(selectedRunRecord, false).label),
-                        h.span.class("chip").children(selectedRunRecord.trigger),
+                    h.div.class("row-gap").children(
+                      h.span
+                        .class(routineRunBadge(selectedRunRecord, false).cls)
+                        .children(routineRunBadge(selectedRunRecord, false).label),
+                      h.span.class("chip").children(selectedRunRecord.trigger),
+                      h.span
+                        .class("muted-text")
+                        .children(formatTimestamp(selectedRunRecord.state.startedAt)),
+                      selectedRunRecord.state._tag !== "Running" &&
                         h.span
                           .class("muted-text")
-                          .children(formatTimestamp(selectedRunRecord.state.startedAt)),
-                        selectedRunRecord.state._tag !== "Running" &&
-                          h.span
-                            .class("muted-text")
-                            .children(
-                              formatDurationMs(
-                                selectedRunRecord.state.startedAt,
-                                selectedRunRecord.state.finishedAt,
-                              ),
+                          .children(
+                            formatDurationMs(
+                              selectedRunRecord.state.startedAt,
+                              selectedRunRecord.state.finishedAt,
                             ),
-                      ),
+                          ),
+                      Predicate.isNotUndefined(copyableText) &&
+                        h.button
+                          .attr("type", "button")
+                          .class("btn btn-sm")
+                          .disabled(h.isRunning(CopyRoutineOutput))
+                          .on(
+                            "click",
+                            ControlPlaneMessage.RequestedCopyRoutineOutput({
+                              runId: selectedRunRecord.id,
+                              text: copyableText,
+                            }),
+                          )
+                          .children(isCopied ? "Copied ✓" : "Copy"),
+                    ),
                   ),
                   Match.type<RoutineRun["state"]>().pipe(
                     Match.tagsExhaustive({
@@ -1072,14 +1074,45 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     /** The selected project: its name and folder once, then its bots or tasks. */
     const renderProjectSidebar = (project: ProjectConfig) => {
       const onBots = model.sidebarTab === "sessions";
-      const isBotFormOpen =
-        model.newBotForm._tag === "Open" && model.newBotForm.projectId === project.id;
-      const isSessionFormOpen =
-        model.newSessionForm._tag === "Open" && model.newSessionForm.projectId === project.id;
       const isTaskFormOpen =
         model.newWorkTaskForm._tag === "Open" && model.newWorkTaskForm.projectId === project.id;
-      const isFormOpen = onBots ? isBotFormOpen : isTaskFormOpen;
-      const noun = onBots ? "bot" : "task";
+      const scopeOfBot = (bot: BotConfig): SessionScope =>
+        Option.match(botSettings(bot, roleById), {
+          onNone: () => "per_task",
+          onSome: (s) => s.sessionScope,
+        });
+      const taskBasedBots = projectBots.filter((b) => scopeOfBot(b) !== "persistent");
+      const persistentBots = projectBots.filter((b) => scopeOfBot(b) === "persistent");
+      const oneOffSessions = [...projectOneOffSessions].reverse();
+      const renderGroup = (
+        group: SidebarGroup,
+        label: string,
+        items: ReadonlyArray<ReturnType<typeof renderBotCard>>,
+      ) => {
+        if (items.length === 0) return false;
+        const collapsed = model.collapsedSidebarGroups.includes(group);
+        return h.section
+          .class("sidebar-group")
+          .attr("aria-label", label)
+          .children(
+            h.button
+              .attr("type", "button")
+              .class("sidebar-group-head")
+              .attr("aria-expanded", collapsed ? "false" : "true")
+              .on("click", ControlPlaneMessage.ToggledSidebarGroup({ group }))
+              .children(
+                h.span.class("sidebar-group-label").children(
+                  h.span
+                    .class("sidebar-group-chevron")
+                    .attr("aria-hidden", "true")
+                    .children(collapsed ? "▸" : "▾"),
+                  h.span.class("sidebar-group-title").children(label),
+                ),
+                h.span.class("sidebar-group-count").children(String(items.length)),
+              ),
+            !collapsed && h.div.class("sidebar-group-items").children(...items),
+          );
+      };
       return h.div.class("project-pane").children(
         h.header
           .class("project-head")
@@ -1102,36 +1135,29 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .on("click", ControlPlaneMessage.SelectedTab({ tab: "tasks" }))
               .children(`Tasks (${projectWorkTasks.length})`),
           ),
-          onBots &&
-            h.button
-              .attr("type", "button")
-              .class("btn btn-sm")
-              .attr(
-                "aria-label",
-                isSessionFormOpen
-                  ? `Close new chat form for ${project.name}`
-                  : `+ Chat in ${project.name}`,
-              )
-              .attr("aria-expanded", isSessionFormOpen ? "true" : "false")
-              .on("click", ControlPlaneMessage.OpenedNewSessionForm({ projectId: project.id }))
-              .children(isSessionFormOpen ? "×" : "+ Chat"),
-          h.button
-            .attr("type", "button")
-            .class("btn btn-sm")
-            .attr(
-              "aria-label",
-              isFormOpen
-                ? `Close new ${noun} form for ${project.name}`
-                : `+ ${onBots ? "Bot" : "Task"} in ${project.name}`,
-            )
-            .attr("aria-expanded", isFormOpen ? "true" : "false")
-            .on(
-              "click",
-              onBots
-                ? ControlPlaneMessage.OpenedNewBotForm({ projectId: project.id })
-                : ControlPlaneMessage.OpenedNewWorkTaskForm({ projectId: project.id }),
-            )
-            .children(isFormOpen ? "×" : onBots ? "+ Bot" : "+ Task"),
+          onBots
+            ? DialogTrigger(h, {
+                element: h.button
+                  .class("btn btn-sm")
+                  .attr("aria-label", `+ New in ${project.name}`),
+                props: {
+                  open: model.createDialog._tag !== "Closed",
+                  popupId: CREATE_DIALOG_ID,
+                },
+                onPress: ControlPlaneMessage.OpenedCreateDialog({ projectId: project.id }),
+              }).children("+ New")
+            : h.button
+                .attr("type", "button")
+                .class("btn btn-sm")
+                .attr(
+                  "aria-label",
+                  isTaskFormOpen
+                    ? `Close new task form for ${project.name}`
+                    : `+ Task in ${project.name}`,
+                )
+                .attr("aria-expanded", isTaskFormOpen ? "true" : "false")
+                .on("click", ControlPlaneMessage.OpenedNewWorkTaskForm({ projectId: project.id }))
+                .children(isTaskFormOpen ? "×" : "+ Task"),
           !onBots &&
             DialogTrigger(h, {
               element: h.button
@@ -1148,15 +1174,12 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           ? h.div
               .class("sidebar-list")
               .children(
-                renderNewSessionForm(project),
-                renderNewBotForm(project),
-                ...[...projectOneOffSessions].reverse().map(renderOneOffSessionCard),
                 projectBots.length === 0 &&
-                  projectOneOffSessions.length === 0 &&
-                  !isBotFormOpen &&
-                  !isSessionFormOpen &&
-                  h.p.class("project-empty").children("No bots yet"),
-                ...projectBots.map(renderBotCard),
+                  oneOffSessions.length === 0 &&
+                  h.p.class("project-empty").children("No bots or chats yet"),
+                renderGroup("persistent", "Persistent", persistentBots.map(renderBotCard)),
+                renderGroup("task_based", "Task-based", taskBasedBots.map(renderBotCard)),
+                renderGroup("one_off", "One-off", oneOffSessions.map(renderOneOffSessionCard)),
               )
           : h.div
               .class("sidebar-list")
@@ -2172,7 +2195,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         );
 
     /** Pick the new bot's face: the automatic one (from its name) or one of a shuffled batch. */
-    const renderAvatarPicker = (form: typeof NewBotFormOpen.Type) => {
+    const renderAvatarPicker = (form: NewBotForm) => {
       const formRole = form.role;
       const gear =
         formRole._tag === "Shared" ? (roleById.get(formRole.roleId)?.gear ?? NO_GEAR) : NO_GEAR;
@@ -2217,9 +2240,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       );
     };
 
-    const renderNewBotForm = (project: ProjectConfig) => {
-      const form = model.newBotForm;
-      if (form._tag !== "Open" || form.projectId !== project.id) return false;
+    const renderNewBotFormFields = (form: NewBotForm, kind: CreateBotKind) => {
+      const matchingRoles = model.roles.filter((role) =>
+        scopeMatchesBotKind(role.sessionScope, kind),
+      );
       const {
         harnessValue,
         models,
@@ -2237,12 +2261,15 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           }),
         )(form.target);
       return h.form
-        .class("new-bot-form new-bot-inline")
+        .class("create-dialog-form")
         .on("submit", ControlPlaneMessage.SubmittedNewBot())
         .children(
           h.input
             .attr("aria-label", "Bot name")
-            .attr("placeholder", "Bot name (e.g. @lead)")
+            .attr(
+              "placeholder",
+              kind === "persistent_bot" ? "Bot name (e.g. @lead)" : "Bot name (e.g. @builder)",
+            )
             .value(form.name)
             .on("input", ({ value }) =>
               ControlPlaneMessage.ChangedNewBotField({ field: "name", value }),
@@ -2280,7 +2307,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     }),
               )
               .children(
-                ...model.roles.map((role) =>
+                ...matchingRoles.map((role) =>
                   h.option.key(role.id).attr("value", role.id).children(role.name),
                 ),
                 h.option.attr("value", OWN_ROLE).children("Its own settings…"),
@@ -2319,17 +2346,17 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                         h.option.attr("value", "auto").children("auto"),
                         h.option.attr("value", "plan").children("plan"),
                       ),
-                    h.select
-                      .attr("aria-label", "Session scope")
-                      .value(own.sessionScope)
-                      .on("change", ({ value }) =>
-                        ControlPlaneMessage.ChangedNewBotField({ field: "sessionScope", value }),
-                      )
-                      .children(
-                        h.option.attr("value", "per_task").children("Session: Per task"),
-                        h.option.attr("value", "per_run").children("Session: Fresh every run"),
-                        h.option.attr("value", "persistent").children("Session: Persistent"),
-                      ),
+                    kind === "task_bot" &&
+                      h.select
+                        .attr("aria-label", "Session scope")
+                        .value(own.sessionScope)
+                        .on("change", ({ value }) =>
+                          ControlPlaneMessage.ChangedNewBotField({ field: "sessionScope", value }),
+                        )
+                        .children(
+                          h.option.attr("value", "per_task").children("Session: Per task"),
+                          h.option.attr("value", "per_run").children("Session: Fresh every run"),
+                        ),
                   ),
                   h.textarea
                     .attr("aria-label", "Role instructions")
@@ -2342,26 +2369,37 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 ),
             }),
           ),
-          h.div
-            .class("row-gap")
+          Predicate.isNotNull(model.error) &&
+            h.p.attr("role", "alert").class("jira-error").children(model.error),
+          h.footer
+            .class("create-dialog-foot")
             .children(
-              h.button
-                .attr("type", "submit")
-                .class("btn btn-primary")
-                .disabled(h.isRunning(RegisterBot))
-                .children("Create Bot"),
               h.button
                 .attr("type", "button")
                 .class("btn")
-                .on("click", ControlPlaneMessage.ClosedNewBotForm())
-                .children("Cancel"),
+                .on("click", ControlPlaneMessage.ReturnedToCreateType())
+                .children("← Back"),
+              h.div
+                .class("row-gap")
+                .children(
+                  h.button
+                    .attr("type", "button")
+                    .class("btn")
+                    .on("click", ControlPlaneMessage.ClosedCreateDialog())
+                    .children("Cancel"),
+                  h.button
+                    .attr("type", "submit")
+                    .class("btn btn-primary")
+                    .disabled(h.isRunning(RegisterBot))
+                    .children("Create Bot"),
+                ),
             ),
         );
     };
 
-    const renderNewSessionForm = (project: ProjectConfig) => {
-      const form = model.newSessionForm;
-      if (form._tag !== "Open" || form.projectId !== project.id) return false;
+    const renderNewSessionFormFields = (form: NewSessionForm) => {
+      const projectName =
+        model.projects.find((p) => p.id === form.projectId)?.name ?? form.projectId;
       const {
         harnessValue,
         models,
@@ -2379,8 +2417,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           }),
         )(form.target);
       return h.form
-        .attr("aria-label", `New one-off chat in ${project.name}`)
-        .class("new-bot-form new-bot-inline")
+        .attr("aria-label", `New one-off chat in ${projectName}`)
+        .class("create-dialog-form")
         .on("submit", ControlPlaneMessage.SubmittedNewSession())
         .children(
           h.input
@@ -2420,87 +2458,183 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               ControlPlaneMessage.ChangedNewSessionField({ field: "model", value }),
             )
             .children(...models.map((m) => h.option.key(m).attr("value", m).children(m))),
-          h.div
-            .class("row-gap")
+          Predicate.isNotNull(model.error) &&
+            h.p.attr("role", "alert").class("jira-error").children(model.error),
+          h.footer
+            .class("create-dialog-foot")
             .children(
-              h.button
-                .attr("type", "submit")
-                .class("btn btn-primary")
-                .disabled(h.isRunning(CreateChatSession))
-                .children("Start Chat"),
               h.button
                 .attr("type", "button")
                 .class("btn")
-                .on("click", ControlPlaneMessage.ClosedNewSessionForm())
-                .children("Cancel"),
+                .on("click", ControlPlaneMessage.ReturnedToCreateType())
+                .children("← Back"),
+              h.div
+                .class("row-gap")
+                .children(
+                  h.button
+                    .attr("type", "button")
+                    .class("btn")
+                    .on("click", ControlPlaneMessage.ClosedCreateDialog())
+                    .children("Cancel"),
+                  h.button
+                    .attr("type", "submit")
+                    .class("btn btn-primary")
+                    .disabled(h.isRunning(CreateChatSession))
+                    .children("Start Chat"),
+                ),
             ),
         );
     };
 
-    const renderRunDrawer = (task: TaskRecord) => {
-      const traces = model.toolTraces[task.id] ?? [];
-      const streamingDelta = model.deltas[task.id];
-      const fullOutput = Match.type<TaskRecord["state"]>().pipe(
-        Match.tagsExhaustive({
-          Running: () => streamingDelta ?? "Running...",
-          WaitingApproval: () => streamingDelta ?? "Waiting for tool approval...",
-          Done: (s) => s.output,
-          Failed: (s) => (s.output.length > 0 ? `${s.output}\n\nError: ${s.error}` : s.error),
-          Cancelled: (s) => (s.output.length > 0 ? `${s.output}\n\n(Cancelled)` : "Cancelled"),
-        }),
-      )(task.state);
-
-      const sessionId = task.state.sessionId;
-
-      return h.aside
-        .attr("aria-label", "Task Details")
-        .class("drawer")
-        .children(
-          h.div
-            .class("drawer-header")
+    const renderCreateDialog = () => {
+      const createState = model.createDialog;
+      return Dialog(h, {
+        key: "create",
+        props: { open: createState._tag !== "Closed", id: CREATE_DIALOG_ID },
+        onEmit: {
+          RequestedOpen: () => undefined,
+          RequestedClose: () => ControlPlaneMessage.ClosedCreateDialog(),
+          Settled: () => undefined,
+        },
+        view: (dialog) => {
+          const content = Match.type<CreateDialogState>().pipe(
+            Match.tagsExhaustive({
+              Closed: () => [],
+              ChooseType: ({ projectId }) => {
+                const projectName =
+                  model.projects.find((p) => p.id === projectId)?.name ?? projectId;
+                return [
+                  h.header
+                    .class("jira-dialog-head")
+                    .children(
+                      h.div.children(
+                        h.span.class("create-step-badge").children("Step 1 of 2"),
+                        dialog
+                          .title(h.h2.class("jira-dialog-title"))
+                          .children(`New in ${projectName}`),
+                        dialog
+                          .description(h.p.class("role-note"))
+                          .children("Pick how this bot or chat manages its session context."),
+                      ),
+                      dialog
+                        .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
+                        .children("×"),
+                    ),
+                  h.div.class("create-type-grid").children(
+                    h.button
+                      .attr("type", "button")
+                      .class("create-type-card")
+                      .on("click", ControlPlaneMessage.PickedCreateKind({ kind: "persistent_bot" }))
+                      .children(
+                        h.div
+                          .class("create-type-head")
+                          .children(
+                            h.span.class("create-type-title").children("Persistent bot"),
+                            h.span.class("chip").children("Persistent"),
+                          ),
+                        h.p
+                          .class("create-type-desc")
+                          .children(
+                            "Keeps one long-lived session across turns. Ideal for a lead or coordinator.",
+                          ),
+                      ),
+                    h.button
+                      .attr("type", "button")
+                      .class("create-type-card")
+                      .on("click", ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }))
+                      .children(
+                        h.div
+                          .class("create-type-head")
+                          .children(
+                            h.span.class("create-type-title").children("Task-based bot"),
+                            h.span.class("chip").children("Per task"),
+                          ),
+                        h.p
+                          .class("create-type-desc")
+                          .children(
+                            "Fresh context per task or run. Ideal for builders, reviewers, and specialists.",
+                          ),
+                      ),
+                    h.button
+                      .attr("type", "button")
+                      .class("create-type-card")
+                      .on("click", ControlPlaneMessage.PickedCreateKind({ kind: "one_off" }))
+                      .children(
+                        h.div
+                          .class("create-type-head")
+                          .children(
+                            h.span.class("create-type-title").children("One-off chat"),
+                            h.span.class("chip").children("Standalone"),
+                          ),
+                        h.p
+                          .class("create-type-desc")
+                          .children(
+                            "Quick standalone conversation separate from your bots' context. Archive anytime.",
+                          ),
+                      ),
+                  ),
+                ];
+              },
+              Bot: ({ kind, form }) => [
+                h.header
+                  .class("jira-dialog-head")
+                  .children(
+                    h.div.children(
+                      h.span.class("create-step-badge").children("Step 2 of 2"),
+                      dialog
+                        .title(h.h2.class("jira-dialog-title"))
+                        .children(
+                          kind === "persistent_bot" ? "New persistent bot" : "New task-based bot",
+                        ),
+                      dialog
+                        .description(h.p.class("role-note"))
+                        .children(
+                          kind === "persistent_bot"
+                            ? "Keeps one persistent session across turns."
+                            : "Starts fresh context per task or run.",
+                        ),
+                    ),
+                    dialog
+                      .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
+                      .children("×"),
+                  ),
+                renderNewBotFormFields(form, kind),
+              ],
+              OneOff: ({ form }) => [
+                h.header
+                  .class("jira-dialog-head")
+                  .children(
+                    h.div.children(
+                      h.span.class("create-step-badge").children("Step 2 of 2"),
+                      dialog.title(h.h2.class("jira-dialog-title")).children("New one-off chat"),
+                      dialog
+                        .description(h.p.class("role-note"))
+                        .children("Standalone session separate from your bots' context."),
+                    ),
+                    dialog
+                      .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
+                      .children("×"),
+                  ),
+                renderNewSessionFormFields(form),
+              ],
+            }),
+          )(createState);
+          return h.div
+            .class("jira-dialog-host")
             .children(
-              h.div
-                .class("row-gap")
-                .children(
-                  h.strong.children("Run details"),
-                  h.span.class(runStatusClass(task.state)).children(runStatusLabel(task.state)),
+              dialog
+                .portal(h.div)
+                ?.children(
+                  dialog.backdrop(h.div.class("jira-backdrop")),
+                  dialog
+                    .viewport(h.div.class("jira-viewport"))
+                    .children(
+                      dialog.popup(h.div.class("jira-dialog create-dialog")).children(...content),
+                    ),
                 ),
-              h.button
-                .attr("type", "button")
-                .class("btn")
-                .attr("aria-label", "Close task details")
-                .on("click", ControlPlaneMessage.ClosedDrawer())
-                .children("Close"),
-            ),
-          h.div.class("drawer-body").children(
-            Predicate.isNotUndefined(sessionId) &&
-              h.div
-                .class("drawer-section")
-                .children(
-                  h.div.class("drawer-label").children("Session ID"),
-                  h.code.class("drawer-code").children(sessionId),
-                ),
-            traces.length > 0 &&
-              h.div.class("drawer-section").children(
-                h.div.class("drawer-label").children(`Tool Calls (${traces.length})`),
-                h.div.class("drawer-logs").children(
-                  ...traces.map((entry) => {
-                    const meta = toolTraceMeta(entry.status);
-                    return h.div
-                      .key(entry.toolCallId)
-                      .class("drawer-log-line")
-                      .children(`${meta.icon} ${entry.name} (${entry.status})`);
-                  }),
-                ),
-              ),
-            h.div
-              .class("drawer-section")
-              .children(
-                h.div.class("drawer-label").children("Output"),
-                h.pre.class("drawer-output").children(fullOutput || "(no output yet)"),
-              ),
-          ),
-        );
+            );
+        },
+      });
     };
 
     const renderActivity = (entry: WorkTaskActivity, index: number) => {
@@ -2780,7 +2914,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 .children("Inspect"),
             ),
           ),
-      h.main.class(hasDrawer ? "shell shell-with-drawer" : "shell").children(
+      h.main.class("shell").children(
         renderProjectRail(),
         h.aside
           .attr("aria-label", model.workspaceArea === "routines" ? "Routines" : "Project")
@@ -2852,17 +2986,20 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                 .class(sessionStatus(selectedChatSession.id).badgeClass)
                                 .children(sessionStatus(selectedChatSession.id).badgeText),
                             ),
-                          h.button
-                            .attr("type", "button")
-                            .class("btn btn-sm")
-                            .disabled(h.isRunning(ArchiveChatSession))
-                            .on(
-                              "click",
-                              ControlPlaneMessage.RequestedArchiveSession({
-                                chatSessionId: selectedChatSession.id,
-                              }),
-                            )
-                            .children("Close chat"),
+                          h.div.class("row-gap").children(
+                            renderContextMeter(selectedChatSession.contextUsage),
+                            h.button
+                              .attr("type", "button")
+                              .class("btn btn-sm")
+                              .disabled(h.isRunning(ArchiveChatSession))
+                              .on(
+                                "click",
+                                ControlPlaneMessage.RequestedArchiveSession({
+                                  chatSessionId: selectedChatSession.id,
+                                }),
+                              )
+                              .children("Close chat"),
+                          ),
                         )
                       : Predicate.isNotUndefined(selectedBot)
                         ? h.div.class("chat-header-row").children(
@@ -2885,27 +3022,25 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                 ),
                               ),
                             ),
-                            Option.exists(
-                              selectedBotSettings,
-                              (s) => s.sessionScope !== "per_run",
-                            ) &&
-                              model.chatSessions.some(
-                                (s) =>
-                                  !s.archived &&
-                                  (s.owner._tag === "Bot" || s.owner._tag === "WorkTask") &&
-                                  s.owner.botId === selectedBot.id,
+                            h.div.class("row-gap").children(
+                              renderContextMeter(activeBotSession?.contextUsage),
+                              Option.exists(
+                                selectedBotSettings,
+                                (s) => s.sessionScope !== "per_run",
                               ) &&
-                              h.button
-                                .attr("type", "button")
-                                .class("btn btn-sm")
-                                .disabled(h.isRunning(ResetBotSession))
-                                .on(
-                                  "click",
-                                  ControlPlaneMessage.RequestedResetBotSession({
-                                    botId: selectedBot.id,
-                                  }),
-                                )
-                                .children("Reset session"),
+                                Predicate.isNotUndefined(activeBotSession) &&
+                                h.button
+                                  .attr("type", "button")
+                                  .class("btn btn-sm")
+                                  .disabled(h.isRunning(ResetBotSession))
+                                  .on(
+                                    "click",
+                                    ControlPlaneMessage.RequestedResetBotSession({
+                                      botId: selectedBot.id,
+                                    }),
+                                  )
+                                  .children("Reset session"),
+                            ),
                           )
                         : h.div
                             .class("chat-header-row")
@@ -2933,7 +3068,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
                             : Predicate.isNotUndefined(selectedBot)
                               ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
-                              : "No clanker selected. Add a bot or start a + Chat in the sidebar to begin.",
+                              : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
                         ),
                       ),
                     ...visibleTurns.map(renderSessionTurn),
@@ -2971,11 +3106,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                         .children("Send"),
                     ),
                 ),
-        model.sidebarTab === "sessions" &&
-          Predicate.isNotUndefined(selectedRun) &&
-          renderRunDrawer(selectedRun),
       ),
       renderJiraDialog(),
+      renderCreateDialog(),
       renderRolesDialog(),
     );
   },
