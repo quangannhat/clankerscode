@@ -29,14 +29,14 @@ const lead = Schema.decodeUnknownSync(BotConfig)({
   projectId: "proj",
   name: "@lead",
   target: { _tag: "Claude", model: "claude-opus-4-6" },
-  mode: "default",
+  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 const reviewer = Schema.decodeUnknownSync(BotConfig)({
   id: "reviewer",
   projectId: "proj",
   name: "@reviewer",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  mode: "plan",
+  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
 });
 const mcpUrl = Schema.decodeUnknownSync(NonBlankString)("http://localhost/mcp");
 

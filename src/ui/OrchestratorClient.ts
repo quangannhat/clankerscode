@@ -15,6 +15,9 @@ import {
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
+  type Role,
+  type RoleId,
+  type RoleInput,
   type ProjectId,
   SendToChatSessionInput,
   TaskId,
@@ -76,6 +79,10 @@ export class OrchestratorClient extends Context.Service<
     readonly registerProject: (config: ProjectConfig) => Effect.Effect<void, ClientError>;
     readonly listBots: () => Effect.Effect<ReadonlyArray<BotConfig>, ClientError>;
     readonly registerBot: (config: BotConfig) => Effect.Effect<void, ClientError>;
+    readonly listRoles: () => Effect.Effect<ReadonlyArray<Role>, ClientError>;
+    readonly createRole: (role: RoleInput) => Effect.Effect<Role, ClientError>;
+    readonly updateRole: (role: Role) => Effect.Effect<void, ClientError>;
+    readonly removeRole: (roleId: RoleId) => Effect.Effect<void, ClientError>;
     readonly listChatSessions: () => Effect.Effect<ReadonlyArray<ChatSession>, ClientError>;
     readonly createChatSession: (
       input: CreateChatSessionInput,
@@ -140,6 +147,10 @@ export class OrchestratorClient extends Context.Service<
       registerProject: (config) => rpc.RegisterProject(config).pipe(Effect.mapError(toClientError)),
       listBots: () => rpc.ListBots().pipe(Effect.mapError(toClientError)),
       registerBot: (config) => rpc.RegisterBot(config).pipe(Effect.mapError(toClientError)),
+      listRoles: () => rpc.ListRoles().pipe(Effect.mapError(toClientError)),
+      createRole: (role) => rpc.CreateRole({ role }).pipe(Effect.mapError(toClientError)),
+      updateRole: (role) => rpc.UpdateRole({ role }).pipe(Effect.mapError(toClientError)),
+      removeRole: (roleId) => rpc.RemoveRole({ roleId }).pipe(Effect.mapError(toClientError)),
       listChatSessions: () => rpc.ListChatSessions().pipe(Effect.mapError(toClientError)),
       createChatSession: (input) =>
         rpc.CreateChatSession(input).pipe(Effect.mapError(toClientError)),

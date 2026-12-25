@@ -1,10 +1,26 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-node";
-import { Clock, Context, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
+import { Clock, Context, Effect, FileSystem, Layer, Option, Path, Predicate, Schema } from "effect";
 import { SqlClient, type SqlError } from "effect/sql";
-import { BotConfig, ChatSession, ProjectConfig, TaskRecord, WorkTask } from "./schema.ts";
+import { NonBlankString, PermissionMode } from "../harness/schema.ts";
+import { STARTER_ROLES } from "./roles.ts";
+import {
+  BotConfig,
+  BotOwnRole,
+  BotRole,
+  BotSharedRole,
+  ChatSession,
+  ProjectConfig,
+  Role,
+  type RoleId,
+  SessionScope,
+  TaskRecord,
+  WorkTask,
+} from "./schema.ts";
 
 export interface StoreSnapshot {
   readonly projects: ReadonlyArray<ProjectConfig>;
+  /** Shared by every project, in the order they were made. */
+  readonly roles: ReadonlyArray<Role>;
   readonly bots: ReadonlyArray<BotConfig>;
   readonly chatSessions: ReadonlyArray<ChatSession>;
   readonly tasks: ReadonlyArray<TaskRecord>;
@@ -12,6 +28,7 @@ export interface StoreSnapshot {
   readonly nextCounter: number;
   readonly nextWorkTaskCounter: number;
   readonly nextChatSessionCounter: number;
+  readonly nextRoleCounter: number;
 }
 
 const ProjectJson = Schema.fromJsonString(ProjectConfig);
@@ -19,6 +36,7 @@ const BotJson = Schema.fromJsonString(BotConfig);
 const ChatSessionJson = Schema.fromJsonString(ChatSession);
 const TaskJson = Schema.fromJsonString(TaskRecord);
 const WorkTaskJson = Schema.fromJsonString(WorkTask);
+const RoleJson = Schema.fromJsonString(Role);
 
 const encodeProject = Schema.encodeUnknownEffect(ProjectJson);
 const decodeProject = Schema.decodeUnknownEffect(ProjectJson);
@@ -30,6 +48,23 @@ const encodeTask = Schema.encodeUnknownEffect(TaskJson);
 const decodeTask = Schema.decodeUnknownEffect(TaskJson);
 const encodeWorkTask = Schema.encodeUnknownEffect(WorkTaskJson);
 const decodeWorkTask = Schema.decodeUnknownEffect(WorkTaskJson);
+const encodeRole = Schema.encodeUnknownEffect(RoleJson);
+const decodeRole = Schema.decodeUnknownEffect(RoleJson);
+
+/** How bots were stored before roles were shared: settings on each bot. */
+/** Each old setting is read on its own, so one bad field can't reset the others. */
+const LegacyBotRow = Schema.fromJsonString(
+  Schema.Struct({
+    mode: Schema.optionalKey(Schema.Unknown),
+    systemPrompt: Schema.optionalKey(Schema.Unknown),
+    sessionScope: Schema.optionalKey(Schema.Unknown),
+  }),
+);
+const decodeLegacyBotRow = Schema.decodeUnknownEffect(LegacyBotRow);
+const decodeLegacyMode = Schema.decodeUnknownOption(PermissionMode);
+const decodeLegacyPrompt = Schema.decodeUnknownOption(NonBlankString);
+const decodeLegacyScope = Schema.decodeUnknownOption(SessionScope);
+const encodeBotRole = Schema.encodeUnknownEffect(Schema.fromJsonString(BotRole));
 
 const RowSchema = Schema.Struct({
   data: Schema.String,
@@ -209,6 +244,52 @@ const Migrations = SqliteMigrator.layer({
         }
       }
     }),
+    // Roles shared across projects, starting with the built-in ones. A bot made
+    // from a preset (its prompt and mode match a starter role) takes that role,
+    // session scope included: it is that role now. Any other keeps its settings
+    // as its own; a setting that can't be read gets its default.
+    "0006_roles": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE roles (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`;
+      yield* Effect.forEach(STARTER_ROLES, (role, index) =>
+        Effect.gen(function* () {
+          const json = yield* encodeRole(role);
+          yield* sql`INSERT INTO roles (id, data, created_at) VALUES (${role.id}, ${json}, ${index})`;
+        }),
+      );
+      const bots = yield* sql<{ readonly id: string; readonly data: string }>`
+        SELECT id, data FROM bots`;
+      yield* Effect.forEach(bots, (bot) =>
+        Effect.gen(function* () {
+          const row = yield* decodeLegacyBotRow(bot.data).pipe(
+            Effect.orElseSucceed((): typeof LegacyBotRow.Type => ({})),
+          );
+          const legacy = {
+            mode: Option.getOrElse(decodeLegacyMode(row.mode), () => "default" as const),
+            systemPrompt: Option.getOrUndefined(decodeLegacyPrompt(row.systemPrompt)),
+            sessionScope: Option.getOrUndefined(decodeLegacyScope(row.sessionScope)),
+          };
+          const starter = STARTER_ROLES.find(
+            (role) => role.systemPrompt === legacy.systemPrompt && role.mode === legacy.mode,
+          );
+          const own = { mode: legacy.mode, sessionScope: legacy.sessionScope ?? "per_task" };
+          const role: BotRole = Predicate.isNotUndefined(starter)
+            ? BotSharedRole.make({ roleId: starter.id })
+            : Predicate.isUndefined(legacy.systemPrompt)
+              ? BotOwnRole.make(own)
+              : BotOwnRole.make({ ...own, systemPrompt: legacy.systemPrompt });
+          const roleJson = yield* encodeBotRole(role);
+          yield* sql`UPDATE bots SET data = json_set(
+              json_remove(data, '$.mode', '$.systemPrompt', '$.sessionScope'),
+              '$.role', json(${roleJson})
+            ) WHERE id = ${bot.id}`;
+        }),
+      );
+    }),
   }),
 });
 
@@ -263,6 +344,8 @@ export class OrchestratorStore extends Context.Service<
     readonly loadSnapshot: () => Effect.Effect<StoreSnapshot>;
     readonly saveProject: (project: ProjectConfig) => Effect.Effect<void>;
     readonly saveBot: (bot: BotConfig) => Effect.Effect<void>;
+    readonly saveRole: (role: Role) => Effect.Effect<void>;
+    readonly deleteRole: (roleId: RoleId) => Effect.Effect<void>;
     readonly saveChatSession: (session: ChatSession) => Effect.Effect<void>;
     readonly saveTask: (task: TaskRecord) => Effect.Effect<void>;
     readonly saveWorkTask: (workTask: WorkTask) => Effect.Effect<void>;
@@ -274,6 +357,7 @@ export class OrchestratorStore extends Context.Service<
       loadSnapshot: () =>
         Effect.succeed({
           projects: [],
+          roles: STARTER_ROLES,
           bots: [],
           chatSessions: [],
           tasks: [],
@@ -281,9 +365,12 @@ export class OrchestratorStore extends Context.Service<
           nextCounter: 0,
           nextWorkTaskCounter: 0,
           nextChatSessionCounter: 0,
+          nextRoleCounter: 0,
         }),
       saveProject: () => Effect.void,
       saveBot: () => Effect.void,
+      saveRole: () => Effect.void,
+      deleteRole: () => Effect.void,
       saveChatSession: () => Effect.void,
       saveTask: () => Effect.void,
       saveWorkTask: () => Effect.void,
@@ -308,6 +395,9 @@ export class OrchestratorStore extends Context.Service<
           const projectRows = yield* selectData(
             sql`SELECT data FROM projects ORDER BY created_at ASC`,
           );
+          const roleRows = yield* selectData(
+            sql`SELECT data FROM roles ORDER BY created_at ASC, rowid ASC`,
+          );
           const botRows = yield* selectData(sql`SELECT data FROM bots ORDER BY created_at ASC`);
           const sessionRows = yield* selectData(
             sql`SELECT data FROM chat_sessions ORDER BY rowid ASC`,
@@ -319,6 +409,9 @@ export class OrchestratorStore extends Context.Service<
 
           const projects = yield* Effect.forEach(projectRows, (r) =>
             decodeProject(r.data).pipe(Effect.orDie),
+          );
+          const roles = yield* Effect.forEach(roleRows, (r) =>
+            decodeRole(r.data).pipe(Effect.orDie),
           );
           const bots = yield* Effect.forEach(botRows, (r) => decodeBot(r.data).pipe(Effect.orDie));
           const chatSessions = yield* Effect.forEach(sessionRows, (r) =>
@@ -333,6 +426,7 @@ export class OrchestratorStore extends Context.Service<
 
           return {
             projects,
+            roles,
             bots,
             chatSessions,
             tasks,
@@ -348,6 +442,10 @@ export class OrchestratorStore extends Context.Service<
             nextChatSessionCounter: extractMaxNumber(
               chatSessions.map((s) => s.id),
               "sess-",
+            ),
+            nextRoleCounter: extractMaxNumber(
+              roles.map((r) => r.id),
+              "role-",
             ),
           };
         });
@@ -369,6 +467,19 @@ export class OrchestratorStore extends Context.Service<
             ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data`.pipe(
             Effect.orDie,
           );
+        });
+
+        const saveRole = Effect.fn("OrchestratorStore.sql.saveRole")(function* (role: Role) {
+          const json = yield* encodeRole(role).pipe(Effect.orDie);
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`INSERT INTO roles (id, data, created_at) VALUES (${role.id}, ${json}, ${now})
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data`.pipe(Effect.orDie);
+        });
+
+        const deleteRole = Effect.fn("OrchestratorStore.sql.deleteRole")(function* (
+          roleId: RoleId,
+        ) {
+          yield* sql`DELETE FROM roles WHERE id = ${roleId}`.pipe(Effect.orDie);
         });
 
         const saveChatSession = Effect.fn("OrchestratorStore.sql.saveChatSession")(function* (
@@ -408,6 +519,8 @@ export class OrchestratorStore extends Context.Service<
           loadSnapshot,
           saveProject,
           saveBot,
+          saveRole,
+          deleteRole,
           saveChatSession,
           saveTask,
           saveWorkTask,

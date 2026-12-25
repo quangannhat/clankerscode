@@ -6,6 +6,7 @@ import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { SessionId, SessionReady, TextDelta, TurnCompleted } from "../harness/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
+import { STARTER_ROLES } from "./roles.ts";
 import {
   BotConfig,
   ExternalTaskSource,
@@ -36,7 +37,7 @@ const bot = decodeBot({
   projectId: project.id,
   name: "@lead",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  mode: "default",
+  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
 /** A database path inside a scratch folder that is removed when the scope closes. */
@@ -54,6 +55,9 @@ const rawSql = <A, E>(filename: string, body: Effect.Effect<A, E, SqlClient.SqlC
 const runNode = <A, E>(
   body: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
 ) => Effect.runPromise(body.pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+/** A harness that's never asked to run anything. */
+const noopAdapter = Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty });
 
 describe("OrchestratorStore (SQLite)", () => {
   it("opens a database written before migrations were tracked", async () => {
@@ -249,6 +253,50 @@ describe("OrchestratorStore (SQLite)", () => {
     expect(hydrated.nextTask.state._tag).toBe("Done");
   });
 
+  it("keeps roles you make, change and delete across restarts", async () => {
+    const [first, second] = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const session = Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          return yield* orch.listRoles();
+        });
+        const layer = () =>
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+            Layer.provide(noopAdapter),
+          );
+        const before = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          const lead = (yield* orch.listRoles())[0];
+          if (lead === undefined) return yield* Effect.die("no starter roles");
+          const made = yield* orch.createRole({ ...lead, name: "Scribe", shortName: "Scribe" });
+          yield* orch.updateRole({ ...lead, name: "Boss" });
+          yield* orch.removeRole(STARTER_ROLES[4]!.id);
+          return made;
+        }).pipe(Effect.provide(layer()));
+        const after = yield* session.pipe(Effect.provide(layer()));
+        // A role made after a restart doesn't reuse an id
+        const next = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          const lead = (yield* orch.listRoles())[0];
+          if (lead === undefined) return yield* Effect.die("no roles");
+          return yield* orch.createRole({ ...lead, name: "Another" });
+        }).pipe(Effect.provide(layer()));
+        return [{ made: before.id, roles: after.map((r) => [r.id, r.name]) }, next.id] as const;
+      }),
+    );
+    expect(first.made).toBe("role-1");
+    expect(first.roles).toEqual([
+      ["lead", "Boss"],
+      ["builder", "Builder / Implementer"],
+      ["reviewer", "Reviewer (Read-Only)"],
+      ["researcher", "Researcher / Explorer"],
+      ["role-1", "Scribe"],
+    ]);
+    expect(second).toBe("role-2");
+  });
+
   it("migrates legacy v2 tasks through 0003_chat_sessions with chatSessionId undefined", async () => {
     const snapshot = await runNode(
       Effect.gen(function* () {
@@ -277,9 +325,23 @@ describe("OrchestratorStore (SQLite)", () => {
                 projectId: project.id,
                 name: bot.name,
                 target: bot.target,
-                mode: bot.mode,
+                mode: "default",
               }),
               created_at: 1,
+            })}`;
+            // Made from the old Reviewer preset: its prompt and mode match the starter role.
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: "bot-reviewer",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "bot-reviewer",
+                projectId: project.id,
+                name: "@reviewer",
+                target: bot.target,
+                mode: "plan",
+                systemPrompt: STARTER_ROLES[2]?.systemPrompt,
+              }),
+              created_at: 2,
             })}`;
             yield* sql`INSERT INTO tasks ${sql.insert({
               id: "task-1",
@@ -328,7 +390,12 @@ describe("OrchestratorStore (SQLite)", () => {
       }),
     );
 
-    expect(snapshot.bots[0]?.sessionScope).toBe("per_task");
+    // Bots kept their settings: the preset one shares the role, the other has its own.
+    expect(snapshot.roles.map((r) => r.id)).toEqual(STARTER_ROLES.map((r) => r.id));
+    expect(snapshot.bots.map((b) => b.role)).toEqual([
+      { _tag: "Own", mode: "default", sessionScope: "per_task" },
+      { _tag: "Shared", roleId: "reviewer" },
+    ]);
     expect(snapshot.tasks).toHaveLength(2);
     expect(snapshot.tasks[0]?.id).toBe(decodeTaskId("task-1"));
     expect(snapshot.tasks[0]?.owner).toEqual({ _tag: "Bot", botId: bot.id });

@@ -15,6 +15,9 @@ import {
   OrchestratorEvent,
   ProjectConfig,
   ProjectId,
+  Role,
+  RoleId,
+  RoleInput,
   SendToChatSessionInput,
   TaskId,
   TaskRecord,
@@ -61,6 +64,21 @@ export class OrchestratorRpcs extends RpcGroup.make(
   }),
   Rpc.make("RegisterBot", {
     payload: BotConfig,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ListRoles", {
+    success: Schema.Array(Role),
+  }),
+  Rpc.make("CreateRole", {
+    payload: { role: RoleInput },
+    success: Role,
+  }),
+  Rpc.make("UpdateRole", {
+    payload: { role: Role },
+    error: OrchestratorError,
+  }),
+  Rpc.make("RemoveRole", {
+    payload: { roleId: RoleId },
     error: OrchestratorError,
   }),
   Rpc.make("ListChatSessions", {

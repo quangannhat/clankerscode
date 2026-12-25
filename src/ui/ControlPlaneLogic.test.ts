@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
+import { STARTER_ROLES } from "../orchestrator/roles.ts";
 import {
   SessionId,
   SessionReady,
@@ -21,6 +22,7 @@ import {
   ApprovalId,
   BotConfig,
   ProjectConfig,
+  RoleId,
   TaskId,
   TaskRecord,
   TaskTextDelta,
@@ -35,13 +37,17 @@ import {
   WorkTaskDispatchedActivity,
   WorkTaskId,
   WorkTaskUpdated,
+  RoleRemoved,
 } from "../orchestrator/schema.ts";
 import {
   BrowseDirectory,
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
+  CreateRole,
   CreateWorkTask,
+  RemoveRole,
+  UpdateRole,
   DelegateTask,
   ImportJiraIssues,
   LinkJiraProject,
@@ -84,7 +90,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  mode: "default",
+  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
 const geminiBot = decodeBot({
@@ -92,7 +98,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Bot",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  mode: "plan",
+  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
 });
 
 describe("ControlPlaneLogic", () => {
@@ -104,6 +110,7 @@ describe("ControlPlaneLogic", () => {
         s.expectExact(LoadSnapshot).resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
             chatSessions: [],
@@ -150,6 +157,89 @@ describe("ControlPlaneLogic", () => {
     );
   });
 
+  it("edits, makes and removes shared roles, and keeps forms on roles that exist", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const [lead, builder] = STARTER_ROLES;
+        if (lead === undefined || builder === undefined) return yield* Effect.die("roles");
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        // Opens on the first role; edits change only the draft until saved
+        s.send(ControlPlaneMessage.OpenedRoles());
+        expect(s.model.rolesDialog).toMatchObject({
+          editing: { _tag: "Existing", roleId: "lead" },
+          draft: { name: "Lead / Coordinator" },
+        });
+        s.send(ControlPlaneMessage.ChangedRoleField({ field: "name", value: " Boss " }))
+          .send(ControlPlaneMessage.ChangedRoleField({ field: "hat", value: "hardhat" }))
+          .send(ControlPlaneMessage.ChangedRoleField({ field: "hat", value: "sombrero" }))
+          .send(ControlPlaneMessage.ChangedRoleField({ field: "mode", value: "plan" }))
+          .send(ControlPlaneMessage.SubmittedRole())
+          .expectExact(UpdateRole);
+        expect(s.pending[0]?.command.args).toEqual({
+          role: { ...lead, name: "Boss", mode: "plan", gear: { ...lead.gear, hat: "hardhat" } },
+        });
+        expect(s.model.roles[0]?.name).toBe("Lead / Coordinator");
+        s.resolve(UpdateRole, ControlPlaneMessage.RoleUpdated({ role: { ...lead, name: "Boss" } }));
+        expect(s.model.roles[0]?.name).toBe("Boss");
+
+        // A new role needs its text filled in before it's made
+        s.send(ControlPlaneMessage.StartedNewRole()).send(ControlPlaneMessage.SubmittedRole());
+        expect(s.model.error).toContain("A role needs");
+        expect(s.pending).toHaveLength(0);
+        for (const [field, value] of [
+          ["name", "Docs writer"],
+          ["shortName", "Docs"],
+          ["botName", "@docs"],
+          ["systemPrompt", "Write the docs."],
+        ] as const) {
+          s.send(ControlPlaneMessage.ChangedRoleField({ field, value }));
+        }
+        s.send(ControlPlaneMessage.SubmittedRole()).expectExact(CreateRole);
+        const docs = { ...lead, ...builder, id: RoleId.make("role-1"), name: "Docs writer" };
+        s.resolve(CreateRole, ControlPlaneMessage.RoleCreated({ role: docs }));
+        expect(s.model.rolesDialog).toMatchObject({
+          editing: { _tag: "Existing", roleId: "role-1" },
+        });
+
+        // A new bot in a role that then goes away keeps what the role said, as its own
+        s.send(ControlPlaneMessage.OpenedNewBotForm({ projectId: mainProject.id })).send(
+          ControlPlaneMessage.PickedBotRole({ roleId: docs.id }),
+        );
+        expect(s.model.newBotForm).toMatchObject({ role: { roleId: "role-1" } });
+        s.send(ControlPlaneMessage.RequestedRoleRemoval({ roleId: docs.id })).expectExact(
+          RemoveRole,
+        );
+        s.resolve(RemoveRole, ControlPlaneMessage.RoleDeleted({ roleId: docs.id }));
+        expect(s.model.rolesDialog).toMatchObject({ editing: { roleId: "lead" } });
+        expect(s.model.newBotForm).toMatchObject({
+          name: docs.botName,
+          role: { _tag: "Own", mode: docs.mode, systemPrompt: docs.systemPrompt },
+        });
+
+        // Removed elsewhere: the event does the same
+        s.send(ControlPlaneMessage.PickedRoleToEdit({ roleId: builder.id })).send(
+          ControlPlaneMessage.ReceivedEvent({ event: RoleRemoved.make({ roleId: builder.id }) }),
+        );
+        expect(s.model.roles.map((r) => r.id)).not.toContain("builder");
+        expect(s.model.rolesDialog).toMatchObject({ editing: { roleId: "lead" } });
+        s.send(ControlPlaneMessage.ClosedRoles());
+        expect(s.model.rolesDialog._tag).toBe("Closed");
+      }).pipe(Effect.scoped),
+    );
+  });
+
   it("dispatches approvals, cancellations, and clears errors on bot switch", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -157,6 +247,7 @@ describe("ControlPlaneLogic", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
             chatSessions: [],
@@ -195,6 +286,7 @@ describe("ControlPlaneLogic", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot],
             chatSessions: [],
@@ -277,19 +369,34 @@ describe("ControlPlaneLogic", () => {
           expect(s.model.newBotForm.projectId).toBe(newProj.id);
         }
 
+        // A new bot starts in the first role, named as it suggests
+        expect(s.model.newBotForm).toMatchObject({
+          name: "@lead",
+          role: { _tag: "Shared", roleId: "lead" },
+        });
+
         // Invalid bot form shows validation error without issuing command
-        s.send(ControlPlaneMessage.SubmittedNewBot());
+        s.send(ControlPlaneMessage.ChangedNewBotField({ field: "name", value: " " })).send(
+          ControlPlaneMessage.SubmittedNewBot(),
+        );
         expect(s.model.error).toContain("Invalid bot configuration");
         expect(s.pending).toHaveLength(0);
 
-        // Applying a role preset fills default name, mode, and instructions
-        s.send(ControlPlaneMessage.AppliedBotRolePreset({ presetId: "reviewer" }));
-        expect(s.model.newBotForm._tag).toBe("Open");
-        if (s.model.newBotForm._tag === "Open") {
-          expect(s.model.newBotForm.name).toBe("@reviewer");
-          expect(s.model.newBotForm.mode).toBe("plan");
-          expect(s.model.newBotForm.systemPrompt).toContain("read-only");
-        }
+        // Picking a role names the bot after it; the role's settings aren't edited here
+        s.send(ControlPlaneMessage.PickedBotRole({ roleId: STARTER_ROLES[2]!.id })).send(
+          ControlPlaneMessage.ChangedNewBotField({ field: "mode", value: "default" }),
+        );
+        expect(s.model.newBotForm).toMatchObject({
+          name: "@reviewer",
+          role: { _tag: "Shared", roleId: "reviewer" },
+        });
+
+        // Its own settings start from that role, to change from there
+        s.send(ControlPlaneMessage.PickedBotRole({ roleId: null }));
+        expect(s.model.newBotForm).toMatchObject({
+          name: "@reviewer",
+          role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+        });
 
         s.send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
           .send(
@@ -305,7 +412,12 @@ describe("ControlPlaneLogic", () => {
         expect(registered.name).toBe("@reviewer");
         expect(registered.projectId).toBe(newProj.id);
         expect(String(registered.id)).toBe(`${newProj.id}-reviewer`);
-        expect(registered.systemPrompt).toBe("Review Effect v4 code strictly.");
+        expect(registered.role).toEqual({
+          _tag: "Own",
+          mode: "plan",
+          sessionScope: "per_run",
+          systemPrompt: "Review Effect v4 code strictly.",
+        });
         expect(registered.target._tag).toBe("Gemini");
         // No face picked: the automatic face is the one seeded by the bot id
         expect(registered.avatarSeed).toBe(registered.id);
@@ -488,12 +600,13 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           projectId: sideProject.id,
           name: "Side Bot",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "default",
+          role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
         });
 
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject, sideProject],
             bots: [claudeBot, geminiBot, sideBot],
             chatSessions: [],
@@ -540,6 +653,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         // A reload keeps the project the user is looking at
         s.send(
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject, sideProject],
             bots: [claudeBot, geminiBot, sideBot],
             chatSessions: [],
@@ -560,6 +674,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [],
             bots: [],
             chatSessions: [],
@@ -638,6 +753,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [],
             chatSessions: [],
@@ -800,6 +916,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [],
             chatSessions: [],

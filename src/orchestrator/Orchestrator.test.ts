@@ -43,7 +43,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Reviewer",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  mode: "default",
+  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
 const geminiBot = decodeBot({
@@ -51,7 +51,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Builder",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  mode: "plan",
+  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
 });
 
 describe("Orchestrator", () => {
@@ -648,24 +648,21 @@ describe("Orchestrator", () => {
           projectId: mainProject.id,
           name: "Builder",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "default",
-          sessionScope: "per_task",
+          role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
         });
         const perRunBot = decodeBot({
           id: "bot-per-run",
           projectId: mainProject.id,
           name: "Reviewer",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "plan",
-          sessionScope: "per_run",
+          role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
         });
         const persistentBot = decodeBot({
           id: "bot-persistent",
           projectId: mainProject.id,
           name: "Lead",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "default",
-          sessionScope: "persistent",
+          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
         });
         yield* orch.registerBot(perTaskBot);
         yield* orch.registerBot(perRunBot);
@@ -1068,24 +1065,21 @@ describe("Orchestrator", () => {
           projectId: mainProject.id,
           name: "@master",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "default",
-          sessionScope: "persistent",
+          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
         });
         const dev1 = decodeBot({
           id: "bot-dev-1",
           projectId: mainProject.id,
           name: "@dev1",
           target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-          mode: "auto",
-          sessionScope: "per_task",
+          role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
         });
         const dev2 = decodeBot({
           id: "bot-dev-2",
           projectId: mainProject.id,
           name: "@dev2",
           target: { _tag: "Gemini", model: "gemini-4-neon" },
-          mode: "auto",
-          sessionScope: "per_task",
+          role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
         });
         yield* orch.registerBot(master);
         yield* orch.registerBot(dev1);
@@ -1333,16 +1327,14 @@ describe("Orchestrator", () => {
             projectId: mainProject.id,
             name: "@builder",
             target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-            mode: "auto",
-            sessionScope: "per_task",
+            role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
           });
           const reviewer = decodeBot({
             id: "bot-rev",
             projectId: mainProject.id,
             name: "@reviewer",
             target: { _tag: "Gemini", model: "gemini-4-neon" },
-            mode: "plan",
-            sessionScope: "per_run",
+            role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
           });
           yield* orch.registerBot(builder);
           yield* orch.registerBot(reviewer);
@@ -1423,5 +1415,108 @@ describe("Orchestrator", () => {
     expect(loopLimitReason).toBe("AutoTurnLimitReached");
     // Builder ran: bRun (1) + wakeup (2) + leadRun (3) + leadHold (4) — NO 5th run after cancel!
     expect(leadRunCountAfterCancel).toBe(4);
+  });
+
+  it("runs a bot as its shared role says now, and keeps roles in use", async () => {
+    const requests: Array<TurnRequest> = [];
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        requests.push(request);
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: decodeSessionId(`harness-${requests.length}`) }),
+          TurnCompleted.make({ sessionId: decodeSessionId(`harness-${requests.length}`) }),
+        ]);
+      },
+    });
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        const reviewer = (yield* orch.listRoles()).find((r) => r.id === "reviewer");
+        if (reviewer === undefined) return yield* Effect.die("no reviewer role");
+        const bot = decodeBot({
+          id: "bot-reviewer",
+          projectId: mainProject.id,
+          name: "@reviewer",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          role: { _tag: "Shared", roleId: reviewer.id },
+        });
+        yield* orch.registerBot(bot);
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: bot.id, prompt: "Look" }));
+        // Editing the role changes how the bot runs from its next run
+        yield* orch.updateRole({ ...reviewer, mode: "default", systemPrompt: "New rules." });
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: bot.id, prompt: "Again" }));
+
+        // A bot that keeps its session gets the change too, in that same session
+        const lead = (yield* orch.listRoles()).find((r) => r.id === "lead");
+        if (lead === undefined) return yield* Effect.die("no lead role");
+        const leadBot = decodeBot({
+          ...bot,
+          id: "bot-lead",
+          role: { _tag: "Shared", roleId: "lead" },
+        });
+        yield* orch.registerBot(leadBot);
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: leadBot.id, prompt: "Plan" }));
+        yield* orch.updateRole({ ...lead, mode: "plan", systemPrompt: "Only plan." });
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: leadBot.id, prompt: "Plan more" }));
+        // Writing straight into the bot's session follows the role too
+        const leadSession = (yield* orch.listChatSessions()).find(
+          (cs) => cs.owner._tag === "Bot" && cs.owner.botId === leadBot.id && !cs.archived,
+        );
+        if (leadSession === undefined) return yield* Effect.die("no lead session");
+        yield* orch.updateRole({ ...lead, mode: "default", systemPrompt: "Chat freely." });
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: leadSession.id, prompt: "Hi" }),
+        );
+        // Turning the role fresh-every-run doesn't throw away a session it kept
+        yield* orch.updateRole({ ...lead, mode: "default", sessionScope: "per_run" });
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: leadSession.id, prompt: "Still here?" }),
+        );
+        const keptLeadSession = yield* orch.getChatSession(leadSession.id);
+
+        const inUse = yield* Effect.exit(orch.removeRole(reviewer.id));
+        const unknownRole = yield* Effect.exit(
+          orch.registerBot(
+            decodeBot({ ...bot, id: "bot-lost", role: { _tag: "Shared", roleId: "nope" } }),
+          ),
+        );
+        const made = yield* orch.createRole({
+          ...reviewer,
+          name: "Docs writer",
+          shortName: "Docs",
+          botName: "@docs",
+        });
+        const afterCreate = (yield* orch.listRoles()).map((r) => r.id);
+        yield* orch.removeRole(made.id);
+        const afterRemove = (yield* orch.listRoles()).map((r) => r.id);
+        return { inUse, unknownRole, made, afterCreate, afterRemove, keptLeadSession };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(requests.map((r) => [r.mode, r.systemPrompt])).toEqual([
+      ["plan", expect.stringContaining("read-only")],
+      ["default", "New rules."],
+      ["default", expect.stringContaining("technical lead")],
+      ["plan", "Only plan."],
+      ["default", "Chat freely."],
+      ["default", expect.stringContaining("technical lead")],
+    ]);
+    expect(outcome.keptLeadSession.archived).toBe(false);
+    // The lead's second run resumed its first session
+    expect(requests[3]?.target.sessionId).toBe("harness-3");
+    const reasonOf = (exit: Exit.Exit<unknown, { readonly reason: { readonly _tag: string } }>) =>
+      Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail"
+        ? exit.cause.reasons[0].error.reason
+        : undefined;
+    expect(reasonOf(outcome.inUse)).toMatchObject({ _tag: "RoleInUse", botIds: ["bot-reviewer"] });
+    expect(reasonOf(outcome.unknownRole)).toMatchObject({ _tag: "RoleNotFound", roleId: "nope" });
+    expect(outcome.made.id).toBe("role-1");
+    expect(outcome.afterCreate).toContain("role-1");
+    expect(outcome.afterRemove).not.toContain("role-1");
   });
 });

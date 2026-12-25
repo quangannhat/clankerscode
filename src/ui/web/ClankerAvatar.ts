@@ -1,7 +1,7 @@
-import { Predicate } from "effect";
 import { absurd } from "effect/Function";
 import type { Html } from "effect/ui/html";
-import type { BotRolePresetId } from "../../orchestrator/roles.ts";
+import { NO_GEAR } from "../../orchestrator/roles.ts";
+import type { RoleGear } from "../../orchestrator/schema.ts";
 
 /**
  * Procedural clanker avatars: every bot gets a goofy, slightly broken robot
@@ -434,30 +434,10 @@ const renderExtra = <M>(h: Html.H<M>, t: ClankerTraits) => {
   }
 };
 
-/**
- * Role gear: a hat that replaces the antenna, and a prop held in the bottom
- * corner, so a bot's job reads at a glance even at 22px.
+/*
+ * Role gear (set per role, see `RoleGear`): a hat that replaces the antenna, and
+ * a prop held in the bottom corner, so a bot's job reads at a glance even at 22px.
  */
-interface RoleGear {
-  readonly hat: "crown" | "hardhat" | "mortarboard" | "none";
-  readonly face: "monocle" | "none";
-  readonly prop: "pointer" | "hammer" | "magnifier" | "flask" | "clipboard" | "none";
-  readonly back: "net" | "none";
-}
-
-/** Keyed by every preset, so a new role must be dressed before it compiles. */
-const ROLE_GEAR: Record<BotRolePresetId, RoleGear> = {
-  lead: { hat: "crown", face: "none", prop: "pointer", back: "none" },
-  builder: { hat: "hardhat", face: "none", prop: "hammer", back: "none" },
-  reviewer: { hat: "none", face: "monocle", prop: "magnifier", back: "none" },
-  researcher: { hat: "mortarboard", face: "none", prop: "flask", back: "none" },
-  qa: { hat: "none", face: "none", prop: "clipboard", back: "net" },
-};
-
-const NO_GEAR: RoleGear = { hat: "none", face: "none", prop: "none", back: "none" };
-
-export const gearForRole = (role: BotRolePresetId | undefined): RoleGear =>
-  Predicate.isUndefined(role) ? NO_GEAR : ROLE_GEAR[role];
 
 const renderHat = <M>(h: Html.H<M>, hat: RoleGear["hat"]) => {
   const edge = { stroke: INK, "stroke-width": "2", "stroke-linejoin": "round" } as const;
@@ -757,13 +737,13 @@ export const clankerAvatar = <M>(
   options: {
     readonly seed: string;
     readonly mood?: ClankerMood;
-    /** The bot's role preset, which dresses it in that role's gear. */
-    readonly role?: BotRolePresetId | undefined;
+    /** What the bot's role dresses it in; none by default. */
+    readonly gear?: RoleGear | undefined;
     readonly size?: "sm" | "md" | "lg" | "xl";
   },
 ) => {
   const mood = options.mood ?? "idle";
-  const gear = gearForRole(options.role);
+  const gear = options.gear ?? NO_GEAR;
   const traits = clankerTraits(options.seed);
   return h.svg
     .class(`clanker clanker-${options.size ?? "md"} clanker-${mood}`)

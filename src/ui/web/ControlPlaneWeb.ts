@@ -8,7 +8,7 @@ import {
   type HarnessId,
   type HarnessTarget,
 } from "../../harness/schema.ts";
-import { BOT_ROLE_PRESETS, BotRolePresetId, presetForPrompt } from "../../orchestrator/roles.ts";
+import { botGear, botSettings, NO_GEAR, sharedRoleOf } from "../../orchestrator/roles.ts";
 import type {
   BotConfig,
   ChatSession,
@@ -23,6 +23,7 @@ import type {
   WorkTaskStatus,
 } from "../../orchestrator/schema.ts";
 import type { RoutineRun, RoutineSummary } from "../../routines/schema.ts";
+import { type Role, type RoleGear, RoleId } from "../../orchestrator/schema.ts";
 import {
   actorLabel,
   ArchiveChatSession,
@@ -35,7 +36,13 @@ import {
   ControlPlaneLogic,
   ControlPlaneMessage,
   CreateChatSession,
+  CreateRole,
   CreateWorkTask,
+  RemoveRole,
+  type RoleField,
+  roleInputOf,
+  type RolesDialogOpen,
+  UpdateRole,
   DelegateTask,
   DispatchWorkTask,
   ImportJiraIssues,
@@ -67,6 +74,24 @@ import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 
 const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
 const JIRA_DIALOG_ID = "jira-dialog";
+const ROLES_DIALOG_ID = "roles-dialog";
+
+const HAT_LABELS: Record<RoleGear["hat"], string> = {
+  none: "No hat",
+  crown: "Crown",
+  hardhat: "Hard hat",
+  mortarboard: "Mortarboard",
+};
+const FACE_LABELS: Record<RoleGear["face"], string> = { none: "Nothing", monocle: "Monocle" };
+const PROP_LABELS: Record<RoleGear["prop"], string> = {
+  none: "Empty-handed",
+  pointer: "Pointer",
+  hammer: "Hammer",
+  magnifier: "Magnifier",
+  flask: "Flask",
+  clipboard: "Clipboard",
+};
+const BACK_LABELS: Record<RoleGear["back"], string> = { none: "Nothing", net: "Bug net" };
 
 const importLabel = (picked: number, importing: boolean): string => {
   if (importing) return "Importing…";
@@ -74,7 +99,9 @@ const importLabel = (picked: number, importing: boolean): string => {
   return `Import ${picked} as task${picked === 1 ? "" : "s"}`;
 };
 
-const decodeBotRolePresetId = Schema.decodeUnknownOption(BotRolePresetId);
+const decodeRoleId = Schema.decodeUnknownOption(RoleId);
+/** The role picker's value for "its own settings"; role ids are never this. */
+const OWN_ROLE = "__own__";
 
 /**
  * Paths are shown right-to-left so a long one is cut at the start, keeping the
@@ -211,9 +238,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     /** A bot's face seed: the one picked at creation, else its id. */
     const avatarSeedOf = (botId: BotConfig["id"]): string =>
       botById.get(botId)?.avatarSeed ?? botId;
-    /** The role preset a bot was made from, which picks its avatar's gear. */
-    const roleOf = (botId: BotConfig["id"]) =>
-      presetForPrompt(botById.get(botId)?.systemPrompt)?.id;
+    const roleById = new Map<RoleId, Role>(model.roles.map((r) => [r.id, r]));
+    /** What a bot's role dresses its avatar in. */
+    const gearOf = (botId: BotConfig["id"]) =>
+      Option.match(Option.fromUndefinedOr(botById.get(botId)), {
+        onNone: () => NO_GEAR,
+        onSome: (bot) => botGear(bot, roleById),
+      });
     // Everything below is scoped to the selected project.
     const selectedProject = Predicate.isNotNull(model.selectedProjectId)
       ? projectById.get(model.selectedProjectId)
@@ -230,6 +261,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         : undefined;
     const selectedBot =
       sel._tag === "Bot" ? projectBots.find((b) => b.id === sel.botId) : undefined;
+    const selectedBotSettings = Option.flatMap(Option.fromUndefinedOr(selectedBot), (bot) =>
+      botSettings(bot, roleById),
+    );
 
     const drawer = model.drawer;
     const selectedRun =
@@ -306,12 +340,18 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const renderBotCard = (bot: BotConfig) => {
       const status = botStatus(bot.id);
       const isSelected = model.selection._tag === "Bot" && model.selection.botId === bot.id;
-      const preset = presetForPrompt(bot.systemPrompt);
-      const roleLabel = Predicate.isNotUndefined(preset)
-        ? preset.shortLabel
-        : Predicate.isNotUndefined(bot.systemPrompt)
-          ? "Custom role"
-          : "Freelancer";
+      const settings = botSettings(bot, roleById);
+      const roleLabel = Match.value(bot.role).pipe(
+        Match.tagsExhaustive({
+          Shared: () =>
+            Option.match(sharedRoleOf(bot, roleById), {
+              onNone: () => "Missing role",
+              onSome: (role) => role.shortName,
+            }),
+          Own: ({ systemPrompt }) =>
+            Predicate.isUndefined(systemPrompt) ? "Freelancer" : "Custom role",
+        }),
+      );
       // A bot can have several tasks in progress; show the one it touched last.
       const currentWork = model.workTasks
         .filter((w) => w.assignedBotId === bot.id && w.status === "in_progress")
@@ -340,7 +380,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.div.class("bot-card-head").children(
             clankerAvatar(h, {
               seed: avatarSeedOf(bot.id),
-              role: roleOf(bot.id),
+              gear: gearOf(bot.id),
               mood: status.mood,
               size: "lg",
             }),
@@ -356,9 +396,11 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .class("bot-card-chips")
             .children(
               h.span.class("chip").children(bot.target.model),
-              h.span.class("chip").children(sessionScopeLabel(bot.sessionScope)),
-              bot.mode === "plan" && h.span.class("chip chip-readonly").children("read-only"),
-              bot.mode === "auto" && h.span.class("chip").children("auto"),
+              ...Option.toArray(settings).flatMap(({ sessionScope, mode }) => [
+                h.span.class("chip").children(sessionScopeLabel(sessionScope)),
+                mode === "plan" && h.span.class("chip chip-readonly").children("read-only"),
+                mode === "auto" && h.span.class("chip").children("auto"),
+              ]),
             ),
           Predicate.isNotUndefined(currentWork)
             ? h.div
@@ -634,7 +676,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   Bot: ({ botId }) =>
                     clankerAvatar(h, {
                       seed: avatarSeedOf(botId),
-                      role: roleOf(botId),
+                      gear: gearOf(botId),
                       mood: taskMood(task.state),
                       size: "sm",
                     }),
@@ -727,6 +769,21 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             )
             .on("click", ControlPlaneMessage.ToggledNewProjectForm())
             .children(isFormOpen ? "×" : "+"),
+          // Roles serve every project, so they sit with the projects, not inside one.
+          DialogTrigger(h, {
+            element: h.button
+              .attr("aria-label", "Roles")
+              .attr("title", "Roles, shared by every project")
+              .class("rail-tile rail-roles"),
+            props: { open: model.rolesDialog._tag === "Open", popupId: ROLES_DIALOG_ID },
+            onPress: ControlPlaneMessage.OpenedRoles(),
+          }).children(
+            clankerAvatar(h, {
+              seed: "roles",
+              gear: { hat: "crown", face: "monocle", prop: "none", back: "none" },
+              size: "sm",
+            }),
+          ),
         );
     };
 
@@ -1002,7 +1059,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               Predicate.isNotUndefined(assigneeId) &&
                 clankerAvatar(h, {
                   seed: avatarSeedOf(assigneeId),
-                  role: roleOf(assigneeId),
+                  gear: gearOf(assigneeId),
                   size: "sm",
                 }),
               Predicate.isNotUndefined(assigneeId) && (botById.get(assigneeId)?.name ?? assigneeId),
@@ -1572,6 +1629,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const renderJiraDialog = () => {
       const panel = model.jiraImport;
       return Dialog(h, {
+        key: "jira",
         props: { open: panel._tag === "Open", id: JIRA_DIALOG_ID },
         onEmit: {
           RequestedOpen: () => undefined,
@@ -1708,6 +1766,259 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       dialog
                         .popup(h.div.class("jira-dialog"))
                         .children(...(panel._tag === "Open" ? body(panel) : [])),
+                    ),
+                ),
+            );
+        },
+      });
+    };
+
+    /** Bots, in any project, that have the role. */
+    const botsWithRole = (roleId: RoleId) =>
+      model.bots.filter((b) => b.role._tag === "Shared" && b.role.roleId === roleId);
+
+    const renderRoleEditor = (dialog: typeof RolesDialogOpen.Type) => {
+      const draft = dialog.draft;
+      const saving = h.isRunning(CreateRole) || h.isRunning(UpdateRole);
+      const field = (
+        label: string,
+        id: string,
+        roleField: RoleField,
+        value: string,
+        placeholder: string,
+      ) =>
+        h.div.class("role-field").children(
+          h.label.class("field-label").attr("for", id).children(label),
+          h.input
+            .id(id)
+            .attr("placeholder", placeholder)
+            .attr("autocomplete", "off")
+            .value(value)
+            .on("input", ({ value }) =>
+              ControlPlaneMessage.ChangedRoleField({ field: roleField, value }),
+            ),
+        );
+      const choice = <K extends string>(
+        label: string,
+        id: string,
+        roleField: RoleField,
+        value: K,
+        labels: Record<K, string>,
+        keys: ReadonlyArray<K>,
+      ) =>
+        h.div.class("role-field").children(
+          h.label.class("field-label").attr("for", id).children(label),
+          h.select
+            .id(id)
+            .value(value)
+            .on("change", ({ value }) =>
+              ControlPlaneMessage.ChangedRoleField({ field: roleField, value }),
+            )
+            .children(
+              ...keys.map((key) => h.option.key(key).attr("value", key).children(labels[key])),
+            ),
+        );
+      const users = dialog.editing._tag === "Existing" ? botsWithRole(dialog.editing.roleId) : [];
+      return h.form
+        .attr("aria-label", "Role")
+        .class("role-editor")
+        .on("submit", ControlPlaneMessage.SubmittedRole())
+        .children(
+          h.div.class("role-editor-top").children(
+            h.div.class("role-preview").children(
+              clankerAvatar(h, {
+                seed: draft.botName || "new-role",
+                gear: draft.gear,
+                size: "xl",
+              }),
+            ),
+            h.div
+              .class("role-editor-names")
+              .children(
+                field("Name", "role-name", "name", draft.name, "e.g. Reviewer (Read-Only)"),
+                h.div
+                  .class("form-row")
+                  .children(
+                    field("Short name", "role-short", "shortName", draft.shortName, "Reviewer"),
+                    field("Bot name", "role-bot-name", "botName", draft.botName, "@reviewer"),
+                  ),
+              ),
+          ),
+          h.div.class("form-row").children(
+            choice(
+              "Mode",
+              "role-mode",
+              "mode",
+              draft.mode,
+              { default: "Asks before edits", auto: "Edits on its own", plan: "Read-only" },
+              ["default", "auto", "plan"],
+            ),
+            choice(
+              "Sessions",
+              "role-scope",
+              "sessionScope",
+              draft.sessionScope,
+              {
+                per_task: "One per task",
+                per_run: "Fresh every run",
+                persistent: "Persistent",
+              },
+              ["per_task", "per_run", "persistent"],
+            ),
+          ),
+          h.fieldset
+            .class("role-gear")
+            .children(
+              h.legend.class("field-label").children("Gear"),
+              h.div
+                .class("form-row")
+                .children(
+                  choice("Hat", "role-hat", "hat", draft.gear.hat, HAT_LABELS, [
+                    "none",
+                    "crown",
+                    "hardhat",
+                    "mortarboard",
+                  ]),
+                  choice("Face", "role-face", "face", draft.gear.face, FACE_LABELS, [
+                    "none",
+                    "monocle",
+                  ]),
+                  choice("Holds", "role-prop", "prop", draft.gear.prop, PROP_LABELS, [
+                    "none",
+                    "pointer",
+                    "hammer",
+                    "magnifier",
+                    "flask",
+                    "clipboard",
+                  ]),
+                  choice("Back", "role-back", "back", draft.gear.back, BACK_LABELS, [
+                    "none",
+                    "net",
+                  ]),
+                ),
+            ),
+          h.div.class("role-field").children(
+            h.label.class("field-label").attr("for", "role-prompt").children("Instructions"),
+            h.textarea
+              .id("role-prompt")
+              .attr("rows", "6")
+              .attr("placeholder", "What a bot in this role does, and how.")
+              .value(draft.systemPrompt)
+              .on("input", ({ value }) =>
+                ControlPlaneMessage.ChangedRoleField({ field: "systemPrompt", value }),
+              ),
+          ),
+          // The app's error banner sits behind the dialog; say it here too.
+          Predicate.isNotNull(model.error) &&
+            h.p.attr("role", "alert").class("jira-error").children(model.error),
+          h.footer.class("role-editor-foot").children(
+            Match.value(dialog.editing).pipe(
+              Match.tagsExhaustive({
+                New: () => h.span.class("role-note").children("Not saved yet"),
+                Existing: ({ roleId }) =>
+                  users.length > 0
+                    ? h.span
+                        .class("role-note")
+                        .children(
+                          `Held by ${users.map((b) => b.name).join(", ")}; changes apply from their next run.`,
+                        )
+                    : h.button
+                        .attr("type", "button")
+                        .class("btn btn-danger")
+                        .disabled(h.isRunning(RemoveRole))
+                        .on("click", ControlPlaneMessage.RequestedRoleRemoval({ roleId }))
+                        .children("Delete role"),
+              }),
+            ),
+            h.button
+              .attr("type", "submit")
+              .class("btn btn-primary")
+              .disabled(saving || Option.isNone(roleInputOf(draft)))
+              .children(dialog.editing._tag === "New" ? "Create role" : "Save role"),
+          ),
+        );
+    };
+
+    const renderRolesDialog = () => {
+      const dialogState = model.rolesDialog;
+      return Dialog(h, {
+        key: "roles",
+        props: { open: dialogState._tag === "Open", id: ROLES_DIALOG_ID },
+        onEmit: {
+          RequestedOpen: () => undefined,
+          RequestedClose: () => ControlPlaneMessage.ClosedRoles(),
+          Settled: () => undefined,
+        },
+        view: (dialog) => {
+          const body = (open: typeof RolesDialogOpen.Type) => {
+            const editingId = open.editing._tag === "Existing" ? open.editing.roleId : null;
+            return [
+              h.header
+                .class("jira-dialog-head")
+                .children(
+                  h.div.children(
+                    dialog.title(h.h2.class("jira-dialog-title")).children("Roles"),
+                    dialog
+                      .description(h.p.class("role-note"))
+                      .children(
+                        "Shared by every project. A bot with a role works as the role says now.",
+                      ),
+                  ),
+                  dialog
+                    .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
+                    .children("×"),
+                ),
+              h.div.class("roles-body").children(
+                h.nav
+                  .attr("aria-label", "All roles")
+                  .class("roles-list")
+                  .children(
+                    h.ul.children(
+                      ...model.roles.map((role) => {
+                        const count = botsWithRole(role.id).length;
+                        return h.li.key(role.id).children(
+                          h.button
+                            .attr("type", "button")
+                            .attr("aria-current", role.id === editingId ? "true" : undefined)
+                            .class(
+                              role.id === editingId ? "role-item role-item-active" : "role-item",
+                            )
+                            .on("click", ControlPlaneMessage.PickedRoleToEdit({ roleId: role.id }))
+                            .children(
+                              clankerAvatar(h, { seed: role.botName, gear: role.gear, size: "sm" }),
+                              h.span.class("role-item-name").children(role.name),
+                              h.span
+                                .class("role-item-count")
+                                .children(count === 1 ? "1 bot" : `${count} bots`),
+                            ),
+                        );
+                      }),
+                    ),
+                    h.button
+                      .attr("type", "button")
+                      .class(
+                        open.editing._tag === "New" ? "btn btn-sm role-new-active" : "btn btn-sm",
+                      )
+                      .on("click", ControlPlaneMessage.StartedNewRole())
+                      .children("+ New role"),
+                  ),
+                renderRoleEditor(open),
+              ),
+            ];
+          };
+          return h.div
+            .class("jira-dialog-host")
+            .children(
+              dialog
+                .portal(h.div)
+                ?.children(
+                  dialog.backdrop(h.div.class("jira-backdrop")),
+                  dialog
+                    .viewport(h.div.class("jira-viewport"))
+                    .children(
+                      dialog
+                        .popup(h.div.class("jira-dialog roles-dialog"))
+                        .children(...(dialogState._tag === "Open" ? body(dialogState) : [])),
                     ),
                 ),
             );
@@ -1862,7 +2173,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
     /** Pick the new bot's face: the automatic one (from its name) or one of a shuffled batch. */
     const renderAvatarPicker = (form: typeof NewBotFormOpen.Type) => {
-      const role = presetForPrompt(form.systemPrompt.trim())?.id;
+      const formRole = form.role;
+      const gear =
+        formRole._tag === "Shared" ? (roleById.get(formRole.roleId)?.gear ?? NO_GEAR) : NO_GEAR;
       const options: ReadonlyArray<{
         readonly pick: NonBlankString | null;
         readonly seed: string;
@@ -1897,7 +2210,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .class("visually-hidden")
                   .checked(isPicked)
                   .on("change", () => ControlPlaneMessage.PickedAvatar({ seed: option.pick })),
-                clankerAvatar(h, { seed: option.seed, role, size: "md" }),
+                clankerAvatar(h, { seed: option.seed, gear, size: "md" }),
               );
           }),
         ),
@@ -1947,58 +2260,88 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 h.option.attr("value", "gemini").children("Gemini"),
               ),
             h.select
-              .attr("aria-label", "Mode")
-              .value(form.mode)
+              .attr("aria-label", "Model")
+              .value(form.target.model)
               .on("change", ({ value }) =>
-                ControlPlaneMessage.ChangedNewBotField({ field: "mode", value }),
+                ControlPlaneMessage.ChangedNewBotField({ field: "model", value }),
+              )
+              .children(...models.map((m) => h.option.key(m).attr("value", m).children(m))),
+          ),
+          h.div.class("form-row").children(
+            h.select
+              .attr("aria-label", "Role")
+              .value(form.role._tag === "Shared" ? form.role.roleId : OWN_ROLE)
+              .on("change", ({ value }) =>
+                value === OWN_ROLE
+                  ? ControlPlaneMessage.PickedBotRole({ roleId: null })
+                  : Option.match(decodeRoleId(value), {
+                      onNone: () => undefined,
+                      onSome: (roleId) => ControlPlaneMessage.PickedBotRole({ roleId }),
+                    }),
               )
               .children(
-                h.option.attr("value", "default").children("default"),
-                h.option.attr("value", "auto").children("auto"),
-                h.option.attr("value", "plan").children("plan"),
+                ...model.roles.map((role) =>
+                  h.option.key(role.id).attr("value", role.id).children(role.name),
+                ),
+                h.option.attr("value", OWN_ROLE).children("Its own settings…"),
               ),
+            DialogTrigger(h, {
+              element: h.button.class("btn btn-sm"),
+              props: { open: model.rolesDialog._tag === "Open", popupId: ROLES_DIALOG_ID },
+              onPress: ControlPlaneMessage.OpenedRoles(),
+            }).children("Edit roles"),
           ),
-          h.select
-            .attr("aria-label", "Model")
-            .value(form.target.model)
-            .on("change", ({ value }) =>
-              ControlPlaneMessage.ChangedNewBotField({ field: "model", value }),
-            )
-            .children(...models.map((m) => h.option.key(m).attr("value", m).children(m))),
-          h.select
-            .attr("aria-label", "Session scope")
-            .value(form.sessionScope)
-            .on("change", ({ value }) =>
-              ControlPlaneMessage.ChangedNewBotField({ field: "sessionScope", value }),
-            )
-            .children(
-              h.option.attr("value", "per_task").children("Session: Per task"),
-              h.option.attr("value", "per_run").children("Session: Fresh every run"),
-              h.option.attr("value", "persistent").children("Session: Persistent"),
-            ),
-          h.select
-            .attr("aria-label", "Role preset")
-            .value("")
-            .on("change", ({ value }) => {
-              const parsed = decodeBotRolePresetId(value);
-              return Option.isSome(parsed)
-                ? ControlPlaneMessage.AppliedBotRolePreset({ presetId: parsed.value })
-                : undefined;
-            })
-            .children(
-              h.option.attr("value", "").children("Choose a role preset..."),
-              ...BOT_ROLE_PRESETS.map((preset) =>
-                h.option.key(preset.id).attr("value", preset.id).children(preset.label),
-              ),
-            ),
-          h.textarea
-            .attr("aria-label", "Role instructions")
-            .attr("placeholder", "Initial instructions / role (optional)...")
-            .attr("rows", "3")
-            .value(form.systemPrompt)
-            .on("input", ({ value }) =>
-              ControlPlaneMessage.ChangedNewBotField({ field: "systemPrompt", value }),
-            ),
+          Match.value(form.role).pipe(
+            Match.tagsExhaustive({
+              Shared: ({ roleId }) =>
+                Option.match(Option.fromUndefinedOr(roleById.get(roleId)), {
+                  onNone: () => null,
+                  onSome: (role) =>
+                    h.p
+                      .attr("aria-label", "Role summary")
+                      .class("new-bot-role-summary")
+                      .children(
+                        `${sessionScopeLabel(role.sessionScope)} · ${role.mode === "plan" ? "read-only" : "can edit"}. `,
+                        role.systemPrompt,
+                      ),
+                }),
+              Own: (own) =>
+                h.div.class("new-bot-own").children(
+                  h.div.class("form-row").children(
+                    h.select
+                      .attr("aria-label", "Mode")
+                      .value(own.mode)
+                      .on("change", ({ value }) =>
+                        ControlPlaneMessage.ChangedNewBotField({ field: "mode", value }),
+                      )
+                      .children(
+                        h.option.attr("value", "default").children("default"),
+                        h.option.attr("value", "auto").children("auto"),
+                        h.option.attr("value", "plan").children("plan"),
+                      ),
+                    h.select
+                      .attr("aria-label", "Session scope")
+                      .value(own.sessionScope)
+                      .on("change", ({ value }) =>
+                        ControlPlaneMessage.ChangedNewBotField({ field: "sessionScope", value }),
+                      )
+                      .children(
+                        h.option.attr("value", "per_task").children("Session: Per task"),
+                        h.option.attr("value", "per_run").children("Session: Fresh every run"),
+                        h.option.attr("value", "persistent").children("Session: Persistent"),
+                      ),
+                  ),
+                  h.textarea
+                    .attr("aria-label", "Role instructions")
+                    .attr("placeholder", "Initial instructions / role (optional)...")
+                    .attr("rows", "3")
+                    .value(own.systemPrompt)
+                    .on("input", ({ value }) =>
+                      ControlPlaneMessage.ChangedNewBotField({ field: "systemPrompt", value }),
+                    ),
+                ),
+            }),
+          ),
           h.div
             .class("row-gap")
             .children(
@@ -2194,7 +2537,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           entry.actor._tag === "Bot" &&
             clankerAvatar(h, {
               seed: avatarSeedOf(entry.actor.botId),
-              role: roleOf(entry.actor.botId),
+              gear: gearOf(entry.actor.botId),
               size: "sm",
             }),
           body,
@@ -2260,7 +2603,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 ? h.span.class("assignee-chip").children(
                     clankerAvatar(h, {
                       seed: avatarSeedOf(assigneeId),
-                      role: roleOf(assigneeId),
+                      gear: gearOf(assigneeId),
                       size: "sm",
                     }),
                     botById.get(assigneeId)?.name ?? assigneeId,
@@ -2526,7 +2869,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             h.div.class("row-gap").children(
                               clankerAvatar(h, {
                                 seed: avatarSeedOf(selectedBot.id),
-                                role: roleOf(selectedBot.id),
+                                gear: gearOf(selectedBot.id),
                                 mood: selectedBotMood,
                                 size: "lg",
                               }),
@@ -2534,11 +2877,18 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                               h.span
                                 .class(botStatus(selectedBot.id).badgeClass)
                                 .children(botStatus(selectedBot.id).badgeText),
-                              h.span
-                                .class("chip")
-                                .children(sessionScopeLabel(selectedBot.sessionScope)),
+                              ...Option.toArray(
+                                Option.map(selectedBotSettings, (settings) =>
+                                  h.span
+                                    .class("chip")
+                                    .children(sessionScopeLabel(settings.sessionScope)),
+                                ),
+                              ),
                             ),
-                            selectedBot.sessionScope !== "per_run" &&
+                            Option.exists(
+                              selectedBotSettings,
+                              (s) => s.sessionScope !== "per_run",
+                            ) &&
                               model.chatSessions.some(
                                 (s) =>
                                   !s.archived &&
@@ -2571,7 +2921,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                         Predicate.isNotUndefined(selectedBot)
                           ? clankerAvatar(h, {
                               seed: avatarSeedOf(selectedBot.id),
-                              role: roleOf(selectedBot.id),
+                              gear: gearOf(selectedBot.id),
                               mood: selectedBotMood,
                               size: "xl",
                             })
@@ -2626,6 +2976,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           renderRunDrawer(selectedRun),
       ),
       renderJiraDialog(),
+      renderRolesDialog(),
     );
   },
 });

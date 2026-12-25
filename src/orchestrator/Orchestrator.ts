@@ -16,8 +16,10 @@ import {
   Schema,
   Semaphore,
   Stream,
+  Struct,
 } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "../harness/HarnessAdapter.ts";
+import { botSettings, settingsOfRole } from "./roles.ts";
 import {
   ORCHESTRATOR_MCP_SERVER_NAME,
   ORCHESTRATOR_MCP_TOOLS,
@@ -55,6 +57,13 @@ import {
   ChatSessionUpdated,
   DuplicateBot,
   DuplicateProject,
+  Role,
+  RoleId,
+  RoleInput,
+  RoleInUse,
+  RoleNotFound,
+  RoleRemoved,
+  RoleSaved,
   LocalTaskSource,
   OneOffSessionOwner,
   OrchestratorError,
@@ -87,6 +96,7 @@ import {
   WorkTaskUpdated,
   type BotConfig,
   type BotMessageDelivery,
+  type BotSettings,
   type ChatSessionOwner,
   type CreateChatSessionInput,
   type WorkTaskActivity,
@@ -485,6 +495,12 @@ export class Orchestrator extends Context.Service<
     readonly listProjects: () => Effect.Effect<ReadonlyArray<ProjectConfig>>;
     readonly registerBot: (bot: BotConfig) => Effect.Effect<void, OrchestratorError>;
     readonly listBots: () => Effect.Effect<ReadonlyArray<BotConfig>>;
+    readonly listRoles: () => Effect.Effect<ReadonlyArray<Role>>;
+    readonly createRole: (input: RoleInput) => Effect.Effect<Role>;
+    /** Every bot with the role acts on the change from its next run. */
+    readonly updateRole: (role: Role) => Effect.Effect<void, OrchestratorError>;
+    /** Refused while bots have the role. */
+    readonly removeRole: (roleId: RoleId) => Effect.Effect<void, OrchestratorError>;
     readonly listChatSessions: () => Effect.Effect<ReadonlyArray<ChatSession>>;
     readonly getChatSession: (id: ChatSessionId) => Effect.Effect<ChatSession, OrchestratorError>;
     readonly createChatSession: (
@@ -546,6 +562,22 @@ export class Orchestrator extends Context.Service<
           snapshot.chatSessions.map((s) => [s.id, s]),
         );
         const botsById = new Map<BotId, BotConfig>(snapshot.bots.map((b) => [b.id, b]));
+        const initialRoles = new Map<RoleId, Role>(snapshot.roles.map((r) => [r.id, r]));
+        /** Fresh sessions every run: the work isn't carried over, so its session can go. */
+        const runsFresh = (bot: BotConfig | undefined, roles: ReadonlyMap<RoleId, Role>) =>
+          Predicate.isNotUndefined(bot) &&
+          Option.exists(botSettings(bot, roles), (s) => s.sessionScope === "per_run");
+        /**
+         * A fresh-every-run session only ever hosts the one run. One with more runs
+         * was kept on purpose before its role turned per_run, so it isn't archived.
+         */
+        const singleRunSession = (sessionId: ChatSessionId, tasks: Iterable<TaskRecord>) => {
+          let runs = 0;
+          for (const t of tasks) {
+            if (t.owner.chatSessionId === sessionId) runs++;
+          }
+          return runs <= 1;
+        };
         const initialTasks = new Map<TaskId, TaskRecord>();
         const interruptedRunIds: Array<TaskId> = [];
         for (const task of snapshot.tasks) {
@@ -566,7 +598,8 @@ export class Orchestrator extends Context.Service<
             if (
               task.owner._tag === "Bot" &&
               Predicate.isNotUndefined(task.owner.chatSessionId) &&
-              botsById.get(task.owner.botId)?.sessionScope === "per_run"
+              runsFresh(botsById.get(task.owner.botId), initialRoles) &&
+              singleRunSession(task.owner.chatSessionId, snapshot.tasks)
             ) {
               const orphaned = initialSessions.get(task.owner.chatSessionId);
               if (Predicate.isNotUndefined(orphaned) && !orphaned.archived) {
@@ -588,6 +621,10 @@ export class Orchestrator extends Context.Service<
           new Map(snapshot.projects.map((p) => [p.id, p])),
         );
         const botsRef = yield* Ref.make<ReadonlyMap<BotId, BotConfig>>(botsById);
+        const rolesRef = yield* Ref.make<ReadonlyMap<RoleId, Role>>(initialRoles);
+        const roleCounterRef = yield* Ref.make(snapshot.nextRoleCounter);
+        /** A bot's role can't go away between checking it and using it. */
+        const rolesLock = yield* Semaphore.make(1);
         const chatSessionsRef =
           yield* Ref.make<ReadonlyMap<ChatSessionId, ChatSession>>(initialSessions);
         const tasksRef = yield* Ref.make<ReadonlyMap<TaskId, TaskRecord>>(initialTasks);
@@ -725,6 +762,11 @@ export class Orchestrator extends Context.Service<
               reason: new ProjectNotFound({ projectId: bot.projectId }),
             });
           }
+          if (bot.role._tag === "Shared" && !(yield* Ref.get(rolesRef)).has(bot.role.roleId)) {
+            return yield* new OrchestratorError({
+              reason: new RoleNotFound({ roleId: bot.role.roleId }),
+            });
+          }
           const inserted = yield* Ref.modify(botsRef, (m) => {
             if (m.has(bot.id)) return [false, m] as const;
             const next = new Map(m);
@@ -737,7 +779,52 @@ export class Orchestrator extends Context.Service<
             });
           }
           yield* store.saveBot(bot);
+        }, rolesLock.withPermits(1));
+
+        const listRoles = Effect.fn("Orchestrator.listRoles")(function* () {
+          return Array.from((yield* Ref.get(rolesRef)).values());
         });
+
+        const commitRole = Effect.fnUntraced(function* (role: Role) {
+          yield* store.saveRole(role);
+          yield* mapSet(rolesRef, role.id, role);
+          yield* PubSub.publish(pubsub, RoleSaved.make({ role }));
+        });
+
+        const createRole = Effect.fn("Orchestrator.createRole")(function* (input: RoleInput) {
+          const n = yield* Ref.updateAndGet(roleCounterRef, (count) => count + 1);
+          const role = Role.make({ ...input, id: RoleId.make(`role-${n}`) });
+          yield* commitRole(role);
+          return role;
+        }, rolesLock.withPermits(1));
+
+        const updateRole = Effect.fn("Orchestrator.updateRole")(function* (role: Role) {
+          if (!(yield* Ref.get(rolesRef)).has(role.id)) {
+            return yield* new OrchestratorError({ reason: new RoleNotFound({ roleId: role.id }) });
+          }
+          yield* commitRole(role);
+        }, rolesLock.withPermits(1));
+
+        const removeRole = Effect.fn("Orchestrator.removeRole")(function* (roleId: RoleId) {
+          if (!(yield* Ref.get(rolesRef)).has(roleId)) {
+            return yield* new OrchestratorError({ reason: new RoleNotFound({ roleId }) });
+          }
+          const users = Array.from((yield* Ref.get(botsRef)).values())
+            .filter((bot) => bot.role._tag === "Shared" && bot.role.roleId === roleId)
+            .map((bot) => bot.id);
+          if (Arr.isReadonlyArrayNonEmpty(users)) {
+            return yield* new OrchestratorError({
+              reason: new RoleInUse({ roleId, botIds: users }),
+            });
+          }
+          yield* store.deleteRole(roleId);
+          yield* Ref.update(rolesRef, (roles) => {
+            const next = new Map(roles);
+            next.delete(roleId);
+            return next;
+          });
+          yield* PubSub.publish(pubsub, RoleRemoved.make({ roleId }));
+        }, rolesLock.withPermits(1));
 
         const listBots = Effect.fn("Orchestrator.listBots")(function* () {
           const bots = yield* Ref.get(botsRef);
@@ -775,7 +862,7 @@ export class Orchestrator extends Context.Service<
           readonly owner: ChatSessionOwner;
           readonly target: HarnessTarget;
           readonly cwd: NonBlankString;
-          readonly mode: BotConfig["mode"];
+          readonly mode: BotSettings["mode"];
           readonly systemPrompt: NonBlankString | undefined;
         }) {
           const seq = yield* nextChatSessionCounter;
@@ -888,6 +975,55 @@ export class Orchestrator extends Context.Service<
           );
         }, sessionLock.withPermits(1));
 
+        /** How a bot runs right now: its own settings, or its shared role's as they are now. */
+        const settingsFor = Effect.fnUntraced(function* (bot: BotConfig) {
+          const roles = yield* Ref.get(rolesRef);
+          return yield* Match.value(bot.role).pipe(
+            Match.tagsExhaustive({
+              Own: (own) => Effect.succeed(settingsOfRole(own)),
+              // Roles in use can't be removed, so this only fails if that ever slips.
+              Shared: ({ roleId }) =>
+                Option.match(Option.fromUndefinedOr(roles.get(roleId)), {
+                  onNone: () =>
+                    Effect.fail(new OrchestratorError({ reason: new RoleNotFound({ roleId }) })),
+                  onSome: (role) => Effect.succeed(settingsOfRole(role)),
+                }),
+            }),
+          );
+        });
+
+        /**
+         * A bot's session, kept in step with how the bot runs now: a role edited
+         * since the session began applies from its next turn.
+         */
+        const withSettings = Effect.fnUntraced(function* (
+          session: ChatSession,
+          settings: BotSettings,
+        ) {
+          if (session.mode === settings.mode && session.systemPrompt === settings.systemPrompt) {
+            return session;
+          }
+          const base = {
+            ...Struct.omit(session, ["systemPrompt"]),
+            mode: settings.mode,
+            updatedAt: Date.now(),
+          };
+          const updated = Predicate.isUndefined(settings.systemPrompt)
+            ? ChatSession.make(base)
+            : ChatSession.make({ ...base, systemPrompt: settings.systemPrompt });
+          yield* commitChatSession(updated);
+          yield* mapSet(chatSessionsRef, updated.id, updated);
+          return updated;
+        });
+
+        /** Same, for a session you write to directly; one-off sessions have no bot to follow. */
+        const followBotRole = Effect.fnUntraced(function* (session: ChatSession) {
+          if (session.owner._tag === "OneOff" || session.archived) return session;
+          const bot = (yield* Ref.get(botsRef)).get(session.owner.botId);
+          if (Predicate.isUndefined(bot)) return session;
+          return yield* withSettings(session, yield* settingsFor(bot));
+        });
+
         const resolveSessionForBot = Effect.fnUntraced(function* (
           bot: BotConfig,
           cwd: NonBlankString,
@@ -897,7 +1033,8 @@ export class Orchestrator extends Context.Service<
           const findReusable = (predicate: (s: ChatSession) => boolean) =>
             Arr.findLast(sessions, (s) => !s.archived && predicate(s));
 
-          const reusable = Match.value(bot.sessionScope).pipe(
+          const settings = yield* settingsFor(bot);
+          const reusable = Match.value(settings.sessionScope).pipe(
             Match.when("per_run", () => Option.none<ChatSession>()),
             Match.when("persistent", () =>
               findReusable((s) => s.owner._tag === "Bot" && s.owner.botId === bot.id),
@@ -916,11 +1053,11 @@ export class Orchestrator extends Context.Service<
           );
 
           if (Option.isSome(reusable)) {
-            return reusable.value;
+            return yield* withSettings(reusable.value, settings);
           }
 
           const owner: ChatSessionOwner =
-            Predicate.isNotUndefined(workTaskId) && bot.sessionScope !== "persistent"
+            Predicate.isNotUndefined(workTaskId) && settings.sessionScope !== "persistent"
               ? WorkTaskSessionOwner.make({ botId: bot.id, workTaskId })
               : BotSessionOwner.make({ botId: bot.id });
 
@@ -929,8 +1066,8 @@ export class Orchestrator extends Context.Service<
             owner,
             target: withoutSessionId(bot.target),
             cwd,
-            mode: bot.mode,
-            systemPrompt: bot.systemPrompt,
+            mode: settings.mode,
+            systemPrompt: settings.systemPrompt,
           });
         });
 
@@ -1267,7 +1404,11 @@ export class Orchestrator extends Context.Service<
               if (Predicate.isNotUndefined(assignedBotId)) {
                 yield* releaseBotTurn(assignedBotId, taskId);
                 const bot = (yield* Ref.get(botsRef)).get(assignedBotId);
-                if (bot?.sessionScope === "per_run" && Predicate.isNotUndefined(chatSessionId)) {
+                if (
+                  runsFresh(bot, yield* Ref.get(rolesRef)) &&
+                  Predicate.isNotUndefined(chatSessionId) &&
+                  singleRunSession(chatSessionId, (yield* Ref.get(tasksRef)).values())
+                ) {
                   const currentSession = (yield* Ref.get(chatSessionsRef)).get(chatSessionId);
                   if (Predicate.isNotUndefined(currentSession) && !currentSession.archived) {
                     const archived = ChatSession.make({
@@ -1420,7 +1561,7 @@ export class Orchestrator extends Context.Service<
           ) {
             const existing = (yield* Ref.get(chatSessionsRef)).get(item.targetSessionId);
             if (Predicate.isNotUndefined(existing) && !existing.archived) {
-              return existing;
+              return yield* followBotRole(existing);
             }
             return yield* resolveSessionForBot(bot, cwd, item.workTaskId);
           }
@@ -1481,9 +1622,10 @@ export class Orchestrator extends Context.Service<
                 Effect.orDie,
               );
               const effectiveCwd = bot.cwd ?? project.cwd;
-              const chatSession = yield* resolveSessionForInboxItem(bot, effectiveCwd, taken[0]!);
-
-              const started = yield* startSessionRun(chatSession, prompt).pipe(Effect.option);
+              const started = yield* resolveSessionForInboxItem(bot, effectiveCwd, taken[0]!).pipe(
+                Effect.flatMap((chatSession) => startSessionRun(chatSession, prompt)),
+                Effect.option,
+              );
               if (Option.isNone(started)) {
                 yield* Ref.update(botInboxRef, (m) => {
                   const next = new Map(m);
@@ -1546,7 +1688,7 @@ export class Orchestrator extends Context.Service<
         const sendToChatSession = Effect.fn("Orchestrator.sendToChatSession")(function* (
           input: SendToChatSessionInput,
         ) {
-          const session = yield* getChatSession(input.chatSessionId);
+          const session = yield* followBotRole(yield* getChatSession(input.chatSessionId));
           if (session.owner._tag !== "OneOff") {
             yield* mapSet(projectAutoTurnsRef, session.projectId, 0);
           }
@@ -1749,6 +1891,10 @@ export class Orchestrator extends Context.Service<
           listProjects,
           registerBot,
           listBots,
+          listRoles,
+          createRole,
+          updateRole,
+          removeRole,
           listChatSessions,
           getChatSession,
           createChatSession,

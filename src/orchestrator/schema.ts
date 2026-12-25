@@ -24,6 +24,9 @@ export type WorkTaskId = typeof WorkTaskId.Type;
 export const ChatSessionId = Schema.NonEmptyString.pipe(Schema.brand("ChatSessionId"));
 export type ChatSessionId = typeof ChatSessionId.Type;
 
+export const RoleId = Schema.NonEmptyString.pipe(Schema.brand("RoleId"));
+export type RoleId = typeof RoleId.Type;
+
 export const ApprovalId = Schema.NonEmptyString.pipe(Schema.brand("ApprovalId"));
 export type ApprovalId = typeof ApprovalId.Type;
 
@@ -170,22 +173,77 @@ export const ProjectConfig = Schema.Struct({
 });
 export type ProjectConfig = typeof ProjectConfig.Type;
 
+/**
+ * What a role dresses its bots in: a hat (instead of the antenna), something on
+ * the face, a prop held in the corner, and something on the back.
+ */
+export const RoleHat = Schema.Literals(["none", "crown", "hardhat", "mortarboard"]);
+export const RoleFace = Schema.Literals(["none", "monocle"]);
+export const RoleProp = Schema.Literals([
+  "none",
+  "pointer",
+  "hammer",
+  "magnifier",
+  "flask",
+  "clipboard",
+]);
+export const RoleBack = Schema.Literals(["none", "net"]);
+export const RoleGear = Schema.Struct({
+  hat: RoleHat,
+  face: RoleFace,
+  prop: RoleProp,
+  back: RoleBack,
+});
+export type RoleGear = typeof RoleGear.Type;
+
+/** What a role is, apart from its id: you write these, and they serve every project. */
+export const RoleInput = Schema.Struct({
+  /** e.g. "Reviewer (Read-Only)". */
+  name: NonBlankString,
+  /** One word for tight spots such as a bot card, e.g. "Reviewer". */
+  shortName: NonBlankString,
+  /** What a new bot in this role is called unless you name it, e.g. "@reviewer". */
+  botName: NonBlankString,
+  mode: PermissionMode,
+  sessionScope: SessionScope,
+  systemPrompt: NonBlankString,
+  gear: RoleGear,
+});
+export type RoleInput = typeof RoleInput.Type;
+
+/** A role bots can take on, in any project. Editing it changes every bot that has it. */
+export const Role = Schema.Struct({ id: RoleId, ...RoleInput.fields });
+export type Role = typeof Role.Type;
+
+/** The bot has a shared role, and acts as that role says now. */
+export const BotSharedRole = Schema.TaggedStruct("Shared", { roleId: RoleId });
+/** The bot has settings of its own, for it alone. */
+export const BotOwnRole = Schema.TaggedStruct("Own", {
+  mode: PermissionMode,
+  sessionScope: SessionScope,
+  systemPrompt: Schema.optionalKey(NonBlankString),
+});
+export const BotRole = Schema.Union([BotSharedRole, BotOwnRole]);
+export type BotRole = typeof BotRole.Type;
+
 export const BotConfig = Schema.Struct({
   id: BotId,
   projectId: ProjectId,
   name: NonBlankString,
   target: HarnessTarget,
   cwd: Schema.optionalKey(NonBlankString),
-  mode: PermissionMode,
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  role: BotRole,
   /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
   avatarSeed: Schema.optionalKey(NonBlankString),
-  /** How harness sessions are scoped for this bot; legacy rows default to `per_task`. */
-  sessionScope: SessionScope.pipe(
-    Schema.withDecodingDefaultKey(Effect.succeed("per_task" as const)),
-  ),
 });
 export type BotConfig = typeof BotConfig.Type;
+
+/** How a bot runs, once its role is looked up. */
+export interface BotSettings {
+  readonly mode: PermissionMode;
+  readonly sessionScope: SessionScope;
+  readonly systemPrompt: NonBlankString | undefined;
+}
 
 export const OneOffSessionOwner = Schema.TaggedStruct("OneOff", {
   title: NonBlankString,
@@ -345,8 +403,13 @@ export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
   session: ChatSession,
 });
 
+export const RoleSaved = Schema.TaggedStruct("RoleSaved", { role: Role });
+export const RoleRemoved = Schema.TaggedStruct("RoleRemoved", { roleId: RoleId });
+
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
+  RoleSaved,
+  RoleRemoved,
   WorkTaskUpdated,
   ChatSessionUpdated,
   TaskTextDelta,
@@ -371,6 +434,16 @@ export class BotNotFound extends Schema.TaggedError<BotNotFound>()("BotNotFound"
 
 export class DuplicateBot extends Schema.TaggedError<DuplicateBot>()("DuplicateBot", {
   botId: BotId,
+}) {}
+
+export class RoleNotFound extends Schema.TaggedError<RoleNotFound>()("RoleNotFound", {
+  roleId: RoleId,
+}) {}
+
+/** Bots still have the role, so it stays. */
+export class RoleInUse extends Schema.TaggedError<RoleInUse>()("RoleInUse", {
+  roleId: RoleId,
+  botIds: Schema.NonEmptyArray(BotId),
 }) {}
 
 export class BotBusy extends Schema.TaggedError<BotBusy>()("BotBusy", {
@@ -424,6 +497,8 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       DuplicateProject,
       BotNotFound,
       DuplicateBot,
+      RoleNotFound,
+      RoleInUse,
       BotBusy,
       TaskNotFound,
       WorkTaskNotFound,

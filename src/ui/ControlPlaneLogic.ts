@@ -12,11 +12,12 @@ import {
   PermissionMode,
   ToolCallId,
 } from "../harness/schema.ts";
-import { BotRolePresetId, getBotRolePreset, isPresetDefaultName } from "../orchestrator/roles.ts";
 import {
   ApprovalId,
   BotConfig,
   BotId,
+  BotOwnRole,
+  BotSharedRole,
   ChatSession,
   ChatSessionId,
   CreateChatSessionInput,
@@ -25,6 +26,10 @@ import {
   OrchestratorEvent,
   ProjectConfig,
   ProjectId,
+  Role,
+  RoleGear,
+  RoleId,
+  RoleInput,
   SessionScope,
   TaskId,
   TaskRecord,
@@ -138,14 +143,22 @@ export const NewBotField = Schema.Literals([
 ]);
 export type NewBotField = typeof NewBotField.Type;
 
+/** The new bot's role: a shared one, or settings for it alone. */
+export const NewBotSharedRole = Schema.TaggedStruct("Shared", { roleId: RoleId });
+export const NewBotOwnRole = Schema.TaggedStruct("Own", {
+  mode: PermissionMode,
+  sessionScope: SessionScope,
+  systemPrompt: Schema.String,
+});
+export const NewBotRole = Schema.Union([NewBotSharedRole, NewBotOwnRole]);
+export type NewBotRole = typeof NewBotRole.Type;
+
 export const NewBotFormClosed = Schema.TaggedStruct("Closed", {});
 export const NewBotFormOpen = Schema.TaggedStruct("Open", {
   projectId: ProjectId,
   name: Schema.String,
   target: HarnessTarget,
-  mode: PermissionMode,
-  sessionScope: SessionScope,
-  systemPrompt: Schema.String,
+  role: NewBotRole,
   /** The face picked in the form; null keeps the automatic one, seeded by the bot id. */
   avatarSeed: Schema.NullOr(NonBlankString),
   /** Unique to this opening of the form, so no two forms offer the same faces. */
@@ -155,6 +168,47 @@ export const NewBotFormOpen = Schema.TaggedStruct("Open", {
 });
 export const NewBotFormState = Schema.Union([NewBotFormClosed, NewBotFormOpen]);
 export type NewBotFormState = typeof NewBotFormState.Type;
+
+/** What a role editor field changes; the gear parts take the part's value. */
+export const RoleField = Schema.Literals([
+  "name",
+  "shortName",
+  "botName",
+  "systemPrompt",
+  "mode",
+  "sessionScope",
+  "hat",
+  "face",
+  "prop",
+  "back",
+]);
+export type RoleField = typeof RoleField.Type;
+
+/** A role as typed in the editor; it becomes a `RoleInput` once saved. */
+export const RoleDraft = Schema.Struct({
+  name: Schema.String,
+  shortName: Schema.String,
+  botName: Schema.String,
+  systemPrompt: Schema.String,
+  mode: PermissionMode,
+  sessionScope: SessionScope,
+  gear: RoleGear,
+});
+export type RoleDraft = typeof RoleDraft.Type;
+
+export const RoleEditingNew = Schema.TaggedStruct("New", {});
+export const RoleEditingExisting = Schema.TaggedStruct("Existing", { roleId: RoleId });
+export const RoleEditing = Schema.Union([RoleEditingNew, RoleEditingExisting]);
+export type RoleEditing = typeof RoleEditing.Type;
+
+/** The roles dialog: every role, shared by all projects, and the one being edited. */
+export const RolesDialogClosed = Schema.TaggedStruct("Closed", {});
+export const RolesDialogOpen = Schema.TaggedStruct("Open", {
+  editing: RoleEditing,
+  draft: RoleDraft,
+});
+export const RolesDialogState = Schema.Union([RolesDialogClosed, RolesDialogOpen]);
+export type RolesDialogState = typeof RolesDialogState.Type;
 
 export const NewSessionField = Schema.Literals(["title", "harness", "model", "mode"]);
 export type NewSessionField = typeof NewSessionField.Type;
@@ -458,20 +512,105 @@ export const folderName = (path: string): string =>
     .filter((part) => part.length > 0)
     .at(-1) ?? "";
 const closedNewBotForm = (): NewBotFormState => NewBotFormClosed.make({});
-const openNewBotForm = (projectId: ProjectId, botCount: number): NewBotFormState =>
+const ownBotRole = (): NewBotRole =>
+  NewBotOwnRole.make({ mode: "default", sessionScope: "per_task", systemPrompt: "" });
+/** A new bot starts in the first role, named as that role suggests. */
+const openNewBotForm = (
+  projectId: ProjectId,
+  botCount: number,
+  roles: ReadonlyArray<Role>,
+): NewBotFormState =>
   NewBotFormOpen.make({
     projectId,
-    name: "",
+    name: roles[0]?.botName ?? "",
     target: defaultTargetForHarness("claude"),
-    mode: "default",
-    sessionScope: "per_task",
-    systemPrompt: "",
+    role: Predicate.isUndefined(roles[0])
+      ? ownBotRole()
+      : NewBotSharedRole.make({ roleId: roles[0].id }),
     avatarSeed: null,
     // Bots are never removed, so the count only grows and each form gets fresh faces.
     avatarNonce: NonBlankString.make(`${projectId}.${botCount}`),
     avatarRound: 0,
   });
 const closedNewSessionForm = (): NewSessionFormState => NewSessionFormClosed.make({});
+
+const draftOfRole = (role: Role): RoleDraft => ({
+  name: role.name,
+  shortName: role.shortName,
+  botName: role.botName,
+  systemPrompt: role.systemPrompt,
+  mode: role.mode,
+  sessionScope: role.sessionScope,
+  gear: role.gear,
+});
+
+const blankRoleDraft: RoleDraft = {
+  name: "",
+  shortName: "",
+  botName: "",
+  systemPrompt: "",
+  mode: "default",
+  sessionScope: "per_task",
+  gear: { hat: "none", face: "none", prop: "none", back: "none" },
+};
+
+/** The roles dialog showing `roleId`, else the first role, else a new one. */
+const rolesDialogAt = (
+  roles: ReadonlyArray<Role>,
+  roleId: RoleId | null,
+): typeof RolesDialogOpen.Type => {
+  const role = roles.find((r) => r.id === roleId) ?? roles[0];
+  return Predicate.isUndefined(role)
+    ? RolesDialogOpen.make({ editing: RoleEditingNew.make({}), draft: blankRoleDraft })
+    : RolesDialogOpen.make({
+        editing: RoleEditingExisting.make({ roleId: role.id }),
+        draft: draftOfRole(role),
+      });
+};
+
+const decodeRoleInput = Schema.decodeUnknownOption(RoleInput);
+
+/** The draft as a role to save, once its text is filled in. */
+export const roleInputOf = (draft: RoleDraft): Option.Option<RoleInput> =>
+  decodeRoleInput({
+    ...draft,
+    name: draft.name.trim(),
+    shortName: draft.shortName.trim(),
+    botName: draft.botName.trim(),
+    systemPrompt: draft.systemPrompt.trim(),
+  });
+
+/**
+ * The roles changed: whatever pointed at a role that's gone moves on. The roles
+ * dialog goes to the first role; the new-bot form keeps what the lost role said,
+ * as the bot's own settings, so it never quietly becomes another role.
+ */
+const withRoles = (model: ControlPlaneModel, roles: ReadonlyArray<Role>) => {
+  const exists = (roleId: RoleId) => roles.some((r) => r.id === roleId);
+  const ownFrom = (roleId: RoleId): NewBotRole =>
+    Option.match(Option.fromUndefinedOr(model.roles.find((r) => r.id === roleId)), {
+      onNone: ownBotRole,
+      onSome: (lost) =>
+        NewBotOwnRole.make({
+          mode: lost.mode,
+          sessionScope: lost.sessionScope,
+          systemPrompt: lost.systemPrompt,
+        }),
+    });
+  const dialog = model.rolesDialog;
+  const form = model.newBotForm;
+  return {
+    roles,
+    rolesDialog:
+      dialog._tag === "Open" && dialog.editing._tag === "Existing" && !exists(dialog.editing.roleId)
+        ? rolesDialogAt(roles, null)
+        : dialog,
+    newBotForm:
+      form._tag === "Open" && form.role._tag === "Shared" && !exists(form.role.roleId)
+        ? NewBotFormOpen.make({ ...form, role: ownFrom(form.role.roleId) })
+        : form,
+  };
+};
 const openNewSessionForm = (projectId: ProjectId): NewSessionFormState =>
   NewSessionFormOpen.make({
     projectId,
@@ -607,7 +746,17 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ProjectRegistered: { project: ProjectConfig },
   OpenedNewBotForm: { projectId: ProjectId },
   ClosedNewBotForm: {},
-  AppliedBotRolePreset: { presetId: BotRolePresetId },
+  PickedBotRole: { roleId: Schema.NullOr(RoleId) },
+  OpenedRoles: {},
+  ClosedRoles: {},
+  PickedRoleToEdit: { roleId: RoleId },
+  StartedNewRole: {},
+  ChangedRoleField: { field: RoleField, value: Schema.String },
+  SubmittedRole: {},
+  RoleCreated: { role: Role },
+  RoleUpdated: { role: Role },
+  RequestedRoleRemoval: { roleId: RoleId },
+  RoleDeleted: { roleId: RoleId },
   ChangedNewBotField: { field: NewBotField, value: Schema.String },
   PickedAvatar: { seed: Schema.NullOr(NonBlankString) },
   ShuffledAvatars: {},
@@ -669,6 +818,7 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   RequestedApproval: { approvalId: ApprovalId, decision: ApprovalDecision },
   LoadedSnapshot: {
     projects: Schema.Array(ProjectConfig),
+    roles: Schema.Array(Role),
     bots: Schema.Array(BotConfig),
     chatSessions: Schema.Array(ChatSession),
     workTasks: Schema.Array(WorkTask),
@@ -718,13 +868,21 @@ export class LoadSnapshot extends Command.Service<LoadSnapshot>()("clankerscode/
         mapCommand(
           Effect.all([
             client.listProjects(),
+            client.listRoles(),
             client.listBots(),
             client.listChatSessions(),
             client.listWorkTasks(),
             client.listTasks(),
           ]),
-          ([projects, bots, chatSessions, workTasks, tasks]) =>
-            ControlPlaneMessage.LoadedSnapshot({ projects, bots, chatSessions, workTasks, tasks }),
+          ([projects, roles, bots, chatSessions, workTasks, tasks]) =>
+            ControlPlaneMessage.LoadedSnapshot({
+              projects,
+              roles,
+              bots,
+              chatSessions,
+              workTasks,
+              tasks,
+            }),
         );
     }),
   );
@@ -782,6 +940,45 @@ export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui
       const client = yield* OrchestratorClient;
       return ({ bot }) =>
         mapCommand(client.registerBot(bot), () => ControlPlaneMessage.BotRegistered({ bot }));
+    }),
+  );
+}
+
+export class CreateRole extends Command.Service<CreateRole>()("clankerscode/ui/CreateRole", {
+  args: { input: RoleInput },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) =>
+        mapCommand(client.createRole(input), (role) => ControlPlaneMessage.RoleCreated({ role }));
+    }),
+  );
+}
+
+export class UpdateRole extends Command.Service<UpdateRole>()("clankerscode/ui/UpdateRole", {
+  args: { role: Role },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ role }) =>
+        mapCommand(client.updateRole(role), () => ControlPlaneMessage.RoleUpdated({ role }));
+    }),
+  );
+}
+
+export class RemoveRole extends Command.Service<RemoveRole>()("clankerscode/ui/RemoveRole", {
+  args: { roleId: RoleId },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ roleId }) =>
+        mapCommand(client.removeRole(roleId), () => ControlPlaneMessage.RoleDeleted({ roleId }));
     }),
   );
 }
@@ -1182,6 +1379,9 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   ImportJiraIssues.layer,
   RegisterProject.layer,
   RegisterBot.layer,
+  CreateRole.layer,
+  UpdateRole.layer,
+  RemoveRole.layer,
   CreateChatSession.layer,
   SendToChatSession.layer,
   ArchiveChatSession.layer,
@@ -1199,6 +1399,8 @@ export const ControlPlaneModel = Schema.Struct({
   /** Everything on screen is scoped to this project. */
   selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
+  /** Shared by every project. */
+  roles: Schema.Array(Role),
   bots: Schema.Array(BotConfig),
   chatSessions: Schema.Array(ChatSession),
   workTasks: Schema.Array(WorkTask),
@@ -1210,6 +1412,7 @@ export const ControlPlaneModel = Schema.Struct({
   prompt: Schema.String,
   newProjectForm: NewProjectFormState,
   newBotForm: NewBotFormState,
+  rolesDialog: RolesDialogState,
   newSessionForm: NewSessionFormState,
   newWorkTaskForm: NewWorkTaskFormState,
   jiraImport: JiraImportState,
@@ -1335,6 +1538,7 @@ const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
 const decodeSessionScope = Schema.decodeUnknownOption(SessionScope);
 const decodeProjectConfig = Schema.decodeUnknownOption(ProjectConfig);
 const decodeBotConfig = Schema.decodeUnknownOption(BotConfig);
+const decodeRoleGear = Schema.decodeUnknownOption(RoleGear);
 const decodeCreateChatSessionInput = Schema.decodeUnknownOption(CreateChatSessionInput);
 const decodeCreateWorkTaskInput = Schema.decodeUnknownOption(CreateWorkTaskInput);
 const decodeDispatchWorkTaskInput = Schema.decodeUnknownOption(DispatchWorkTaskInput);
@@ -1355,6 +1559,7 @@ export const ControlPlaneLogic = Component.define({
       sidebarTab: "sessions",
       selectedProjectId: null,
       projects: [],
+      roles: [],
       bots: [],
       chatSessions: [],
       workTasks: [],
@@ -1366,6 +1571,7 @@ export const ControlPlaneLogic = Component.define({
       prompt: "",
       newProjectForm: closedNewProjectForm(),
       newBotForm: closedNewBotForm(),
+      rolesDialog: RolesDialogClosed.make({}),
       newSessionForm: closedNewSessionForm(),
       newWorkTaskForm: closedNewWorkTaskForm(),
       jiraImport: closedJiraImport(),
@@ -1561,7 +1767,7 @@ export const ControlPlaneLogic = Component.define({
         selection: SelectionNone.make({}),
         drawer: closedDrawer(),
         newProjectForm: closedNewProjectForm(),
-        newBotForm: openNewBotForm(project.id, $.model.bots.length),
+        newBotForm: openNewBotForm(project.id, $.model.bots.length, $.model.roles),
         newSessionForm: closedNewSessionForm(),
         error: null,
       }),
@@ -1570,37 +1776,158 @@ export const ControlPlaneLogic = Component.define({
         newBotForm:
           $.model.newBotForm._tag === "Open" && $.model.newBotForm.projectId === projectId
             ? closedNewBotForm()
-            : openNewBotForm(projectId, $.model.bots.length),
+            : openNewBotForm(projectId, $.model.bots.length, $.model.roles),
         newSessionForm: closedNewSessionForm(),
         error: null,
       }),
     ClosedNewBotForm: ($) => $.evolve({ newBotForm: closedNewBotForm(), error: null }),
-    AppliedBotRolePreset: ($, { presetId }) => {
+    PickedBotRole: ($, { roleId }) => {
       const form = $.model.newBotForm;
       if (form._tag !== "Open") return $.model;
-      const preset = getBotRolePreset(presetId);
-      const trimmedName = form.name.trim();
-      const nextName =
-        trimmedName.length === 0 || isPresetDefaultName(trimmedName)
-          ? preset.defaultName
-          : form.name;
+      const roles = $.model.roles;
+      const current = form.role;
+      const currentRole =
+        current._tag === "Shared" ? roles.find((r) => r.id === current.roleId) : undefined;
+      if (Predicate.isNull(roleId)) {
+        if (current._tag === "Own") return $.model;
+        // Its own settings start from the role it had, to tweak from there.
+        const own = Predicate.isUndefined(currentRole)
+          ? ownBotRole()
+          : NewBotOwnRole.make({
+              mode: currentRole.mode,
+              sessionScope: currentRole.sessionScope,
+              systemPrompt: currentRole.systemPrompt,
+            });
+        return $.evolve({ newBotForm: NewBotFormOpen.make({ ...form, role: own }), error: null });
+      }
+      const role = roles.find((r) => r.id === roleId);
+      if (Predicate.isUndefined(role)) return $.model;
+      // A name you typed stays; one a role suggested follows the new role.
+      const name = form.name.trim();
+      const suggested = name.length === 0 || roles.some((r) => r.botName === name);
       return $.evolve({
         newBotForm: NewBotFormOpen.make({
           ...form,
-          name: nextName,
-          mode: preset.mode,
-          sessionScope: preset.sessionScope,
-          systemPrompt: preset.systemPrompt,
+          name: suggested ? role.botName : form.name,
+          role: NewBotSharedRole.make({ roleId: role.id }),
         }),
         error: null,
       });
     },
+    OpenedRoles: ($) =>
+      $.evolve({
+        rolesDialog:
+          $.model.rolesDialog._tag === "Open"
+            ? $.model.rolesDialog
+            : rolesDialogAt($.model.roles, null),
+        error: null,
+      }),
+    ClosedRoles: ($) => $.evolve({ rolesDialog: RolesDialogClosed.make({}) }),
+    PickedRoleToEdit: ($, { roleId }) => {
+      if ($.model.rolesDialog._tag !== "Open") return $.model;
+      return $.evolve({ rolesDialog: rolesDialogAt($.model.roles, roleId), error: null });
+    },
+    StartedNewRole: ($) => {
+      if ($.model.rolesDialog._tag !== "Open") return $.model;
+      return $.evolve({
+        rolesDialog: RolesDialogOpen.make({
+          editing: RoleEditingNew.make({}),
+          draft: blankRoleDraft,
+        }),
+        error: null,
+      });
+    },
+    ChangedRoleField: ($, { field, value }) => {
+      const dialog = $.model.rolesDialog;
+      if (dialog._tag !== "Open") return $.model;
+      const draft = dialog.draft;
+      const gear = (next: Option.Option<RoleGear>) => Option.getOrElse(next, () => draft.gear);
+      const nextDraft: RoleDraft = Match.value(field).pipe(
+        Match.when("name", () => ({ ...draft, name: value })),
+        Match.when("shortName", () => ({ ...draft, shortName: value })),
+        Match.when("botName", () => ({ ...draft, botName: value })),
+        Match.when("systemPrompt", () => ({ ...draft, systemPrompt: value })),
+        Match.when("mode", () => ({
+          ...draft,
+          mode: Option.getOrElse(decodePermissionMode(value), () => draft.mode),
+        })),
+        Match.when("sessionScope", () => ({
+          ...draft,
+          sessionScope: Option.getOrElse(decodeSessionScope(value), () => draft.sessionScope),
+        })),
+        Match.when("hat", () => ({
+          ...draft,
+          gear: gear(decodeRoleGear({ ...draft.gear, hat: value })),
+        })),
+        Match.when("face", () => ({
+          ...draft,
+          gear: gear(decodeRoleGear({ ...draft.gear, face: value })),
+        })),
+        Match.when("prop", () => ({
+          ...draft,
+          gear: gear(decodeRoleGear({ ...draft.gear, prop: value })),
+        })),
+        Match.when("back", () => ({
+          ...draft,
+          gear: gear(decodeRoleGear({ ...draft.gear, back: value })),
+        })),
+        Match.exhaustive,
+      );
+      return $.evolve({ rolesDialog: RolesDialogOpen.make({ ...dialog, draft: nextDraft }) });
+    },
+    SubmittedRole: ($) => {
+      const dialog = $.model.rolesDialog;
+      if (dialog._tag !== "Open") return $.model;
+      const input = roleInputOf(dialog.draft);
+      if (Option.isNone(input)) {
+        return $.evolve({
+          error: "A role needs a name, a short name, a bot name and a prompt.",
+        });
+      }
+      return Match.value(dialog.editing).pipe(
+        Match.tagsExhaustive({
+          New: () => $.evolve({ error: null }).run(CreateRole.make({ input: input.value })),
+          Existing: ({ roleId }) =>
+            $.evolve({ error: null }).run(
+              UpdateRole.make({ role: Role.make({ ...input.value, id: roleId }) }),
+            ),
+        }),
+      );
+    },
+    RoleCreated: ($, { role }) => {
+      const roles = upsertById($.model.roles, role);
+      return $.evolve({
+        ...withRoles($.model, roles),
+        // Still on the new draft: it now edits the role it made (keeping what was
+        // typed meanwhile), so saving again updates it rather than making another.
+        rolesDialog:
+          $.model.rolesDialog._tag === "Open" && $.model.rolesDialog.editing._tag === "New"
+            ? RolesDialogOpen.make({
+                ...$.model.rolesDialog,
+                editing: RoleEditingExisting.make({ roleId: role.id }),
+              })
+            : $.model.rolesDialog,
+      });
+    },
+    RoleUpdated: ($, { role }) => $.evolve(withRoles($.model, upsertById($.model.roles, role))),
+    RequestedRoleRemoval: ($, { roleId }) => $.run(RemoveRole.make({ roleId })),
+    RoleDeleted: ($, { roleId }) =>
+      $.evolve(
+        withRoles(
+          $.model,
+          $.model.roles.filter((r) => r.id !== roleId),
+        ),
+      ),
     ChangedNewBotField: ($, { field, value }) => {
       const form = $.model.newBotForm;
       if (form._tag !== "Open") return $.model;
       const nextForm: NewBotFormState = Match.value(field).pipe(
         Match.when("name", () => NewBotFormOpen.make({ ...form, name: value })),
-        Match.when("systemPrompt", () => NewBotFormOpen.make({ ...form, systemPrompt: value })),
+        Match.when("systemPrompt", () =>
+          form.role._tag === "Own"
+            ? NewBotFormOpen.make({ ...form, role: { ...form.role, systemPrompt: value } })
+            : form,
+        ),
         Match.when("model", () =>
           Match.type<HarnessTarget>().pipe(
             Match.tagsExhaustive({
@@ -1631,16 +1958,17 @@ export const ControlPlaneLogic = Component.define({
             ? NewBotFormOpen.make({ ...form, target: defaultTargetForHarness(parsed.value) })
             : form;
         }),
+        // Mode, scope and prompt are a shared role's to set; only a bot's own settings change here.
         Match.when("mode", () => {
           const parsed = decodePermissionMode(value);
-          return Option.isSome(parsed)
-            ? NewBotFormOpen.make({ ...form, mode: parsed.value })
+          return Option.isSome(parsed) && form.role._tag === "Own"
+            ? NewBotFormOpen.make({ ...form, role: { ...form.role, mode: parsed.value } })
             : form;
         }),
         Match.when("sessionScope", () => {
           const parsed = decodeSessionScope(value);
-          return Option.isSome(parsed)
-            ? NewBotFormOpen.make({ ...form, sessionScope: parsed.value })
+          return Option.isSome(parsed) && form.role._tag === "Own"
+            ? NewBotFormOpen.make({ ...form, role: { ...form.role, sessionScope: parsed.value } })
             : form;
         }),
         Match.exhaustive,
@@ -1669,28 +1997,26 @@ export const ControlPlaneLogic = Component.define({
       if (form._tag !== "Open") return $.model;
       const rawId = newBotId(form.projectId, form.name);
       const avatarSeed = newBotAvatarSeed(form);
-      const trimmedPrompt = form.systemPrompt.trim();
-      const rawBot =
-        trimmedPrompt.length > 0
-          ? {
-              id: rawId,
-              projectId: form.projectId,
-              name: form.name.trim(),
-              target: form.target,
-              mode: form.mode,
-              sessionScope: form.sessionScope,
-              systemPrompt: trimmedPrompt,
-              avatarSeed,
-            }
-          : {
-              id: rawId,
-              projectId: form.projectId,
-              name: form.name.trim(),
-              target: form.target,
-              mode: form.mode,
-              sessionScope: form.sessionScope,
-              avatarSeed,
-            };
+      const role = Match.value(form.role).pipe(
+        Match.tagsExhaustive({
+          Shared: ({ roleId }) => BotSharedRole.make({ roleId }),
+          Own: ({ mode, sessionScope, systemPrompt }) => {
+            const prompt = systemPrompt.trim();
+            // A blank prompt means none; the harness's own default applies.
+            return prompt.length > 0
+              ? BotOwnRole.make({ mode, sessionScope, systemPrompt: prompt })
+              : BotOwnRole.make({ mode, sessionScope });
+          },
+        }),
+      );
+      const rawBot = {
+        id: rawId,
+        projectId: form.projectId,
+        name: form.name.trim(),
+        target: form.target,
+        role,
+        avatarSeed,
+      };
       const botOpt = decodeBotConfig(rawBot);
       if (Option.isNone(botOpt)) {
         return $.evolve({
@@ -2267,7 +2593,7 @@ export const ControlPlaneLogic = Component.define({
     RequestedCancel: ($, { taskId }) => $.run(CancelTask.make({ taskId })),
     RequestedApproval: ($, { approvalId, decision }) =>
       $.run(ResolveApproval.make({ approvalId, decision })),
-    LoadedSnapshot: ($, { projects, bots, chatSessions, workTasks, tasks }) => {
+    LoadedSnapshot: ($, { projects, roles, bots, chatSessions, workTasks, tasks }) => {
       // Keep the current project if it still exists, else follow the selected bot/session, else the first.
       const sel = $.model.selection;
       const selectedBot = sel._tag === "Bot" ? bots.find((b) => b.id === sel.botId) : undefined;
@@ -2293,6 +2619,7 @@ export const ControlPlaneLogic = Component.define({
               ? SelectionBot.make({ botId: firstBot.id })
               : SelectionNone.make({});
       return $.evolve({
+        ...withRoles($.model, roles),
         projects: [...projects],
         bots: [...bots],
         chatSessions: [...chatSessions],
@@ -2309,6 +2636,14 @@ export const ControlPlaneLogic = Component.define({
           WorkTaskUpdated: ({ workTask }) =>
             $.evolve({ workTasks: upsertWorkTask($.model.workTasks, workTask) }),
           ChatSessionUpdated: ({ session }) => $.evolve(applyChatSessionUpdate($.model, session)),
+          RoleSaved: ({ role }) => $.evolve(withRoles($.model, upsertById($.model.roles, role))),
+          RoleRemoved: ({ roleId }) =>
+            $.evolve(
+              withRoles(
+                $.model,
+                $.model.roles.filter((r) => r.id !== roleId),
+              ),
+            ),
           TaskTextDelta: ({ taskId, text }) =>
             $.evolve({
               deltas: {

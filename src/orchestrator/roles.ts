@@ -1,86 +1,101 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { PermissionMode } from "../harness/schema.ts";
-import type { SessionScope } from "./schema.ts";
+import {
+  type BotConfig,
+  type BotOwnRole,
+  type BotRole,
+  type BotSettings,
+  Role,
+  type RoleGear,
+  type RoleId,
+} from "./schema.ts";
 
-export const BotRolePresetId = Schema.Literals(["lead", "builder", "reviewer", "researcher", "qa"]);
-export type BotRolePresetId = typeof BotRolePresetId.Type;
-
-export interface BotRolePreset {
-  readonly id: BotRolePresetId;
-  readonly label: string;
-  /** One word for tight spots such as a bot card. */
-  readonly shortLabel: string;
-  readonly defaultName: string;
-  readonly mode: PermissionMode;
-  readonly sessionScope: SessionScope;
-  readonly systemPrompt: string;
-}
-
-const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
-  lead: {
+/**
+ * The roles a fresh database starts with. They are ordinary roles once
+ * stored: edit or delete them like any other.
+ */
+export const STARTER_ROLES: ReadonlyArray<Role> = Schema.decodeUnknownSync(Schema.Array(Role))([
+  {
     id: "lead",
-    shortLabel: "Lead",
-    label: "Lead / Coordinator",
-    defaultName: "@lead",
+    name: "Lead / Coordinator",
+    shortName: "Lead",
+    botName: "@lead",
     mode: "default",
     sessionScope: "persistent",
     systemPrompt:
       "You are the technical lead and coordinator. Break goals into clear, minimal tasks, keep session chat replies concise (1-3 lines), and put detailed plans, progress notes, and summaries into task details.",
+    gear: { hat: "crown", face: "none", prop: "pointer", back: "none" },
   },
-  builder: {
+  {
     id: "builder",
-    shortLabel: "Builder",
-    label: "Builder / Implementer",
-    defaultName: "@builder",
+    name: "Builder / Implementer",
+    shortName: "Builder",
+    botName: "@builder",
     mode: "auto",
     sessionScope: "per_task",
     systemPrompt:
       "You are an implementation engineer. Build small, clean vertical slices using strict types and discriminated unions (zero casts). Verify formatting, lint, typecheck, and tests before reporting completion.",
+    gear: { hat: "hardhat", face: "none", prop: "hammer", back: "none" },
   },
-  reviewer: {
+  {
     id: "reviewer",
-    shortLabel: "Reviewer",
-    label: "Reviewer (Read-Only)",
-    defaultName: "@reviewer",
+    name: "Reviewer (Read-Only)",
+    shortName: "Reviewer",
+    botName: "@reviewer",
     mode: "plan",
     sessionScope: "per_run",
     systemPrompt:
       "You are a strict read-only code and architecture reviewer. Never modify files. Focus on real bugs, race conditions, lifecycle flaws, and illegal representable states, citing exact file paths and line numbers.",
+    gear: { hat: "none", face: "monocle", prop: "magnifier", back: "none" },
   },
-  researcher: {
+  {
     id: "researcher",
-    shortLabel: "Researcher",
-    label: "Researcher / Explorer",
-    defaultName: "@researcher",
+    name: "Researcher / Explorer",
+    shortName: "Researcher",
+    botName: "@researcher",
     mode: "plan",
     sessionScope: "per_run",
     systemPrompt:
       "You are a read-only codebase researcher. Map modules, interfaces, and architectural trade-offs concisely so the team can decide the simplest design before writing code.",
+    gear: { hat: "mortarboard", face: "none", prop: "flask", back: "none" },
   },
-  qa: {
+  {
     id: "qa",
-    shortLabel: "QA",
-    label: "QA / Test Engineer",
-    defaultName: "@qa",
+    name: "QA / Test Engineer",
+    shortName: "QA",
+    botName: "@qa",
     mode: "auto",
     sessionScope: "per_task",
     systemPrompt:
       "You are a QA and test engineer. Write focused contract, edge-case, and regression tests that prove real behavior across failure, cancellation, and concurrency boundaries.",
+    gear: { hat: "none", face: "none", prop: "clipboard", back: "net" },
   },
-};
+]);
 
-export const BOT_ROLE_PRESETS: ReadonlyArray<BotRolePreset> = BotRolePresetId.literals.map(
-  (id) => BOT_ROLE_PRESET_MAP[id],
-);
+export const NO_GEAR: RoleGear = { hat: "none", face: "none", prop: "none", back: "none" };
 
-export const getBotRolePreset = (id: BotRolePresetId): BotRolePreset => BOT_ROLE_PRESET_MAP[id];
+/** The shared role a bot has, if it has one and it still exists. */
+export const sharedRoleOf = (
+  bot: { readonly role: BotRole },
+  roles: ReadonlyMap<RoleId, Role>,
+): Option.Option<Role> =>
+  bot.role._tag === "Shared" ? Option.fromUndefinedOr(roles.get(bot.role.roleId)) : Option.none();
 
-export const isPresetDefaultName = (name: string): boolean =>
-  BOT_ROLE_PRESETS.some((preset) => preset.defaultName === name);
+export const settingsOfRole = (role: Role | typeof BotOwnRole.Type): BotSettings => ({
+  mode: role.mode,
+  sessionScope: role.sessionScope,
+  systemPrompt: role.systemPrompt,
+});
 
-/**
- * The preset a bot was created from. Bots store their role text, not the preset
- * id, so this matches on the text; an edited role is no longer a preset.
- */
-export const presetForPrompt = (systemPrompt: string | undefined): BotRolePreset | undefined =>
-  BOT_ROLE_PRESETS.find((preset) => preset.systemPrompt === systemPrompt);
+/** How a bot runs: its shared role's settings as they are now, or its own. None if its role is gone. */
+export const botSettings = (
+  bot: BotConfig,
+  roles: ReadonlyMap<RoleId, Role>,
+): Option.Option<BotSettings> =>
+  bot.role._tag === "Own"
+    ? Option.some(settingsOfRole(bot.role))
+    : Option.map(sharedRoleOf(bot, roles), settingsOfRole);
+
+/** What a bot wears: its shared role's gear; a bot with its own settings wears none. */
+export const botGear = (bot: BotConfig, roles: ReadonlyMap<RoleId, Role>): RoleGear =>
+  Option.match(sharedRoleOf(bot, roles), { onNone: () => NO_GEAR, onSome: (role) => role.gear });

@@ -12,7 +12,7 @@ import {
   RoutineSummary,
 } from "../../routines/schema.ts";
 import { JiraKey, JiraProjectKey } from "../../rpc/jira.ts";
-import { getBotRolePreset } from "../../orchestrator/roles.ts";
+import { STARTER_ROLES } from "../../orchestrator/roles.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -50,6 +50,7 @@ import {
   SendToChatSession,
   SetRoutinePaused,
   UnlinkJiraProject,
+  UpdateRole,
 } from "../ControlPlaneLogic.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
 
@@ -72,7 +73,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-4-6" },
-  mode: "default",
+  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
 });
 
 const geminiBot = decodeBot({
@@ -80,7 +81,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Bot",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  mode: "plan",
+  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
 });
 
 /** Every class name used anywhere under a rendered node. */
@@ -102,6 +103,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
             chatSessions: [],
@@ -157,6 +159,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot],
             chatSessions: [],
@@ -191,6 +194,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot],
             chatSessions: [],
@@ -206,13 +210,18 @@ describe("ControlPlaneWeb", () => {
         s.click(HtmlLocator.role("button", { name: "Tasks (0)" }));
         s.expect(HtmlLocator.role("textbox", { name: "Prompt" })).toBeAbsent();
 
-        s.click(HtmlLocator.role("button", { name: "Bots (1)" }))
-          .click(HtmlLocator.role("button", { name: "+ Bot in clankerscode" }))
-          .type(HtmlLocator.role("textbox", { name: "Bot name" }), "@reviewer")
-          .type(
-            HtmlLocator.role("textbox", { name: "Role instructions" }),
-            "Enforce discriminated unions.",
-          );
+        s.click(HtmlLocator.role("button", { name: "Bots (1)" })).click(
+          HtmlLocator.role("button", { name: "+ Bot in clankerscode" }),
+        );
+        // A shared role: named after it, its settings shown rather than edited here
+        s.change(HtmlLocator.role("combobox", { name: "Role" }), "reviewer");
+        expect(HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Bot name" })))).toBe(
+          "@reviewer",
+        );
+        expect(
+          textWithin(s.get(HtmlLocator.role("paragraph", { name: "Role summary" }))),
+        ).toContain("read-only");
+        s.expect(HtmlLocator.role("textbox", { name: "Role instructions" })).toBeAbsent();
 
         // Pick a face, shuffle (which drops the pick from the old batch), pick again
         const checkedOf = (name: string) =>
@@ -232,7 +241,7 @@ describe("ControlPlaneWeb", () => {
         expect(createdBot.avatarSeed).toBe("face.proj-main.1.1.0");
         expect(String(createdBot.id)).toBe("proj-main-reviewer");
         expect(createdBot.projectId).toBe(mainProject.id);
-        expect(createdBot.systemPrompt).toBe("Enforce discriminated unions.");
+        expect(createdBot.role).toEqual({ _tag: "Shared", roleId: "reviewer" });
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
       }).pipe(Effect.scoped),
@@ -260,6 +269,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [],
             chatSessions: [],
@@ -468,6 +478,53 @@ describe("ControlPlaneWeb", () => {
     );
   });
 
+  it("edits shared roles in their own dialog, and keeps roles bots still have", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const builder = decodeBot({
+          ...claudeBot,
+          name: "@builder",
+          role: { _tag: "Shared", roleId: "builder" },
+        });
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [builder],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        s.click(HtmlLocator.role("button", { name: "Roles" }));
+        const dialog = HtmlLocator.role("dialog", { name: "Roles" });
+        s.expect(dialog).toExist();
+        expect(textWithin(s.get(HtmlLocator.role("navigation", { name: "All roles" })))).toContain(
+          "Builder / Implementer1 bot",
+        );
+
+        // A role a bot has can't be deleted; it says who has it
+        s.click(HtmlLocator.role("button", { name: /Builder \/ Implementer/ }));
+        s.expect(HtmlLocator.role("button", { name: "Delete role" })).toBeAbsent();
+        expect(textWithin(s.get(HtmlLocator.role("form", { name: "Role" })))).toContain(
+          "Held by @builder",
+        );
+
+        // Edits are saved as the whole role
+        s.click(HtmlLocator.role("button", { name: /Lead \/ Coordinator/ }));
+        s.expect(HtmlLocator.role("button", { name: "Delete role" })).toExist();
+        s.change(HtmlLocator.role("combobox", { name: "Holds" }), "flask");
+        s.click(HtmlLocator.role("button", { name: "Save role" })).expectExact(UpdateRole);
+        expect(s.pending[0]?.command.args).toMatchObject({
+          role: { id: "lead", gear: { hat: "crown", prop: "flask" } },
+        });
+        s.resolve(UpdateRole, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+  });
+
   it("renders bot cards with role, current work and track record", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -475,13 +532,18 @@ describe("ControlPlaneWeb", () => {
         const builder = decodeBot({
           ...claudeBot,
           name: "@builder",
-          systemPrompt: getBotRolePreset("builder").systemPrompt,
+          role: { _tag: "Shared", roleId: "builder" },
         });
         const tinkerer = decodeBot({
           ...claudeBot,
           id: "bot-tinkerer",
           name: "tinkerer",
-          systemPrompt: "You only fix printers.",
+          role: {
+            _tag: "Own",
+            mode: "default",
+            sessionScope: "per_task",
+            systemPrompt: "You only fix printers.",
+          },
         });
         const runningId = decodeTaskId("task-run");
         const failedId = decodeTaskId("task-old");
@@ -489,6 +551,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [builder, geminiBot, tinkerer],
             chatSessions: [],
@@ -559,7 +622,7 @@ describe("ControlPlaneWeb", () => {
           owner: { _tag: "Bot", botId: claudeBot.id },
           target: claudeBot.target,
           cwd: mainProject.cwd,
-          mode: claudeBot.mode,
+          mode: "default",
           archived: false,
           createdAt: 1,
           updatedAt: 1,
@@ -568,6 +631,7 @@ describe("ControlPlaneWeb", () => {
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot],
             chatSessions: [botSession],
@@ -631,6 +695,7 @@ describe("ControlPlaneWeb", () => {
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
+            roles: STARTER_ROLES,
             bots: [claudeBot],
             chatSessions: [],
             workTasks: [],

@@ -2,6 +2,7 @@ import { Context, Effect, Layer, Match, Option, Predicate, Schema } from "effect
 import { McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { NonBlankString } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
+import { botSettings, sharedRoleOf } from "../orchestrator/roles.ts";
 import {
   BotActor,
   BotId,
@@ -39,6 +40,8 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       DuplicateProject: (r) => `Project already exists: ${r.projectId}`,
       ProjectNotFound: (r) => `Project not found: ${r.projectId}`,
       DuplicateBot: (r) => `Bot already exists: ${r.botId}`,
+      RoleNotFound: (r) => `Role not found: ${r.roleId}`,
+      RoleInUse: (r) => `Role ${r.roleId} is still held by ${r.botIds.join(", ")}.`,
       BotBusy: (r) =>
         `Bot ${r.botId} is busy with run ${r.activeTaskId}; try again later or pick another bot.`,
       BotNotFound: (r) => `No bot ${r.botId} in this project. Call list_bots to see who exists.`,
@@ -214,7 +217,12 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
     return OrchestratorToolkit.of({
       list_bots: Effect.fn("Mcp.list_bots")(function* () {
         const { bot: caller } = yield* McpCaller;
-        const [bots, runs] = yield* Effect.all([orch.listBots(), orch.listTasks()]);
+        const [bots, runs, roleList] = yield* Effect.all([
+          orch.listBots(),
+          orch.listTasks(),
+          orch.listRoles(),
+        ]);
+        const roles = new Map(roleList.map((r) => [r.id, r]));
         const busy = new Set(
           runs.flatMap((r) =>
             (r.state._tag === "Running" || r.state._tag === "WaitingApproval") &&
@@ -230,10 +238,17 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
               b.id === caller.id ? "you" : undefined,
               busy.has(b.id) ? "busy" : "idle",
             ].filter(Predicate.isNotUndefined);
-            const role = Predicate.isNotUndefined(b.systemPrompt)
-              ? ` — role: ${b.systemPrompt.slice(0, 120)}`
-              : "";
-            return `${b.id} "${b.name}" ${b.target._tag}/${b.target.model} mode=${b.mode} [${flags.join(", ")}]${role}`;
+            const settings = botSettings(b, roles);
+            const mode = Option.match(settings, { onNone: () => "?", onSome: (s) => s.mode });
+            const role = Option.match(sharedRoleOf(b, roles), {
+              onSome: (r) => ` — role: ${r.name}`,
+              onNone: () =>
+                Option.match(
+                  Option.flatMap(settings, (s) => Option.fromUndefinedOr(s.systemPrompt)),
+                  { onNone: () => "", onSome: (prompt) => ` — role: ${prompt.slice(0, 120)}` },
+                ),
+            });
+            return `${b.id} "${b.name}" ${b.target._tag}/${b.target.model} mode=${mode} [${flags.join(", ")}]${role}`;
           });
         return lines.join("\n");
       }),
