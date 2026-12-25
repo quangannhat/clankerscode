@@ -4,6 +4,10 @@ import { ApprovalDecision } from "../harness/schema.ts";
 import {
   ApprovalId,
   BotConfig,
+  BotId,
+  ChatSession,
+  ChatSessionId,
+  CreateChatSessionInput,
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
@@ -11,10 +15,18 @@ import {
   OrchestratorEvent,
   ProjectConfig,
   ProjectId,
+  SendToChatSessionInput,
   TaskId,
   TaskRecord,
   WorkTask,
 } from "../orchestrator/schema.ts";
+import {
+  RoutineError,
+  RoutineId,
+  RoutineListResult,
+  RoutineRun,
+  RoutinesChangedEvent,
+} from "../routines/schema.ts";
 import { DirectoryListing, DirectoryUnreadable } from "./directories.ts";
 import {
   ImportJiraIssuesInput,
@@ -49,6 +61,28 @@ export class OrchestratorRpcs extends RpcGroup.make(
   }),
   Rpc.make("RegisterBot", {
     payload: BotConfig,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ListChatSessions", {
+    success: Schema.Array(ChatSession),
+  }),
+  Rpc.make("CreateChatSession", {
+    payload: CreateChatSessionInput,
+    success: ChatSession,
+    error: OrchestratorError,
+  }),
+  Rpc.make("SendToChatSession", {
+    payload: SendToChatSessionInput,
+    success: TaskId,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ArchiveChatSession", {
+    payload: { chatSessionId: ChatSessionId },
+    success: ChatSession,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ResetBotSession", {
+    payload: { botId: BotId },
     error: OrchestratorError,
   }),
   Rpc.make("ListWorkTasks", {
@@ -133,6 +167,26 @@ export class OrchestratorRpcs extends RpcGroup.make(
     payload: ImportJiraIssuesInput,
     success: JiraImportResult,
     error: Schema.Union([JiraUnavailable, OrchestratorError]),
+  }),
+  Rpc.make("ListRoutines", {
+    success: RoutineListResult,
+  }),
+  Rpc.make("ListRoutineRuns", {
+    payload: { routineId: RoutineId },
+    success: Schema.Array(RoutineRun),
+  }),
+  Rpc.make("RunRoutine", {
+    payload: { routineId: RoutineId },
+    success: RoutineRun,
+    error: RoutineError,
+  }),
+  Rpc.make("SetRoutinePaused", {
+    payload: { routineId: RoutineId, paused: Schema.Boolean },
+    error: RoutineError,
+  }),
+  Rpc.make("RoutinesChanged", {
+    success: RoutinesChangedEvent,
+    stream: true,
   }),
   Rpc.make("Events", {
     success: OrchestratorEvent,

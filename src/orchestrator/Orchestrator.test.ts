@@ -13,7 +13,7 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "../harness/schema.ts";
-import { Orchestrator } from "./Orchestrator.ts";
+import { MaxAutoBotTurns, Orchestrator } from "./Orchestrator.ts";
 import { OrchestratorStore } from "./Store.ts";
 import {
   ApprovalId,
@@ -614,5 +614,814 @@ describe("Orchestrator", () => {
       }
     }
     expect(secondDone.state._tag).toBe("Done");
+  });
+
+  it("scopes bot sessions by per_task, per_run, and persistent with reset", async () => {
+    const requests: Array<TurnRequest> = [];
+    let seq = 0;
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        requests.push(request);
+        seq += 1;
+        const sessionId = request.target.sessionId ?? decodeSessionId(`harness-sess-${seq}`);
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          TextDelta.make({ text: "ok" }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+
+        const perTaskBot = decodeBot({
+          id: "bot-per-task",
+          projectId: mainProject.id,
+          name: "Builder",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+          sessionScope: "per_task",
+        });
+        const perRunBot = decodeBot({
+          id: "bot-per-run",
+          projectId: mainProject.id,
+          name: "Reviewer",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "plan",
+          sessionScope: "per_run",
+        });
+        const persistentBot = decodeBot({
+          id: "bot-persistent",
+          projectId: mainProject.id,
+          name: "Lead",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+          sessionScope: "persistent",
+        });
+        yield* orch.registerBot(perTaskBot);
+        yield* orch.registerBot(perRunBot);
+        yield* orch.registerBot(persistentBot);
+
+        const wt1 = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Task 1" },
+          { _tag: "User" },
+        );
+        const wt2 = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Task 2" },
+          { _tag: "User" },
+        );
+
+        // per_task: reuses session on same work task, fresh on next work task
+        const pt1 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: perTaskBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(pt1.taskId);
+        const pt2 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: perTaskBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(pt2.taskId);
+        const pt3 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt2.id, botId: perTaskBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(pt3.taskId);
+
+        // per_run: always fresh even on same work task
+        const pr1 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: perRunBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(pr1.taskId);
+        const pr2 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: perRunBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(pr2.taskId);
+
+        // persistent: reuses across tasks until resetBotSession
+        const ps1 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: persistentBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(ps1.taskId);
+        const ps2 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt2.id, botId: persistentBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(ps2.taskId);
+        yield* orch.resetBotSession(persistentBot.id);
+        const ps3 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt2.id, botId: persistentBot.id },
+          { _tag: "User" },
+        );
+        yield* orch.waitTask(ps3.taskId);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // per_task: req 0 fresh, req 1 resumes req 0, req 2 fresh for wt2
+    expect(requests[0]?.target.sessionId).toBeUndefined();
+    expect(requests[1]?.target.sessionId).toBe(decodeSessionId("harness-sess-1"));
+    expect(requests[2]?.target.sessionId).toBeUndefined();
+
+    // per_run: both fresh
+    expect(requests[3]?.target.sessionId).toBeUndefined();
+    expect(requests[4]?.target.sessionId).toBeUndefined();
+
+    // persistent: req 5 fresh, req 6 resumes req 5 across wt1 -> wt2, req 7 fresh after reset
+    expect(requests[5]?.target.sessionId).toBeUndefined();
+    expect(requests[6]?.target.sessionId).toBe(decodeSessionId("harness-sess-6"));
+    expect(requests[7]?.target.sessionId).toBeUndefined();
+  });
+
+  it("supports one-off chat sessions with resume, approvals, and parallel execution", async () => {
+    const requests: Array<TurnRequest> = [];
+    const botGate = Deferred.makeUnsafe<void>();
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onApproval) => {
+        requests.push(request);
+        const sessionId = request.target.sessionId ?? decodeSessionId("one-off-sess-1");
+        if (request.prompt === "hold bot") {
+          return Stream.unwrap(
+            Deferred.await(botGate).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("bot-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("bot-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "needs approval" && onApproval) {
+              yield* onApproval({ toolName: "Bash", input: { cmd: "ls" } });
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: `reply:${request.prompt}` }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const { r1, r2, archived, approvalOwner } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        // Start a long-running bot turn; one-off session should run in parallel without BotBusy.
+        const botTaskId = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "hold bot" });
+
+        const session = yield* orch.createChatSession({
+          projectId: mainProject.id,
+          title: "Scratchpad",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+        });
+
+        // Subscribe before sending so we never miss the ApprovalRequested event.
+        const approvalFiber = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.map((chunk) => chunk[0]),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const t1 = yield* orch.sendToChatSession({
+          chatSessionId: session.id,
+          prompt: "needs approval",
+        });
+
+        const approval = yield* Fiber.join(approvalFiber);
+        const owner = approval?._tag === "ApprovalRequested" ? approval.approval.owner : undefined;
+        if (approval?._tag === "ApprovalRequested") {
+          yield* orch.resolveApproval(approval.approval.id, "allow");
+        }
+
+        const r1 = yield* orch.waitTask(t1);
+        const t2 = yield* orch.sendToChatSession({
+          chatSessionId: session.id,
+          prompt: "follow up",
+        });
+        const r2 = yield* orch.waitTask(t2);
+        const archived = yield* orch.archiveChatSession(session.id);
+
+        yield* Deferred.succeed(botGate, undefined);
+        yield* orch.waitTask(botTaskId);
+
+        return { r1, r2, archived, approvalOwner: owner };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(approvalOwner?._tag).toBe("OneOff");
+    expect(r1.state._tag).toBe("Done");
+    expect(r2.state._tag).toBe("Done");
+    expect(requests[1]?.target.sessionId).toBeUndefined();
+    expect(requests[2]?.target.sessionId).toBe(decodeSessionId("one-off-sess-1"));
+    expect(archived.archived).toBe(true);
+  });
+
+  it("enforces ChatSessionBusy, ChatSessionArchived, and BotBusy on resetBotSession", async () => {
+    const gate = Deferred.makeUnsafe<void>();
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: () =>
+        Stream.unwrap(
+          Deferred.await(gate).pipe(
+            Effect.as(
+              Stream.fromIterable([
+                SessionReady.make({ sessionId: decodeSessionId("edge-sess") }),
+                TurnCompleted.make({ sessionId: decodeSessionId("edge-sess") }),
+              ]),
+            ),
+          ),
+        ),
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const { busySendReason, busyArchiveReason, busyResetReason, archivedSendReason } =
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(mainProject);
+          yield* orch.registerBot(claudeBot);
+
+          const session = yield* orch.createChatSession({
+            projectId: mainProject.id,
+            title: "Busy check",
+            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            mode: "default",
+          });
+
+          const t1 = yield* orch.sendToChatSession({
+            chatSessionId: session.id,
+            prompt: "first",
+          });
+          const botTask = yield* orch.delegateTask({
+            botId: claudeBot.id,
+            prompt: "bot working",
+          });
+
+          const busySendReason = yield* orch
+            .sendToChatSession({ chatSessionId: session.id, prompt: "second" })
+            .pipe(
+              Effect.flip,
+              Effect.map((e) => e.reason._tag),
+            );
+          const busyArchiveReason = yield* orch.archiveChatSession(session.id).pipe(
+            Effect.flip,
+            Effect.map((e) => e.reason._tag),
+          );
+          const busyResetReason = yield* orch.resetBotSession(claudeBot.id).pipe(
+            Effect.flip,
+            Effect.map((e) => e.reason._tag),
+          );
+
+          yield* Deferred.succeed(gate, undefined);
+          yield* orch.waitTask(t1);
+          yield* orch.waitTask(botTask);
+
+          yield* orch.archiveChatSession(session.id);
+          const archivedSendReason = yield* orch
+            .sendToChatSession({ chatSessionId: session.id, prompt: "after archive" })
+            .pipe(
+              Effect.flip,
+              Effect.map((e) => e.reason._tag),
+            );
+
+          return { busySendReason, busyArchiveReason, busyResetReason, archivedSendReason };
+        }).pipe(Effect.provide(layer)),
+      );
+
+    expect(busySendReason).toBe("ChatSessionBusy");
+    expect(busyArchiveReason).toBe("ChatSessionBusy");
+    expect(busyResetReason).toBe("BotBusy");
+    expect(archivedSendReason).toBe("ChatSessionArchived");
+  });
+
+  it("does not overlap harness turns during slow teardown and releases lock before waitTask resolves", async () => {
+    const teardownGate = Deferred.makeUnsafe<void>();
+    const firstTurnCompleted = Deferred.makeUnsafe<void>();
+    let liveTurns = 0;
+    let maxLiveTurns = 0;
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                liveTurns += 1;
+                if (liveTurns > maxLiveTurns) maxLiveTurns = liveTurns;
+              }),
+              () =>
+                Effect.sync(() => {
+                  liveTurns -= 1;
+                }),
+            );
+            if (request.prompt === "first slow") {
+              return Stream.concat(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("slow-close-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("slow-close-sess") }),
+                ]),
+                Stream.fromEffect(
+                  Deferred.succeed(firstTurnCompleted, undefined).pipe(
+                    Effect.andThen(Deferred.await(teardownGate)),
+                  ),
+                ).pipe(Stream.flatMap(() => Stream.empty)),
+              );
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId: decodeSessionId("slow-close-sess") }),
+              TurnCompleted.make({ sessionId: decodeSessionId("slow-close-sess") }),
+            ]);
+          }),
+        ),
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const archived = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        yield* orch.registerBot(geminiBot);
+
+        // Start a bot turn with slow teardown, queue a peer message while it's tearing down,
+        // and verify the queued drain waits until the old stream's acquireRelease closes.
+        const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "first slow" });
+        yield* Deferred.await(firstTurnCompleted);
+        const queued = yield* orch.sendBotMessage({
+          fromBotId: geminiBot.id,
+          toBotId: claudeBot.id,
+          message: "after teardown",
+        });
+        expect(queued._tag).toBe("Queued");
+
+        yield* Deferred.succeed(teardownGate, undefined);
+        yield* orch.waitTask(t1);
+
+        // Also verify one-off session archive succeeds right after waitTask.
+        const session = yield* orch.createChatSession({
+          projectId: mainProject.id,
+          title: "Slow teardown",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+        });
+        const oneOffTask = yield* orch.sendToChatSession({
+          chatSessionId: session.id,
+          prompt: "quick",
+        });
+        yield* orch.waitTask(oneOffTask);
+        return yield* orch.archiveChatSession(session.id);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(maxLiveTurns).toBe(1);
+    expect(archived.archived).toBe(true);
+  });
+
+  it("wakes delegating bot with coalesced completion notices when parallel child runs finish", async () => {
+    const promptsByBot: Array<{ readonly prompt: string; readonly sessionId: string | undefined }> =
+      [];
+    const masterGate = Deferred.makeUnsafe<void>();
+    const wakeupDone = Deferred.makeUnsafe<string>();
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        promptsByBot.push({ prompt: request.prompt, sessionId: request.target.sessionId });
+        if (request.prompt === "hold master") {
+          return Stream.unwrap(
+            Deferred.await(masterGate).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("master-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("master-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        if (request.prompt.startsWith("[Bot Inbox")) {
+          return Stream.unwrap(
+            Deferred.succeed(wakeupDone, request.prompt).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("master-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("master-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: decodeSessionId("dev-sess") }),
+          TurnCompleted.make({ sessionId: decodeSessionId("dev-sess") }),
+        ]);
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const wakeupPrompt = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+
+        const master = decodeBot({
+          id: "bot-master",
+          projectId: mainProject.id,
+          name: "@master",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "default",
+          sessionScope: "persistent",
+        });
+        const dev1 = decodeBot({
+          id: "bot-dev-1",
+          projectId: mainProject.id,
+          name: "@dev1",
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          mode: "auto",
+          sessionScope: "per_task",
+        });
+        const dev2 = decodeBot({
+          id: "bot-dev-2",
+          projectId: mainProject.id,
+          name: "@dev2",
+          target: { _tag: "Gemini", model: "gemini-4-neon" },
+          mode: "auto",
+          sessionScope: "per_task",
+        });
+        yield* orch.registerBot(master);
+        yield* orch.registerBot(dev1);
+        yield* orch.registerBot(dev2);
+
+        const wt1 = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Feature A" },
+          { _tag: "User" },
+        );
+        const wt2 = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Feature B" },
+          { _tag: "User" },
+        );
+
+        // Master is currently mid-turn while both delegated dev runs finish.
+        const masterTaskId = yield* orch.delegateTask({
+          botId: master.id,
+          prompt: "hold master",
+        });
+        const d1 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt1.id, botId: dev1.id },
+          { _tag: "Bot", botId: master.id },
+        );
+        const d2 = yield* orch.dispatchWorkTask(
+          { workTaskId: wt2.id, botId: dev2.id },
+          { _tag: "Bot", botId: master.id },
+        );
+        yield* orch.waitTask(d1.taskId);
+        yield* orch.waitTask(d2.taskId);
+
+        // Release master; both completion notices should coalesce into one inbox turn.
+        yield* Deferred.succeed(masterGate, undefined);
+        yield* orch.waitTask(masterTaskId);
+        return yield* Deferred.await(wakeupDone);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(wakeupPrompt).toContain("[Bot Inbox — 2 updates]");
+    expect(wakeupPrompt).toContain("wt-1");
+    expect(wakeupPrompt).toContain("wt-2");
+    expect(wakeupPrompt).toContain("@dev1");
+    expect(wakeupPrompt).toContain("@dev2");
+  });
+
+  it("delivers and queues peer bot messages and enforces MaxAutoBotTurns until human input", async () => {
+    const busyGate = Deferred.makeUnsafe<void>();
+    const drainedPrompt = Deferred.makeUnsafe<string>();
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        if (request.prompt === "hold target") {
+          return Stream.unwrap(
+            Deferred.await(busyGate).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("target-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("target-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        if (request.prompt.includes("first queued")) {
+          return Stream.unwrap(
+            Deferred.succeed(drainedPrompt, request.prompt).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("target-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("target-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: decodeSessionId("peer-sess") }),
+          TurnCompleted.make({ sessionId: decodeSessionId("peer-sess") }),
+        ]);
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+      Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)),
+    );
+
+    const { immediate, q1, q2, coalesced, limitReason, afterHuman } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        yield* orch.registerBot(geminiBot);
+
+        // Idle target: delivered immediately (auto turn #1)
+        const immediate = yield* orch.sendBotMessage({
+          fromBotId: claudeBot.id,
+          toBotId: geminiBot.id,
+          message: "Ping while idle",
+        });
+        if (immediate._tag === "Delivered") {
+          yield* orch.waitTask(immediate.runId);
+        }
+
+        // Busy target: queued and coalesced into one turn when target finishes (auto turn #2)
+        const holdId = yield* orch.delegateTask({
+          botId: geminiBot.id,
+          prompt: "hold target",
+        });
+        // Note: delegateTask above is human input, so auto-turn counter resets to 0.
+        // Do one more immediate auto turn after hold completes, or queue 2 messages now:
+        const q1 = yield* orch.sendBotMessage({
+          fromBotId: claudeBot.id,
+          toBotId: geminiBot.id,
+          message: "first queued",
+        });
+        const q2 = yield* orch.sendBotMessage({
+          fromBotId: claudeBot.id,
+          toBotId: geminiBot.id,
+          message: "second queued",
+        });
+        yield* Deferred.succeed(busyGate, undefined);
+        yield* orch.waitTask(holdId);
+        const coalesced = yield* Deferred.await(drainedPrompt);
+
+        // Wait until that drained turn finishes, then send auto turn #2
+        const secondAuto = yield* orch.sendBotMessage({
+          fromBotId: claudeBot.id,
+          toBotId: geminiBot.id,
+          message: "hit limit",
+        });
+        if (secondAuto._tag === "Delivered") {
+          yield* orch.waitTask(secondAuto.runId);
+        }
+
+        // Next peer message exceeds MaxAutoBotTurns = 2
+        const limitReason = yield* orch
+          .sendBotMessage({
+            fromBotId: claudeBot.id,
+            toBotId: geminiBot.id,
+            message: "over limit",
+          })
+          .pipe(
+            Effect.flip,
+            Effect.map((e) => e.reason._tag),
+          );
+
+        // Human turn resets the counter so peer messaging works again
+        const humanId = yield* orch.delegateTask({
+          botId: geminiBot.id,
+          prompt: "human reset",
+        });
+        yield* orch.waitTask(humanId);
+        const afterHuman = yield* orch.sendBotMessage({
+          fromBotId: claudeBot.id,
+          toBotId: geminiBot.id,
+          message: "works again",
+        });
+        if (afterHuman._tag === "Delivered") {
+          yield* orch.waitTask(afterHuman.runId);
+        }
+
+        return { immediate, q1, q2, coalesced, limitReason, afterHuman };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(immediate._tag).toBe("Delivered");
+    expect(q1).toEqual({ _tag: "Queued", queueDepth: 1 });
+    expect(q2).toEqual({ _tag: "Queued", queueDepth: 2 });
+    expect(coalesced).toContain("first queued");
+    expect(coalesced).toContain("second queued");
+    expect(limitReason).toBe("AutoTurnLimitReached");
+    expect(afterHuman._tag).toBe("Delivered");
+  });
+
+  it("wakes per_task delegator in its originating work-task session, caps delegation loops, and keeps cancelled bots stopped", async () => {
+    const requests: Array<TurnRequest> = [];
+    const builderGate = Deferred.makeUnsafe<void>();
+    const childGate = Deferred.makeUnsafe<void>();
+    const wakeupSeen = Deferred.makeUnsafe<TurnRequest>();
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        requests.push(request);
+        if (request.prompt.includes("Feature X")) {
+          return Stream.unwrap(
+            Deferred.await(builderGate).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("wt1-builder-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("wt1-builder-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        if (request.prompt.includes("Child for cancelled lead")) {
+          return Stream.unwrap(
+            Deferred.await(childGate).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({ sessionId: decodeSessionId("child-sess") }),
+                  TurnCompleted.make({ sessionId: decodeSessionId("child-sess") }),
+                ]),
+              ),
+            ),
+          );
+        }
+        if (request.prompt.startsWith("[Bot Inbox")) {
+          return Stream.unwrap(
+            Deferred.succeed(wakeupSeen, request).pipe(
+              Effect.as(
+                Stream.fromIterable([
+                  SessionReady.make({
+                    sessionId: request.target.sessionId ?? decodeSessionId("fallback-sess"),
+                  }),
+                  TurnCompleted.make({
+                    sessionId: request.target.sessionId ?? decodeSessionId("fallback-sess"),
+                  }),
+                ]),
+              ),
+            ),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: decodeSessionId("sub-sess") }),
+          TurnCompleted.make({ sessionId: decodeSessionId("sub-sess") }),
+        ]);
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+      Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)),
+    );
+
+    const { wakeupReq, loopLimitReason, settledStatus, leadRunCountAfterCancel } =
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(mainProject);
+          const builder = decodeBot({
+            id: "bot-builder",
+            projectId: mainProject.id,
+            name: "@builder",
+            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            mode: "auto",
+            sessionScope: "per_task",
+          });
+          const reviewer = decodeBot({
+            id: "bot-rev",
+            projectId: mainProject.id,
+            name: "@reviewer",
+            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            mode: "plan",
+            sessionScope: "per_run",
+          });
+          yield* orch.registerBot(builder);
+          yield* orch.registerBot(reviewer);
+
+          // 1. per_task builder starts wt1, delegates wt2 to reviewer, and must wake in wt1's session.
+          const wt1 = yield* orch.createWorkTask(
+            { projectId: mainProject.id, title: "Feature X" },
+            { _tag: "User" },
+          );
+          const wt2 = yield* orch.createWorkTask(
+            { projectId: mainProject.id, title: "Review sub-slice" },
+            { _tag: "User" },
+          );
+          const bRun = yield* orch.dispatchWorkTask(
+            { workTaskId: wt1.id, botId: builder.id },
+            { _tag: "User" },
+          );
+          const rRun = yield* orch.dispatchWorkTask(
+            { workTaskId: wt2.id, botId: reviewer.id },
+            { _tag: "Bot", botId: builder.id },
+          );
+          yield* orch.waitTask(rRun.taskId);
+          // Even a fast child run settles wt2 instead of leaving it stuck in_progress.
+          const settledStatus = (yield* orch.getWorkTask(wt2.id)).status;
+
+          yield* Deferred.succeed(builderGate, undefined);
+          yield* orch.waitTask(bRun.taskId);
+          const wakeupReq = yield* Deferred.await(wakeupSeen);
+
+          // 2. Bot-initiated dispatch respects MaxAutoBotTurns = 2 (already used 1 for rRun + 1 for wakeup).
+          const wt3 = yield* orch.createWorkTask(
+            { projectId: mainProject.id, title: "Loop task" },
+            { _tag: "User" },
+          );
+          const loopLimitReason = yield* orch
+            .dispatchWorkTask(
+              { workTaskId: wt3.id, botId: reviewer.id },
+              { _tag: "Bot", botId: builder.id },
+            )
+            .pipe(
+              Effect.flip,
+              Effect.map((e) => e.reason._tag),
+            );
+
+          // 3. Cancelling a delegator drops its pending child callbacks so it stays stopped.
+          const leadRun = yield* orch.delegateTask({
+            botId: builder.id,
+            prompt: "Feature X", // resets budget & blocks on already-resolved gate? Use a fresh gate?
+          });
+          yield* orch.waitTask(leadRun);
+          const wt4 = yield* orch.createWorkTask(
+            { projectId: mainProject.id, title: "Child for cancelled lead" },
+            { _tag: "User" },
+          );
+          const leadHold = yield* orch.delegateTask({
+            botId: builder.id,
+            prompt: "Child for cancelled lead",
+          });
+          const childRun = yield* orch.dispatchWorkTask(
+            { workTaskId: wt4.id, botId: reviewer.id },
+            { _tag: "Bot", botId: builder.id },
+          );
+          yield* orch.cancelTask(leadHold);
+          yield* Deferred.succeed(childGate, undefined);
+          yield* orch.waitTask(childRun.taskId);
+          yield* Effect.yieldNow;
+          const leadRunCountAfterCancel = (yield* orch.listTasks()).filter(
+            (t) => t.owner._tag === "Bot" && t.owner.botId === builder.id,
+          ).length;
+
+          return { wakeupReq, loopLimitReason, settledStatus, leadRunCountAfterCancel };
+        }).pipe(Effect.provide(layer)),
+      );
+
+    // Builder woke up in wt1's session (not a blank Bot session).
+    expect(wakeupReq.target.sessionId).toBe(decodeSessionId("wt1-builder-sess"));
+    expect(settledStatus).toBe("in_review");
+    expect(loopLimitReason).toBe("AutoTurnLimitReached");
+    // Builder ran: bRun (1) + wakeup (2) + leadRun (3) + leadHold (4) — NO 5th run after cancel!
+    expect(leadRunCountAfterCancel).toBe(4);
   });
 });

@@ -3,11 +3,21 @@ import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import type { Locator } from "effect/ui/testing";
 import { NonBlankString, SessionId } from "../../harness/schema.ts";
+import {
+  RoutineId,
+  RoutineListResult,
+  RoutineRun,
+  RoutineRunDone,
+  RoutineRunId,
+  RoutineSummary,
+} from "../../routines/schema.ts";
 import { JiraKey, JiraProjectKey } from "../../rpc/jira.ts";
 import { getBotRolePreset } from "../../orchestrator/roles.ts";
 import {
   ApprovalId,
   BotConfig,
+  ChatSession,
+  ChatSessionId,
   ExternalTaskSource,
   LocalTaskSource,
   ProjectConfig,
@@ -19,18 +29,26 @@ import {
   WorkTaskId,
 } from "../../orchestrator/schema.ts";
 import {
+  ArchiveChatSession,
   ControlPlaneMessage,
+  CreateChatSession,
   DelegateTask,
   ImportJiraIssues,
   LinkJiraProject,
   LoadJiraLinks,
   LoadJiraProjects,
   LoadJiraStatuses,
+  LoadRoutineRuns,
+  LoadRoutines,
   LoadSnapshot,
   PreviewJiraIssue,
   RegisterBot,
+  ResetBotSession,
   ResolveApproval,
+  RunRoutine,
   SearchJira,
+  SendToChatSession,
+  SetRoutinePaused,
   UnlinkJiraProject,
 } from "../ControlPlaneLogic.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
@@ -86,6 +104,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
@@ -119,15 +138,15 @@ describe("ControlPlaneWeb", () => {
 
         const waitingTask = TaskRecord.make({
           id: taskId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
           state: {
             _tag: "WaitingApproval",
-            assignedBotId: claudeBot.id,
             prompt: "Edit file",
             approvals: [
               {
                 id: approvalId,
                 taskId,
-                botId: claudeBot.id,
+                owner: { _tag: "Bot", botId: claudeBot.id },
                 toolName: "Edit",
                 input: {},
               },
@@ -140,6 +159,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [waitingTask],
           }),
@@ -159,9 +179,9 @@ describe("ControlPlaneWeb", () => {
         const taskId = decodeTaskId("task-99");
         const doneTask = TaskRecord.make({
           id: taskId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
           state: {
             _tag: "Done",
-            assignedBotId: claudeBot.id,
             prompt: "Build MCP server",
             output: "Implemented MCP server successfully.",
             sessionId: decodeSessionId("sess-99"),
@@ -173,6 +193,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [doneTask],
           }),
@@ -241,6 +262,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [],
+            chatSessions: [],
             workTasks: [imported],
             tasks: [],
           }),
@@ -469,6 +491,7 @@ describe("ControlPlaneWeb", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [builder, geminiBot, tinkerer],
+            chatSessions: [],
             workTasks: [
               WorkTask.make({
                 id: decodeWorkTaskId("wt-1"),
@@ -486,9 +509,9 @@ describe("ControlPlaneWeb", () => {
             tasks: [
               TaskRecord.make({
                 id: failedId,
+                owner: { _tag: "Bot", botId: builder.id },
                 state: {
                   _tag: "Failed",
-                  assignedBotId: builder.id,
                   prompt: "Old",
                   error: "boom",
                   output: "",
@@ -496,7 +519,8 @@ describe("ControlPlaneWeb", () => {
               }),
               TaskRecord.make({
                 id: runningId,
-                state: { _tag: "Running", assignedBotId: builder.id, prompt: "Wire it" },
+                owner: { _tag: "Bot", botId: builder.id },
+                state: { _tag: "Running", prompt: "Wire it" },
               }),
             ],
           }),
@@ -521,6 +545,170 @@ describe("ControlPlaneWeb", () => {
         expect(classesWithin(s.get(tinkererCard)).some((c) => c.startsWith("clanker-gear"))).toBe(
           false,
         );
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("starts a one-off chat session, sends a prompt, closes it, and resets a bot session", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const botSession = ChatSession.make({
+          id: ChatSessionId.make("sess-bot-1"),
+          projectId: mainProject.id,
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          target: claudeBot.target,
+          cwd: mainProject.cwd,
+          mode: claudeBot.mode,
+          archived: false,
+          createdAt: 1,
+          updatedAt: 1,
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [botSession],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        // Reset session button appears for bots with an active bot session
+        s.click(HtmlLocator.role("button", { name: "Reset session" }))
+          .expectExact(ResetBotSession)
+          .resolve(ResetBotSession, ControlPlaneMessage.CommandSucceeded());
+
+        // Start a one-off chat session
+        s.click(HtmlLocator.role("button", { name: "+ Chat in clankerscode" }))
+          .type(HtmlLocator.role("textbox", { name: "Chat title" }), "Quick triage")
+          .click(HtmlLocator.role("button", { name: "Start Chat" }))
+          .expectExact(CreateChatSession);
+
+        const created = ChatSession.make({
+          id: ChatSessionId.make("sess-oneoff-1"),
+          projectId: mainProject.id,
+          owner: { _tag: "OneOff", title: NonBlankString.make("Quick triage") },
+          target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+          cwd: mainProject.cwd,
+          mode: "default",
+          archived: false,
+          createdAt: 2,
+          updatedAt: 2,
+        });
+        s.resolve(CreateChatSession, ControlPlaneMessage.ChatSessionCreated({ session: created }));
+
+        // Sending a prompt dispatches SendToChatSession instead of DelegateTask
+        s.type(HtmlLocator.role("textbox", { name: "Prompt" }), "Explain this stack trace")
+          .click(HtmlLocator.role("button", { name: "Send" }))
+          .expectExact(SendToChatSession);
+        expect(s.pending[0]?.command.args).toEqual({
+          chatSessionId: created.id,
+          prompt: "Explain this stack trace",
+        });
+        s.resolve(SendToChatSession, ControlPlaneMessage.CommandSucceeded());
+
+        // Closing the chat dispatches ArchiveChatSession and immediately falls back to the bot
+        s.click(HtmlLocator.role("button", { name: "Close chat" }))
+          .expectExact(ArchiveChatSession)
+          .resolve(
+            ArchiveChatSession,
+            ControlPlaneMessage.ChatSessionArchived({
+              session: ChatSession.make({ ...created, archived: true, updatedAt: 3 }),
+            }),
+          );
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("opens the Routines view from the rail, displays run output, and triggers Run now / Pause", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        const routineId = RoutineId.make("friday-recap");
+        const run = RoutineRun.make({
+          id: RoutineRunId.make("run-1"),
+          routineId,
+          trigger: "cron",
+          state: RoutineRunDone.make({
+            startedAt: 1_700_000_000_000,
+            finishedAt: 1_700_000_001_200,
+            output: "## Shipped\n- PROJ-1",
+            rawInput: "raw jira json",
+          }),
+        });
+        const summary = RoutineSummary.make({
+          id: routineId,
+          name: NonBlankString.make("Friday weekly recap"),
+          cron: NonBlankString.make("0 17 * * 5"),
+          filePath: "/tmp/local/routines/friday-recap.ts",
+          paused: false,
+          nextRunAt: 1_700_100_000_000,
+          latestRun: run,
+        });
+
+        s.click(HtmlLocator.role("button", { name: "Routines" }))
+          .expectExact(LoadRoutines)
+          .resolve(
+            LoadRoutines,
+            ControlPlaneMessage.LoadedRoutines({
+              result: RoutineListResult.make({
+                routinesDir: "/tmp/local/routines",
+                routines: [summary],
+                loadErrors: [],
+              }),
+            }),
+          )
+          .expectExact(LoadRoutineRuns)
+          .resolve(
+            LoadRoutineRuns,
+            ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs: [run] }),
+          );
+
+        const routinesRegion = HtmlLocator.role("region", { name: "Routines" });
+        expect(textWithin(s.get(routinesRegion))).toContain("Friday weekly recap");
+        expect(textWithin(s.get(routinesRegion))).toContain("## Shipped");
+
+        // Switch to Raw input tab
+        s.click(HtmlLocator.role("button", { name: "Raw input" }));
+        expect(textWithin(s.get(routinesRegion))).toContain("raw jira json");
+
+        // Trigger Run now
+        s.click(HtmlLocator.role("button", { name: "Run now" })).expectExact(RunRoutine);
+        expect(s.pending[0]?.command.args).toEqual({ routineId });
+        s.resolve(RunRoutine, ControlPlaneMessage.RoutineRan({ run }))
+          .resolve(
+            LoadRoutines,
+            ControlPlaneMessage.LoadedRoutines({
+              result: RoutineListResult.make({
+                routinesDir: "/tmp/local/routines",
+                routines: [summary],
+                loadErrors: [],
+              }),
+            }),
+          )
+          .resolve(
+            LoadRoutineRuns,
+            ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs: [run] }),
+          );
+
+        // Toggle Pause
+        s.click(HtmlLocator.role("button", { name: "Pause" })).expectExact(SetRoutinePaused);
+        expect(s.pending[0]?.command.args).toEqual({ routineId, paused: true });
+        s.resolve(SetRoutinePaused, ControlPlaneMessage.CommandSucceeded());
       }).pipe(Effect.scoped),
     );
   });

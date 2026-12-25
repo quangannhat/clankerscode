@@ -1,6 +1,7 @@
 import { Effect, Layer } from "effect";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { UserActor } from "../orchestrator/schema.ts";
+import { Routines } from "../routines/Routines.ts";
 import { DirectoryBrowser } from "../server/DirectoryBrowser.ts";
 import { importJiraIssues } from "../server/JiraImport.ts";
 import { JiraMirror } from "../server/JiraMirror.ts";
@@ -11,6 +12,7 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
     const orch = yield* Orchestrator;
     const directories = yield* DirectoryBrowser;
     const jira = yield* JiraMirror;
+    const routines = yield* Routines;
     // RPC callers are the human control plane; bots act through the MCP endpoint instead.
     const user = UserActor.make({});
     return OrchestratorRpcs.of({
@@ -18,6 +20,11 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       RegisterProject: (project) => orch.registerProject(project),
       ListBots: () => orch.listBots(),
       RegisterBot: (bot) => orch.registerBot(bot),
+      ListChatSessions: () => orch.listChatSessions(),
+      CreateChatSession: (input) => orch.createChatSession(input),
+      SendToChatSession: (input) => orch.sendToChatSession(input),
+      ArchiveChatSession: ({ chatSessionId }) => orch.archiveChatSession(chatSessionId),
+      ResetBotSession: ({ botId }) => orch.resetBotSession(botId),
       ListWorkTasks: () => orch.listWorkTasks(),
       CreateWorkTask: (input) => orch.createWorkTask(input, user),
       DispatchWorkTask: (input) => orch.dispatchWorkTask(input, user),
@@ -41,6 +48,11 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
           Effect.provideService(Orchestrator, orch),
           Effect.provideService(JiraMirror, jira),
         ),
+      ListRoutines: () => routines.list(),
+      ListRoutineRuns: ({ routineId }) => routines.listRuns(routineId),
+      RunRoutine: ({ routineId }) => routines.runNow(routineId, "manual"),
+      SetRoutinePaused: ({ routineId, paused }) => routines.setPaused(routineId, paused),
+      RoutinesChanged: () => routines.changes,
       Events: () => orch.events,
     });
   }),

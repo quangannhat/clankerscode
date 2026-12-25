@@ -9,6 +9,7 @@ import { ORCHESTRATOR_MCP_PATH } from "../mcp/names.ts";
 import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
 import { OrchestratorStore, sqliteDatabase } from "../orchestrator/Store.ts";
+import { Routines } from "../routines/Routines.ts";
 import { JiraCli } from "./JiraCli.ts";
 import { JiraMirror } from "./JiraMirror.ts";
 import { ApiRoutes } from "./routes.ts";
@@ -184,8 +185,13 @@ const ServerLive = Layer.unwrap(
     );
 
     const JiraLive = JiraMirror.layer.pipe(Layer.provide(JiraCli.layer), Layer.provide(Database));
+    const RoutinesLive = Routines.layer().pipe(
+      Layer.provide(Database),
+      Layer.provide(RoutingAdapterLayer),
+    );
 
     return HttpRouter.serve(Layer.mergeAll(ApiRoutes, WebUiRoutes)).pipe(
+      Layer.provide(RoutinesLive),
       Layer.provide(JiraLive),
       Layer.provide(OrchestratorLive),
       Layer.provide(

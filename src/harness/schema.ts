@@ -41,7 +41,7 @@ export type GeminiTarget = typeof GeminiTarget.Type;
 export const HarnessTarget = Schema.Union([ClaudeTarget, GeminiTarget]);
 export type HarnessTarget = typeof HarnessTarget.Type;
 
-export const PermissionMode = Schema.Literals(["plan", "default"]);
+export const PermissionMode = Schema.Literals(["plan", "default", "auto"]);
 export type PermissionMode = typeof PermissionMode.Type;
 
 export const ApprovalDecision = Schema.Literals(["allow", "deny"]);

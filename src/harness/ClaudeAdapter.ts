@@ -87,6 +87,9 @@ const makeCanUseTool =
     if (mode === "plan") {
       return Promise.resolve({ behavior: "deny", message: "Denied in plan mode" });
     }
+    if (mode === "auto") {
+      return Promise.resolve({ behavior: "allow" });
+    }
     if (signal.aborted) {
       return Promise.resolve({ behavior: "deny", message: "Approval aborted" });
     }

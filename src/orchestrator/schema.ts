@@ -21,8 +21,20 @@ export type TaskId = typeof TaskId.Type;
 export const WorkTaskId = Schema.NonEmptyString.pipe(Schema.brand("WorkTaskId"));
 export type WorkTaskId = typeof WorkTaskId.Type;
 
+export const ChatSessionId = Schema.NonEmptyString.pipe(Schema.brand("ChatSessionId"));
+export type ChatSessionId = typeof ChatSessionId.Type;
+
 export const ApprovalId = Schema.NonEmptyString.pipe(Schema.brand("ApprovalId"));
 export type ApprovalId = typeof ApprovalId.Type;
+
+/**
+ * Controls how a bot's harness session context is reused across turns:
+ * - `per_task`: reuses one session per work task (fresh on the next task); direct chat uses a bot session.
+ * - `per_run`: fresh session on every run (stateless, zero carryover).
+ * - `persistent`: reuses one bot-wide session until explicitly reset.
+ */
+export const SessionScope = Schema.Literals(["per_task", "per_run", "persistent"]);
+export type SessionScope = typeof SessionScope.Type;
 
 export const WorkTaskStatus = Schema.Literals([
   "todo",
@@ -134,6 +146,23 @@ export const DelegateTaskInput = Schema.Struct({
 });
 export type DelegateTaskInput = typeof DelegateTaskInput.Type;
 
+export const SendBotMessageInput = Schema.Struct({
+  fromBotId: BotId,
+  toBotId: BotId,
+  message: NonBlankString,
+  workTaskId: Schema.optionalKey(WorkTaskId),
+});
+export type SendBotMessageInput = typeof SendBotMessageInput.Type;
+
+export const BotMessageDelivered = Schema.TaggedStruct("Delivered", {
+  runId: TaskId,
+});
+export const BotMessageQueued = Schema.TaggedStruct("Queued", {
+  queueDepth: Schema.Int,
+});
+export const BotMessageDelivery = Schema.Union([BotMessageDelivered, BotMessageQueued]);
+export type BotMessageDelivery = typeof BotMessageDelivery.Type;
+
 export const ProjectConfig = Schema.Struct({
   id: ProjectId,
   name: NonBlankString,
@@ -151,33 +180,98 @@ export const BotConfig = Schema.Struct({
   systemPrompt: Schema.optionalKey(NonBlankString),
   /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
   avatarSeed: Schema.optionalKey(NonBlankString),
+  /** How harness sessions are scoped for this bot; legacy rows default to `per_task`. */
+  sessionScope: SessionScope.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("per_task" as const)),
+  ),
 });
 export type BotConfig = typeof BotConfig.Type;
+
+export const OneOffSessionOwner = Schema.TaggedStruct("OneOff", {
+  title: NonBlankString,
+});
+export const BotSessionOwner = Schema.TaggedStruct("Bot", {
+  botId: BotId,
+});
+export const WorkTaskSessionOwner = Schema.TaggedStruct("WorkTask", {
+  botId: BotId,
+  workTaskId: WorkTaskId,
+});
+export const ChatSessionOwner = Schema.Union([
+  OneOffSessionOwner,
+  BotSessionOwner,
+  WorkTaskSessionOwner,
+]);
+export type ChatSessionOwner = typeof ChatSessionOwner.Type;
+
+/** First-class conversation/context window decoupled from bot templates. */
+export const ChatSession = Schema.Struct({
+  id: ChatSessionId,
+  projectId: ProjectId,
+  owner: ChatSessionOwner,
+  target: HarnessTarget,
+  cwd: NonBlankString,
+  mode: PermissionMode,
+  systemPrompt: Schema.optionalKey(NonBlankString),
+  archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+});
+export type ChatSession = typeof ChatSession.Type;
+
+export const CreateChatSessionInput = Schema.Struct({
+  projectId: ProjectId,
+  title: NonBlankString,
+  target: HarnessTarget,
+  mode: PermissionMode,
+  systemPrompt: Schema.optionalKey(NonBlankString),
+});
+export type CreateChatSessionInput = typeof CreateChatSessionInput.Type;
+
+export const SendToChatSessionInput = Schema.Struct({
+  chatSessionId: ChatSessionId,
+  prompt: NonBlankString,
+});
+export type SendToChatSessionInput = typeof SendToChatSessionInput.Type;
+
+export const ApprovalOwner = Schema.Union([
+  Schema.TaggedStruct("Bot", { botId: BotId }),
+  Schema.TaggedStruct("OneOff", { chatSessionId: ChatSessionId }),
+]);
+export type ApprovalOwner = typeof ApprovalOwner.Type;
 
 export const PendingApproval = Schema.Struct({
   id: ApprovalId,
   taskId: TaskId,
-  botId: BotId,
+  owner: ApprovalOwner,
   toolName: NonBlankString,
   input: Schema.Unknown,
 });
 export type PendingApproval = typeof PendingApproval.Type;
 
+export const TaskBotOwner = Schema.TaggedStruct("Bot", {
+  botId: BotId,
+  /** Orchestrator session this run executed in; omitted only for pre-session legacy rows. */
+  chatSessionId: Schema.optionalKey(ChatSessionId),
+});
+export const TaskOneOffOwner = Schema.TaggedStruct("OneOff", {
+  chatSessionId: ChatSessionId,
+});
+export const TaskOwner = Schema.Union([TaskBotOwner, TaskOneOffOwner]);
+export type TaskOwner = typeof TaskOwner.Type;
+
 export const TaskRunning = Schema.TaggedStruct("Running", {
-  assignedBotId: BotId,
   prompt: NonBlankString,
   sessionId: Schema.optionalKey(SessionId),
 });
 
 export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
-  assignedBotId: BotId,
   prompt: NonBlankString,
   approvals: Schema.NonEmptyArray(PendingApproval),
   sessionId: Schema.optionalKey(SessionId),
 });
 
 export const TaskDone = Schema.TaggedStruct("Done", {
-  assignedBotId: BotId,
   prompt: NonBlankString,
   output: Schema.String,
   sessionId: SessionId,
@@ -185,7 +279,6 @@ export const TaskDone = Schema.TaggedStruct("Done", {
 });
 
 export const TaskFailed = Schema.TaggedStruct("Failed", {
-  assignedBotId: BotId,
   prompt: NonBlankString,
   error: Schema.String,
   output: Schema.String,
@@ -193,7 +286,6 @@ export const TaskFailed = Schema.TaggedStruct("Failed", {
 });
 
 export const TaskCancelled = Schema.TaggedStruct("Cancelled", {
-  assignedBotId: BotId,
   prompt: NonBlankString,
   output: Schema.String,
   sessionId: Schema.optionalKey(SessionId),
@@ -210,6 +302,7 @@ export type TaskState = typeof TaskState.Type;
 
 export const TaskRecord = Schema.Struct({
   id: TaskId,
+  owner: TaskOwner,
   state: TaskState,
 });
 export type TaskRecord = typeof TaskRecord.Type;
@@ -248,9 +341,14 @@ export const WorkTaskUpdated = Schema.TaggedStruct("WorkTaskUpdated", {
   workTask: WorkTask,
 });
 
+export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
+  session: ChatSession,
+});
+
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
   WorkTaskUpdated,
+  ChatSessionUpdated,
   TaskTextDelta,
   TaskToolStarted,
   TaskToolFinished,
@@ -298,6 +396,26 @@ export class ApprovalNotFound extends Schema.TaggedError<ApprovalNotFound>()("Ap
   approvalId: ApprovalId,
 }) {}
 
+export class ChatSessionNotFound extends Schema.TaggedError<ChatSessionNotFound>()(
+  "ChatSessionNotFound",
+  { chatSessionId: ChatSessionId },
+) {}
+
+export class ChatSessionBusy extends Schema.TaggedError<ChatSessionBusy>()("ChatSessionBusy", {
+  chatSessionId: ChatSessionId,
+  activeTaskId: TaskId,
+}) {}
+
+export class ChatSessionArchived extends Schema.TaggedError<ChatSessionArchived>()(
+  "ChatSessionArchived",
+  { chatSessionId: ChatSessionId },
+) {}
+
+export class AutoTurnLimitReached extends Schema.TaggedError<AutoTurnLimitReached>()(
+  "AutoTurnLimitReached",
+  { botId: BotId, limit: Schema.Int },
+) {}
+
 export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
   "OrchestratorError",
   {
@@ -311,6 +429,10 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       WorkTaskNotFound,
       WorkTaskBusy,
       ApprovalNotFound,
+      ChatSessionNotFound,
+      ChatSessionBusy,
+      ChatSessionArchived,
+      AutoTurnLimitReached,
     ]),
   },
 ) {}

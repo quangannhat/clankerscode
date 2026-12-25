@@ -1,19 +1,22 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-node";
 import { Clock, Context, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
 import { SqlClient, type SqlError } from "effect/sql";
-import { BotConfig, ProjectConfig, TaskRecord, WorkTask } from "./schema.ts";
+import { BotConfig, ChatSession, ProjectConfig, TaskRecord, WorkTask } from "./schema.ts";
 
 export interface StoreSnapshot {
   readonly projects: ReadonlyArray<ProjectConfig>;
   readonly bots: ReadonlyArray<BotConfig>;
+  readonly chatSessions: ReadonlyArray<ChatSession>;
   readonly tasks: ReadonlyArray<TaskRecord>;
   readonly workTasks: ReadonlyArray<WorkTask>;
   readonly nextCounter: number;
   readonly nextWorkTaskCounter: number;
+  readonly nextChatSessionCounter: number;
 }
 
 const ProjectJson = Schema.fromJsonString(ProjectConfig);
 const BotJson = Schema.fromJsonString(BotConfig);
+const ChatSessionJson = Schema.fromJsonString(ChatSession);
 const TaskJson = Schema.fromJsonString(TaskRecord);
 const WorkTaskJson = Schema.fromJsonString(WorkTask);
 
@@ -21,6 +24,8 @@ const encodeProject = Schema.encodeUnknownEffect(ProjectJson);
 const decodeProject = Schema.decodeUnknownEffect(ProjectJson);
 const encodeBot = Schema.encodeUnknownEffect(BotJson);
 const decodeBot = Schema.decodeUnknownEffect(BotJson);
+const encodeChatSession = Schema.encodeUnknownEffect(ChatSessionJson);
+const decodeChatSession = Schema.decodeUnknownEffect(ChatSessionJson);
 const encodeTask = Schema.encodeUnknownEffect(TaskJson);
 const decodeTask = Schema.decodeUnknownEffect(TaskJson);
 const encodeWorkTask = Schema.encodeUnknownEffect(WorkTaskJson);
@@ -30,6 +35,53 @@ const RowSchema = Schema.Struct({
   data: Schema.String,
 });
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(RowSchema));
+
+/**
+ * Idempotently rewrites pre-`TaskOwner` / pre-`ApprovalOwner` task JSON rows:
+ * - moves `state.assignedBotId` to top-level `owner: { _tag: "Bot", botId }`
+ * - rewrites `WaitingApproval.approvals[].botId` to `owner: { _tag: "Bot", botId }`
+ */
+const rewriteLegacyTaskData = (raw: string, botIdCol: string | null): string => {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Predicate.isObject(parsed) || !Predicate.isObject(parsed.state)) return raw;
+    const { assignedBotId, ...stateRest } = parsed.state;
+    let nextState: Record<string, unknown> = stateRest;
+    if (stateRest._tag === "WaitingApproval" && Array.isArray(stateRest.approvals)) {
+      const rewritten = stateRest.approvals.map((item: unknown) => {
+        if (
+          Predicate.isObject(item) &&
+          Predicate.isUndefined(item.owner) &&
+          Predicate.isString(item.botId)
+        ) {
+          const { botId, ...rest } = item;
+          return { ...rest, owner: { _tag: "Bot", botId } };
+        }
+        return item;
+      });
+      nextState = { ...stateRest, approvals: rewritten };
+    }
+    const { chatSessionId, ...parsedRest } = parsed;
+    let owner = parsed.owner;
+    if (Predicate.isUndefined(owner)) {
+      const botId = Predicate.isString(assignedBotId) ? assignedBotId : botIdCol;
+      if (Predicate.isString(botId)) {
+        owner = Predicate.isString(chatSessionId)
+          ? { _tag: "Bot", botId, chatSessionId }
+          : { _tag: "Bot", botId };
+      } else if (Predicate.isString(chatSessionId)) {
+        owner = { _tag: "OneOff", chatSessionId };
+      }
+    }
+    return JSON.stringify({
+      ...parsedRest,
+      owner,
+      state: nextState,
+    });
+  } catch {
+    return raw;
+  }
+};
 
 /**
  * Migrations run once each, in order. The first adopts databases created before
@@ -95,6 +147,68 @@ const Migrations = SqliteMigrator.layer({
         updated_at INTEGER NOT NULL
       )`;
     }),
+    // First-class sessions (one-off and bot/work-task scoped), nullable bot_id on tasks,
+    // and legacy WaitingApproval approvals rewritten from `botId` to `owner: { _tag: "Bot", botId }`.
+    "0003_chat_sessions": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE chat_sessions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+      yield* sql`ALTER TABLE tasks RENAME TO tasks_legacy`;
+      yield* sql`CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT REFERENCES bots(id),
+        chat_session_id TEXT REFERENCES chat_sessions(id),
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+      const legacyRows = yield* sql<{
+        readonly id: string;
+        readonly bot_id: string | null;
+        readonly data: string;
+        readonly updated_at: number;
+      }>`SELECT id, bot_id, data, updated_at FROM tasks_legacy ORDER BY rowid ASC`;
+      for (const row of legacyRows) {
+        const data = rewriteLegacyTaskData(row.data, row.bot_id);
+        yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
+          VALUES (${row.id}, ${row.bot_id}, NULL, ${data}, ${row.updated_at})`;
+      }
+      yield* sql`DROP TABLE tasks_legacy`;
+    }),
+    // Personal scheduled routines (pause state + execution history; logic lives in local/routines/*.ts).
+    "0004_routines": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE routine_state (
+        routine_id TEXT PRIMARY KEY,
+        paused INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE TABLE routine_runs (
+        id TEXT PRIMARY KEY,
+        routine_id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        started_at INTEGER NOT NULL
+      )`;
+      yield* sql`CREATE INDEX routine_runs_by_routine ON routine_runs (routine_id, started_at DESC)`;
+    }),
+    // Idempotent rewrite for databases where 0003 ran before TaskOwner/ApprovalOwner existed.
+    "0005_rewrite_legacy_tasks": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{
+        readonly id: string;
+        readonly bot_id: string | null;
+        readonly data: string;
+      }>`SELECT id, bot_id, data FROM tasks ORDER BY rowid ASC`;
+      for (const row of rows) {
+        const rewritten = rewriteLegacyTaskData(row.data, row.bot_id);
+        if (rewritten !== row.data) {
+          yield* sql`UPDATE tasks SET data = ${rewritten} WHERE id = ${row.id}`;
+        }
+      }
+    }),
   }),
 });
 
@@ -149,6 +263,7 @@ export class OrchestratorStore extends Context.Service<
     readonly loadSnapshot: () => Effect.Effect<StoreSnapshot>;
     readonly saveProject: (project: ProjectConfig) => Effect.Effect<void>;
     readonly saveBot: (bot: BotConfig) => Effect.Effect<void>;
+    readonly saveChatSession: (session: ChatSession) => Effect.Effect<void>;
     readonly saveTask: (task: TaskRecord) => Effect.Effect<void>;
     readonly saveWorkTask: (workTask: WorkTask) => Effect.Effect<void>;
   }
@@ -160,13 +275,16 @@ export class OrchestratorStore extends Context.Service<
         Effect.succeed({
           projects: [],
           bots: [],
+          chatSessions: [],
           tasks: [],
           workTasks: [],
           nextCounter: 0,
           nextWorkTaskCounter: 0,
+          nextChatSessionCounter: 0,
         }),
       saveProject: () => Effect.void,
       saveBot: () => Effect.void,
+      saveChatSession: () => Effect.void,
       saveTask: () => Effect.void,
       saveWorkTask: () => Effect.void,
     }),
@@ -191,6 +309,9 @@ export class OrchestratorStore extends Context.Service<
             sql`SELECT data FROM projects ORDER BY created_at ASC`,
           );
           const botRows = yield* selectData(sql`SELECT data FROM bots ORDER BY created_at ASC`);
+          const sessionRows = yield* selectData(
+            sql`SELECT data FROM chat_sessions ORDER BY rowid ASC`,
+          );
           const taskRows = yield* selectData(sql`SELECT data FROM tasks ORDER BY rowid ASC`);
           const workTaskRows = yield* selectData(
             sql`SELECT data FROM work_tasks ORDER BY rowid ASC`,
@@ -200,6 +321,9 @@ export class OrchestratorStore extends Context.Service<
             decodeProject(r.data).pipe(Effect.orDie),
           );
           const bots = yield* Effect.forEach(botRows, (r) => decodeBot(r.data).pipe(Effect.orDie));
+          const chatSessions = yield* Effect.forEach(sessionRows, (r) =>
+            decodeChatSession(r.data).pipe(Effect.orDie),
+          );
           const tasks = yield* Effect.forEach(taskRows, (r) =>
             decodeTask(r.data).pipe(Effect.orDie),
           );
@@ -210,6 +334,7 @@ export class OrchestratorStore extends Context.Service<
           return {
             projects,
             bots,
+            chatSessions,
             tasks,
             workTasks,
             nextCounter: extractMaxNumber(
@@ -219,6 +344,10 @@ export class OrchestratorStore extends Context.Service<
             nextWorkTaskCounter: extractMaxNumber(
               workTasks.map((w) => w.id),
               "wt-",
+            ),
+            nextChatSessionCounter: extractMaxNumber(
+              chatSessions.map((s) => s.id),
+              "sess-",
             ),
           };
         });
@@ -242,12 +371,26 @@ export class OrchestratorStore extends Context.Service<
           );
         });
 
+        const saveChatSession = Effect.fn("OrchestratorStore.sql.saveChatSession")(function* (
+          session: ChatSession,
+        ) {
+          const json = yield* encodeChatSession(session).pipe(Effect.orDie);
+          yield* sql`INSERT INTO chat_sessions (id, project_id, data, updated_at)
+            VALUES (${session.id}, ${session.projectId}, ${json}, ${session.updatedAt})
+            ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, data = excluded.data,
+              updated_at = excluded.updated_at`.pipe(Effect.orDie);
+        });
+
         const saveTask = Effect.fn("OrchestratorStore.sql.saveTask")(function* (task: TaskRecord) {
           const json = yield* encodeTask(task).pipe(Effect.orDie);
           const now = yield* Clock.currentTimeMillis;
-          yield* sql`INSERT INTO tasks (id, bot_id, data, updated_at)
-            VALUES (${task.id}, ${task.state.assignedBotId}, ${json}, ${now})
-            ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, data = excluded.data,
+          const botId = task.owner._tag === "Bot" ? task.owner.botId : null;
+          const chatSessionId = task.owner.chatSessionId ?? null;
+          yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
+            VALUES (${task.id}, ${botId}, ${chatSessionId}, ${json}, ${now})
+            ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id,
+              chat_session_id = excluded.chat_session_id,
+              data = excluded.data,
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
@@ -265,6 +408,7 @@ export class OrchestratorStore extends Context.Service<
           loadSnapshot,
           saveProject,
           saveBot,
+          saveChatSession,
           saveTask,
           saveWorkTask,
         });

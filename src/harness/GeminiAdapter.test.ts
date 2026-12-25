@@ -746,6 +746,45 @@ describe("GeminiAdapter", () => {
       result: { outcome: { outcome: "cancelled" } },
     });
   });
+
+  it("auto-allows ACP permission requests in auto mode without invoking onApproval", async () => {
+    let approvalCalls = 0;
+    const sent: Array<Record<string, unknown>> = [];
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-auto-1" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 91,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "Run shell command", rawInput: { cmd: "bun run test" } },
+          options: [{ optionId: "allow_once", kind: "allow_once" }],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, () => {
+            approvalCalls += 1;
+            return Effect.succeed("deny");
+          }),
+        );
+      }),
+    );
+
+    expect(approvalCalls).toBe(0);
+    expect(sent.find((m) => m.id === 91)).toEqual({
+      jsonrpc: "2.0",
+      id: 91,
+      result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+    });
+  });
 });
 
 describe("isTrustedAcpToolTitle", () => {

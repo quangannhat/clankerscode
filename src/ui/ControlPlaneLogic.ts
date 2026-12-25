@@ -17,17 +17,29 @@ import {
   ApprovalId,
   BotConfig,
   BotId,
+  ChatSession,
+  ChatSessionId,
+  CreateChatSessionInput,
   CreateWorkTaskInput,
   DispatchWorkTaskInput,
   OrchestratorEvent,
   ProjectConfig,
   ProjectId,
+  SessionScope,
   TaskId,
   TaskRecord,
   WorkTask,
   WorkTaskId,
   type WorkTaskActor,
 } from "../orchestrator/schema.ts";
+import {
+  RoutineId,
+  RoutineListResult,
+  RoutineLoadError,
+  RoutineRun,
+  RoutineRunId,
+  RoutineSummary,
+} from "../routines/schema.ts";
 import { DirectoryListing } from "../rpc/directories.ts";
 import {
   ImportJiraIssuesInput,
@@ -53,6 +65,12 @@ import { type ClientError, OrchestratorClient } from "./OrchestratorClient.ts";
 export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
 export type SidebarTab = typeof SidebarTab.Type;
 
+export const WorkspaceArea = Schema.Literals(["projects", "routines"]);
+export type WorkspaceArea = typeof WorkspaceArea.Type;
+
+export const RoutineOutputTab = Schema.Literals(["output", "raw"]);
+export type RoutineOutputTab = typeof RoutineOutputTab.Type;
+
 export const ToolTraceStatus = Schema.Literals(["running", "succeeded", "failed"]);
 export type ToolTraceStatus = typeof ToolTraceStatus.Type;
 
@@ -70,6 +88,14 @@ export const DrawerWorkTaskDetail = Schema.TaggedStruct("WorkTaskDetail", {
 });
 export const DrawerState = Schema.Union([DrawerClosed, DrawerRunDetail, DrawerWorkTaskDetail]);
 export type DrawerState = typeof DrawerState.Type;
+
+export const SelectionNone = Schema.TaggedStruct("None", {});
+export const SelectionBot = Schema.TaggedStruct("Bot", { botId: BotId });
+export const SelectionChatSession = Schema.TaggedStruct("ChatSession", {
+  chatSessionId: ChatSessionId,
+});
+export const ActiveSelection = Schema.Union([SelectionNone, SelectionBot, SelectionChatSession]);
+export type ActiveSelection = typeof ActiveSelection.Type;
 
 export const NewProjectField = Schema.Literals(["name", "cwd"]);
 export type NewProjectField = typeof NewProjectField.Type;
@@ -102,7 +128,14 @@ export const NewProjectFormOpen = Schema.TaggedStruct("Open", {
 export const NewProjectFormState = Schema.Union([NewProjectFormClosed, NewProjectFormOpen]);
 export type NewProjectFormState = typeof NewProjectFormState.Type;
 
-export const NewBotField = Schema.Literals(["name", "harness", "model", "mode", "systemPrompt"]);
+export const NewBotField = Schema.Literals([
+  "name",
+  "harness",
+  "model",
+  "mode",
+  "sessionScope",
+  "systemPrompt",
+]);
 export type NewBotField = typeof NewBotField.Type;
 
 export const NewBotFormClosed = Schema.TaggedStruct("Closed", {});
@@ -111,6 +144,7 @@ export const NewBotFormOpen = Schema.TaggedStruct("Open", {
   name: Schema.String,
   target: HarnessTarget,
   mode: PermissionMode,
+  sessionScope: SessionScope,
   systemPrompt: Schema.String,
   /** The face picked in the form; null keeps the automatic one, seeded by the bot id. */
   avatarSeed: Schema.NullOr(NonBlankString),
@@ -121,6 +155,19 @@ export const NewBotFormOpen = Schema.TaggedStruct("Open", {
 });
 export const NewBotFormState = Schema.Union([NewBotFormClosed, NewBotFormOpen]);
 export type NewBotFormState = typeof NewBotFormState.Type;
+
+export const NewSessionField = Schema.Literals(["title", "harness", "model", "mode"]);
+export type NewSessionField = typeof NewSessionField.Type;
+
+export const NewSessionFormClosed = Schema.TaggedStruct("Closed", {});
+export const NewSessionFormOpen = Schema.TaggedStruct("Open", {
+  projectId: ProjectId,
+  title: Schema.String,
+  target: HarnessTarget,
+  mode: PermissionMode,
+});
+export const NewSessionFormState = Schema.Union([NewSessionFormClosed, NewSessionFormOpen]);
+export type NewSessionFormState = typeof NewSessionFormState.Type;
 
 export const NewWorkTaskField = Schema.Literals(["title", "description", "delegateToBotId"]);
 export type NewWorkTaskField = typeof NewWorkTaskField.Type;
@@ -417,11 +464,20 @@ const openNewBotForm = (projectId: ProjectId, botCount: number): NewBotFormState
     name: "",
     target: defaultTargetForHarness("claude"),
     mode: "default",
+    sessionScope: "per_task",
     systemPrompt: "",
     avatarSeed: null,
     // Bots are never removed, so the count only grows and each form gets fresh faces.
     avatarNonce: NonBlankString.make(`${projectId}.${botCount}`),
     avatarRound: 0,
+  });
+const closedNewSessionForm = (): NewSessionFormState => NewSessionFormClosed.make({});
+const openNewSessionForm = (projectId: ProjectId): NewSessionFormState =>
+  NewSessionFormOpen.make({
+    projectId,
+    title: "",
+    target: defaultTargetForHarness("claude"),
+    mode: "default",
   });
 const closedNewWorkTaskForm = (): NewWorkTaskFormState => NewWorkTaskFormClosed.make({});
 const openNewWorkTaskForm = (projectId: ProjectId): NewWorkTaskFormState =>
@@ -474,6 +530,36 @@ const upsertWorkTask = (items: ReadonlyArray<WorkTask>, item: WorkTask): Array<W
     : upsertById(items, item);
 };
 
+/** Keeps the newest copy: RPC replies can arrive after a newer SSE update. */
+const upsertChatSession = (
+  items: ReadonlyArray<ChatSession>,
+  item: ChatSession,
+): Array<ChatSession> => {
+  const existing = items.find((x) => x.id === item.id);
+  return Predicate.isNotUndefined(existing) && existing.updatedAt > item.updatedAt
+    ? [...items]
+    : upsertById(items, item);
+};
+
+/** Upserts a chat session and falls back to the project's first bot if the active one was archived. */
+const applyChatSessionUpdate = (model: ControlPlaneModel, session: ChatSession) => {
+  const chatSessions = upsertChatSession(model.chatSessions, session);
+  if (
+    session.archived &&
+    model.selection._tag === "ChatSession" &&
+    model.selection.chatSessionId === session.id
+  ) {
+    const fallbackBot = model.bots.find((b) => b.projectId === model.selectedProjectId);
+    return {
+      chatSessions,
+      selection: Predicate.isNotUndefined(fallbackBot)
+        ? SelectionBot.make({ botId: fallbackBot.id })
+        : SelectionNone.make({}),
+    };
+  }
+  return { chatSessions };
+};
+
 const slugifyId = (raw: string): string =>
   raw
     .trim()
@@ -504,6 +590,7 @@ export const newBotAvatarSeed = (form: typeof NewBotFormOpen.Type): string =>
 export const ControlPlaneMessage = UiSchema.TaggedEnum({
   SelectedTab: { tab: SidebarTab },
   SelectedBot: { botId: BotId },
+  SelectedChatSession: { chatSessionId: ChatSessionId },
   OpenedTask: { taskId: TaskId },
   OpenedWorkTask: { workTaskId: WorkTaskId },
   ClosedDrawer: {},
@@ -526,6 +613,14 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ShuffledAvatars: {},
   SubmittedNewBot: {},
   BotRegistered: { bot: BotConfig },
+  OpenedNewSessionForm: { projectId: ProjectId },
+  ClosedNewSessionForm: {},
+  ChangedNewSessionField: { field: NewSessionField, value: Schema.String },
+  SubmittedNewSession: {},
+  ChatSessionCreated: { session: ChatSession },
+  RequestedArchiveSession: { chatSessionId: ChatSessionId },
+  ChatSessionArchived: { session: ChatSession },
+  RequestedResetBotSession: { botId: BotId },
   OpenedNewWorkTaskForm: { projectId: ProjectId },
   ClosedNewWorkTaskForm: {},
   ChangedNewWorkTaskField: { field: NewWorkTaskField, value: Schema.String },
@@ -575,10 +670,22 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   LoadedSnapshot: {
     projects: Schema.Array(ProjectConfig),
     bots: Schema.Array(BotConfig),
+    chatSessions: Schema.Array(ChatSession),
     workTasks: Schema.Array(WorkTask),
     tasks: Schema.Array(TaskRecord),
   },
   ReceivedEvent: { event: OrchestratorEvent },
+  SelectedRoutinesView: {},
+  SelectedRoutine: { routineId: RoutineId },
+  SelectedRoutineRun: { runId: RoutineRunId },
+  SelectedRoutineOutputTab: { tab: RoutineOutputTab },
+  RequestedRefreshRoutines: {},
+  RequestedRunRoutine: { routineId: RoutineId },
+  RequestedToggleRoutinePaused: { routineId: RoutineId, paused: Schema.Boolean },
+  LoadedRoutines: { result: RoutineListResult },
+  LoadedRoutineRuns: { routineId: RoutineId, runs: Schema.Array(RoutineRun) },
+  RoutineRan: { run: RoutineRun },
+  RoutinesChanged: {},
   CommandSucceeded: {},
   CommandFailed: { message: Schema.String },
 });
@@ -612,11 +719,12 @@ export class LoadSnapshot extends Command.Service<LoadSnapshot>()("clankerscode/
           Effect.all([
             client.listProjects(),
             client.listBots(),
+            client.listChatSessions(),
             client.listWorkTasks(),
             client.listTasks(),
           ]),
-          ([projects, bots, workTasks, tasks]) =>
-            ControlPlaneMessage.LoadedSnapshot({ projects, bots, workTasks, tasks }),
+          ([projects, bots, chatSessions, workTasks, tasks]) =>
+            ControlPlaneMessage.LoadedSnapshot({ projects, bots, chatSessions, workTasks, tasks }),
         );
     }),
   );
@@ -674,6 +782,73 @@ export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui
       const client = yield* OrchestratorClient;
       return ({ bot }) =>
         mapCommand(client.registerBot(bot), () => ControlPlaneMessage.BotRegistered({ bot }));
+    }),
+  );
+}
+
+export class CreateChatSession extends Command.Service<CreateChatSession>()(
+  "clankerscode/ui/CreateChatSession",
+  {
+    args: { input: CreateChatSessionInput },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) =>
+        mapCommand(client.createChatSession(input), (session) =>
+          ControlPlaneMessage.ChatSessionCreated({ session }),
+        );
+    }),
+  );
+}
+
+export class SendToChatSession extends Command.Service<SendToChatSession>()(
+  "clankerscode/ui/SendToChatSession",
+  {
+    args: { chatSessionId: ChatSessionId, prompt: NonBlankString },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ chatSessionId, prompt }) =>
+        mapUnitCommand(client.sendToChatSession({ chatSessionId, prompt }));
+    }),
+  );
+}
+
+export class ArchiveChatSession extends Command.Service<ArchiveChatSession>()(
+  "clankerscode/ui/ArchiveChatSession",
+  {
+    args: { chatSessionId: ChatSessionId },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ chatSessionId }) =>
+        mapCommand(client.archiveChatSession(chatSessionId), (session) =>
+          ControlPlaneMessage.ChatSessionArchived({ session }),
+        );
+    }),
+  );
+}
+
+export class ResetBotSession extends Command.Service<ResetBotSession>()(
+  "clankerscode/ui/ResetBotSession",
+  {
+    args: { botId: BotId },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ botId }) => mapUnitCommand(client.resetBotSession(botId));
     }),
   );
 }
@@ -933,8 +1108,68 @@ export class ResolveApproval extends Command.Service<ResolveApproval>()(
   );
 }
 
+export class LoadRoutines extends Command.Service<LoadRoutines>()("clankerscode/ui/LoadRoutines", {
+  args: {},
+  success: ControlPlaneMessage,
+  mode: "switch",
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return () =>
+        mapCommand(client.listRoutines(), (result) =>
+          ControlPlaneMessage.LoadedRoutines({ result }),
+        );
+    }),
+  );
+}
+
+export class LoadRoutineRuns extends Command.Service<LoadRoutineRuns>()(
+  "clankerscode/ui/LoadRoutineRuns",
+  { args: { routineId: RoutineId }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ routineId }) =>
+        mapCommand(client.listRoutineRuns(routineId), (runs) =>
+          ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs }),
+        );
+    }),
+  );
+}
+
+export class RunRoutine extends Command.Service<RunRoutine>()("clankerscode/ui/RunRoutine", {
+  args: { routineId: RoutineId },
+  success: ControlPlaneMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ routineId }) =>
+        mapCommand(client.runRoutine(routineId), (run) => ControlPlaneMessage.RoutineRan({ run }));
+    }),
+  );
+}
+
+export class SetRoutinePaused extends Command.Service<SetRoutinePaused>()(
+  "clankerscode/ui/SetRoutinePaused",
+  { args: { routineId: RoutineId, paused: Schema.Boolean }, success: ControlPlaneMessage },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ routineId, paused }) => mapUnitCommand(client.setRoutinePaused(routineId, paused));
+    }),
+  );
+}
+
 export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadSnapshot.layer,
+  LoadRoutines.layer,
+  LoadRoutineRuns.layer,
+  RunRoutine.layer,
+  SetRoutinePaused.layer,
   BrowseDirectory.layer,
   SearchJira.layer,
   LoadJiraProjects.layer,
@@ -947,6 +1182,10 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   ImportJiraIssues.layer,
   RegisterProject.layer,
   RegisterBot.layer,
+  CreateChatSession.layer,
+  SendToChatSession.layer,
+  ArchiveChatSession.layer,
+  ResetBotSession.layer,
   CreateWorkTask.layer,
   DispatchWorkTask.layer,
   DelegateTask.layer,
@@ -955,13 +1194,15 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
 );
 
 export const ControlPlaneModel = Schema.Struct({
+  workspaceArea: WorkspaceArea,
   sidebarTab: SidebarTab,
   /** Everything on screen is scoped to this project. */
   selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
   bots: Schema.Array(BotConfig),
+  chatSessions: Schema.Array(ChatSession),
   workTasks: Schema.Array(WorkTask),
-  selectedBotId: Schema.NullOr(BotId),
+  selection: ActiveSelection,
   drawer: DrawerState,
   tasks: Schema.Array(TaskRecord),
   deltas: Schema.Record(TaskId, Schema.String),
@@ -969,12 +1210,20 @@ export const ControlPlaneModel = Schema.Struct({
   prompt: Schema.String,
   newProjectForm: NewProjectFormState,
   newBotForm: NewBotFormState,
+  newSessionForm: NewSessionFormState,
   newWorkTaskForm: NewWorkTaskFormState,
   jiraImport: JiraImportState,
   /** The last filter searched, so reopening picks up where you were; null until first use. */
   jiraFilter: Schema.NullOr(JiraFilter),
   jiraProjects: JiraProjectsState,
   delegateDraft: DelegateDraft,
+  routinesDir: Schema.String,
+  routines: Schema.Array(RoutineSummary),
+  routineLoadErrors: Schema.Array(RoutineLoadError),
+  selectedRoutineId: Schema.NullOr(RoutineId),
+  routineRuns: Schema.Array(RoutineRun),
+  selectedRoutineRunId: Schema.NullOr(RoutineRunId),
+  routineOutputTab: RoutineOutputTab,
   error: Schema.NullOr(Schema.String),
 });
 export type ControlPlaneModel = typeof ControlPlaneModel.Type;
@@ -989,18 +1238,39 @@ const upsertById = <T extends { readonly id: string }>(
 };
 
 /**
- * Switching project: keep the selected bot if it lives there, else take the
- * project's first bot, and drop anything that belonged to the old project.
+ * Switching project: keep the selected bot or one-off chat if it lives there,
+ * else take the project's first bot, and drop anything that belonged to the old project.
  */
 const switchProject = (model: ControlPlaneModel, projectId: ProjectId) => {
-  const selectedBot = model.bots.find((b) => b.id === model.selectedBotId);
-  const keepBot = Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId;
   const firstBot = model.bots.find((b) => b.projectId === projectId);
+  const fallback: ActiveSelection = Predicate.isNotUndefined(firstBot)
+    ? SelectionBot.make({ botId: firstBot.id })
+    : SelectionNone.make({});
+  const nextSelection: ActiveSelection = Match.type<ActiveSelection>().pipe(
+    Match.tagsExhaustive({
+      None: () => fallback,
+      Bot: ({ botId }) => {
+        const bot = model.bots.find((b) => b.id === botId);
+        return Predicate.isNotUndefined(bot) && bot.projectId === projectId
+          ? model.selection
+          : fallback;
+      },
+      ChatSession: ({ chatSessionId }) => {
+        const session = model.chatSessions.find(
+          (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
+        );
+        return Predicate.isNotUndefined(session) && session.projectId === projectId
+          ? model.selection
+          : fallback;
+      },
+    }),
+  )(model.selection);
   return {
     selectedProjectId: projectId,
-    selectedBotId: keepBot ? model.selectedBotId : (firstBot?.id ?? null),
+    selection: nextSelection,
     drawer: model.selectedProjectId === projectId ? model.drawer : closedDrawer(),
     newBotForm: closedNewBotForm(),
+    newSessionForm: closedNewSessionForm(),
     newWorkTaskForm: closedNewWorkTaskForm(),
     jiraImport: closedJiraImport(),
     delegateDraft: emptyDelegateDraft(),
@@ -1045,12 +1315,27 @@ const jiraCopiesSub = Subscription.make(
   ),
 );
 
+const routinesSub = Subscription.make(
+  "routines-changed",
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return client.routinesChanged.pipe(
+        Stream.map(() => ControlPlaneMessage.RoutinesChanged()),
+        Stream.catch(() => Stream.empty),
+      );
+    }),
+  ),
+);
+
 const decodeHarness = Schema.decodeUnknownOption(HarnessId);
 const decodeClaudeModel = Schema.decodeUnknownOption(ClaudeModel);
 const decodeGeminiModel = Schema.decodeUnknownOption(GeminiModel);
 const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
+const decodeSessionScope = Schema.decodeUnknownOption(SessionScope);
 const decodeProjectConfig = Schema.decodeUnknownOption(ProjectConfig);
 const decodeBotConfig = Schema.decodeUnknownOption(BotConfig);
+const decodeCreateChatSessionInput = Schema.decodeUnknownOption(CreateChatSessionInput);
 const decodeCreateWorkTaskInput = Schema.decodeUnknownOption(CreateWorkTaskInput);
 const decodeDispatchWorkTaskInput = Schema.decodeUnknownOption(DispatchWorkTaskInput);
 const decodeBotId = Schema.decodeUnknownOption(BotId);
@@ -1066,12 +1351,14 @@ export const ControlPlaneLogic = Component.define({
 }).logic({
   init: ($) =>
     $.set({
+      workspaceArea: "projects",
       sidebarTab: "sessions",
       selectedProjectId: null,
       projects: [],
       bots: [],
+      chatSessions: [],
       workTasks: [],
-      selectedBotId: null,
+      selection: SelectionNone.make({}),
       drawer: closedDrawer(),
       tasks: [],
       deltas: {},
@@ -1079,46 +1366,85 @@ export const ControlPlaneLogic = Component.define({
       prompt: "",
       newProjectForm: closedNewProjectForm(),
       newBotForm: closedNewBotForm(),
+      newSessionForm: closedNewSessionForm(),
       newWorkTaskForm: closedNewWorkTaskForm(),
       jiraImport: closedJiraImport(),
       jiraFilter: null,
       jiraProjects: JiraProjectsNotLoaded.make({}),
       delegateDraft: emptyDelegateDraft(),
+      routinesDir: "",
+      routines: [],
+      routineLoadErrors: [],
+      selectedRoutineId: null,
+      routineRuns: [],
+      selectedRoutineRunId: null,
+      routineOutputTab: "output",
       error: null,
     }).run(LoadSnapshot.make({})),
-  subscriptions: () => [eventSub, jiraCopiesSub],
+  subscriptions: () => [eventSub, jiraCopiesSub, routinesSub],
   update: {
     SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
     SelectedProject: ($, { projectId }) =>
-      $.evolve({ ...switchProject($.model, projectId), newProjectForm: closedNewProjectForm() }),
+      $.evolve({
+        ...switchProject($.model, projectId),
+        workspaceArea: "projects",
+        newProjectForm: closedNewProjectForm(),
+      }),
     SelectedBot: ($, { botId }) => {
       const bot = $.model.bots.find((b) => b.id === botId);
       if (Predicate.isUndefined(bot)) return $.model;
       return $.evolve({
         ...switchProject($.model, bot.projectId),
-        selectedBotId: botId,
+        selection: SelectionBot.make({ botId }),
+        error: null,
+      });
+    },
+    SelectedChatSession: ($, { chatSessionId }) => {
+      const session = $.model.chatSessions.find(
+        (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
+      );
+      if (Predicate.isUndefined(session)) return $.model;
+      return $.evolve({
+        ...switchProject($.model, session.projectId),
+        selection: SelectionChatSession.make({ chatSessionId }),
+        sidebarTab: "sessions",
         error: null,
       });
     },
     OpenedTask: ($, { taskId }) => {
       const task = $.model.tasks.find((t) => t.id === taskId);
-      // Runs live in a bot's session, so opening one (e.g. from a task's activity) goes there.
-      const bot = Predicate.isNotUndefined(task)
-        ? $.model.bots.find((b) => b.id === task.state.assignedBotId)
-        : undefined;
-      // A run opened from a task's activity may not have reported its first update yet.
-      if (Predicate.isUndefined(bot)) {
-        return $.evolve({
-          sidebarTab: "sessions",
-          drawer: DrawerRunDetail.make({ taskId }),
-          error: null,
-        });
+      if (Predicate.isNotUndefined(task)) {
+        if (task.owner._tag === "Bot") {
+          const ownerBotId = task.owner.botId;
+          const bot = $.model.bots.find((b) => b.id === ownerBotId);
+          if (Predicate.isNotUndefined(bot)) {
+            return $.evolve({
+              ...switchProject($.model, bot.projectId),
+              sidebarTab: "sessions",
+              drawer: DrawerRunDetail.make({ taskId }),
+              selection: SelectionBot.make({ botId: bot.id }),
+              error: null,
+            });
+          }
+        } else {
+          const ownerSessionId = task.owner.chatSessionId;
+          const oneOff = $.model.chatSessions.find(
+            (s) => s.id === ownerSessionId && !s.archived && s.owner._tag === "OneOff",
+          );
+          if (Predicate.isNotUndefined(oneOff)) {
+            return $.evolve({
+              ...switchProject($.model, oneOff.projectId),
+              sidebarTab: "sessions",
+              drawer: DrawerRunDetail.make({ taskId }),
+              selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
+              error: null,
+            });
+          }
+        }
       }
       return $.evolve({
-        ...switchProject($.model, bot.projectId),
         sidebarTab: "sessions",
         drawer: DrawerRunDetail.make({ taskId }),
-        selectedBotId: bot.id,
         error: null,
       });
     },
@@ -1136,6 +1462,7 @@ export const ControlPlaneLogic = Component.define({
     ClosedDrawer: ($) => $.evolve({ drawer: closedDrawer() }),
     ToggledNewProjectForm: ($) =>
       $.evolve({
+        workspaceArea: "projects",
         newProjectForm:
           $.model.newProjectForm._tag === "Open" ? closedNewProjectForm() : openNewProjectForm(),
         error: null,
@@ -1231,10 +1558,11 @@ export const ControlPlaneLogic = Component.define({
         projects: upsertById($.model.projects, project),
         sidebarTab: "sessions",
         selectedProjectId: project.id,
-        selectedBotId: null,
+        selection: SelectionNone.make({}),
         drawer: closedDrawer(),
         newProjectForm: closedNewProjectForm(),
         newBotForm: openNewBotForm(project.id, $.model.bots.length),
+        newSessionForm: closedNewSessionForm(),
         error: null,
       }),
     OpenedNewBotForm: ($, { projectId }) =>
@@ -1243,6 +1571,7 @@ export const ControlPlaneLogic = Component.define({
           $.model.newBotForm._tag === "Open" && $.model.newBotForm.projectId === projectId
             ? closedNewBotForm()
             : openNewBotForm(projectId, $.model.bots.length),
+        newSessionForm: closedNewSessionForm(),
         error: null,
       }),
     ClosedNewBotForm: ($) => $.evolve({ newBotForm: closedNewBotForm(), error: null }),
@@ -1260,6 +1589,7 @@ export const ControlPlaneLogic = Component.define({
           ...form,
           name: nextName,
           mode: preset.mode,
+          sessionScope: preset.sessionScope,
           systemPrompt: preset.systemPrompt,
         }),
         error: null,
@@ -1307,6 +1637,12 @@ export const ControlPlaneLogic = Component.define({
             ? NewBotFormOpen.make({ ...form, mode: parsed.value })
             : form;
         }),
+        Match.when("sessionScope", () => {
+          const parsed = decodeSessionScope(value);
+          return Option.isSome(parsed)
+            ? NewBotFormOpen.make({ ...form, sessionScope: parsed.value })
+            : form;
+        }),
         Match.exhaustive,
       );
       return $.evolve({ newBotForm: nextForm, error: null });
@@ -1342,6 +1678,7 @@ export const ControlPlaneLogic = Component.define({
               name: form.name.trim(),
               target: form.target,
               mode: form.mode,
+              sessionScope: form.sessionScope,
               systemPrompt: trimmedPrompt,
               avatarSeed,
             }
@@ -1351,6 +1688,7 @@ export const ControlPlaneLogic = Component.define({
               name: form.name.trim(),
               target: form.target,
               mode: form.mode,
+              sessionScope: form.sessionScope,
               avatarSeed,
             };
       const botOpt = decodeBotConfig(rawBot);
@@ -1365,11 +1703,95 @@ export const ControlPlaneLogic = Component.define({
       $.evolve({
         bots: upsertById($.model.bots, bot),
         selectedProjectId: bot.projectId,
-        selectedBotId: bot.id,
+        selection: SelectionBot.make({ botId: bot.id }),
         sidebarTab: "sessions",
         newBotForm: closedNewBotForm(),
         error: null,
       }),
+    OpenedNewSessionForm: ($, { projectId }) =>
+      $.evolve({
+        newSessionForm:
+          $.model.newSessionForm._tag === "Open" && $.model.newSessionForm.projectId === projectId
+            ? closedNewSessionForm()
+            : openNewSessionForm(projectId),
+        newBotForm: closedNewBotForm(),
+        error: null,
+      }),
+    ClosedNewSessionForm: ($) => $.evolve({ newSessionForm: closedNewSessionForm(), error: null }),
+    ChangedNewSessionField: ($, { field, value }) => {
+      const form = $.model.newSessionForm;
+      if (form._tag !== "Open") return $.model;
+      const nextForm: NewSessionFormState = Match.value(field).pipe(
+        Match.when("title", () => NewSessionFormOpen.make({ ...form, title: value })),
+        Match.when("model", () =>
+          Match.type<HarnessTarget>().pipe(
+            Match.tagsExhaustive({
+              Claude: () => {
+                const parsed = decodeClaudeModel(value);
+                return Option.isSome(parsed)
+                  ? NewSessionFormOpen.make({
+                      ...form,
+                      target: ClaudeTarget.make({ model: parsed.value }),
+                    })
+                  : form;
+              },
+              Gemini: () => {
+                const parsed = decodeGeminiModel(value);
+                return Option.isSome(parsed)
+                  ? NewSessionFormOpen.make({
+                      ...form,
+                      target: GeminiTarget.make({ model: parsed.value }),
+                    })
+                  : form;
+              },
+            }),
+          )(form.target),
+        ),
+        Match.when("harness", () => {
+          const parsed = decodeHarness(value);
+          return Option.isSome(parsed)
+            ? NewSessionFormOpen.make({ ...form, target: defaultTargetForHarness(parsed.value) })
+            : form;
+        }),
+        Match.when("mode", () => {
+          const parsed = decodePermissionMode(value);
+          return Option.isSome(parsed)
+            ? NewSessionFormOpen.make({ ...form, mode: parsed.value })
+            : form;
+        }),
+        Match.exhaustive,
+      );
+      return $.evolve({ newSessionForm: nextForm, error: null });
+    },
+    SubmittedNewSession: ($) => {
+      const form = $.model.newSessionForm;
+      if (form._tag !== "Open") return $.model;
+      const title = form.title.trim() || "Quick chat";
+      const inputOpt = decodeCreateChatSessionInput({
+        projectId: form.projectId,
+        title,
+        target: form.target,
+        mode: form.mode,
+      });
+      if (Option.isNone(inputOpt)) {
+        return $.evolve({ error: "Invalid session configuration." });
+      }
+      return $.evolve({ error: null }).run(CreateChatSession.make({ input: inputOpt.value }));
+    },
+    ChatSessionCreated: ($, { session }) =>
+      $.evolve({
+        chatSessions: upsertChatSession($.model.chatSessions, session),
+        selectedProjectId: session.projectId,
+        selection: SelectionChatSession.make({ chatSessionId: session.id }),
+        sidebarTab: "sessions",
+        newSessionForm: closedNewSessionForm(),
+        error: null,
+      }),
+    RequestedArchiveSession: ($, { chatSessionId }) =>
+      $.run(ArchiveChatSession.make({ chatSessionId })),
+    ChatSessionArchived: ($, { session }) =>
+      $.evolve({ ...applyChatSessionUpdate($.model, session), error: null }),
+    RequestedResetBotSession: ($, { botId }) => $.run(ResetBotSession.make({ botId })),
     OpenedNewWorkTaskForm: ($, { projectId }) =>
       $.evolve({
         newWorkTaskForm:
@@ -1825,35 +2247,59 @@ export const ControlPlaneLogic = Component.define({
     ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
     SubmittedPrompt: ($) => {
       const promptOpt = Schema.decodeUnknownOption(NonBlankString)($.model.prompt.trim());
-      if (Predicate.isNull($.model.selectedBotId) || Option.isNone(promptOpt)) {
+      if (Option.isNone(promptOpt)) {
         return $.model;
       }
-      return $.evolve({ prompt: "", error: null }).run(
-        DelegateTask.make({ botId: $.model.selectedBotId, prompt: promptOpt.value }),
-      );
+      return Match.type<ActiveSelection>().pipe(
+        Match.tagsExhaustive({
+          None: () => $.model,
+          Bot: ({ botId }) =>
+            $.evolve({ prompt: "", error: null }).run(
+              DelegateTask.make({ botId, prompt: promptOpt.value }),
+            ),
+          ChatSession: ({ chatSessionId }) =>
+            $.evolve({ prompt: "", error: null }).run(
+              SendToChatSession.make({ chatSessionId, prompt: promptOpt.value }),
+            ),
+        }),
+      )($.model.selection);
     },
     RequestedCancel: ($, { taskId }) => $.run(CancelTask.make({ taskId })),
     RequestedApproval: ($, { approvalId, decision }) =>
       $.run(ResolveApproval.make({ approvalId, decision })),
-    LoadedSnapshot: ($, { projects, bots, workTasks, tasks }) => {
-      // Keep the current project if it still exists, else follow the selected bot, else the first.
-      const selectedBot = bots.find((b) => b.id === $.model.selectedBotId);
+    LoadedSnapshot: ($, { projects, bots, chatSessions, workTasks, tasks }) => {
+      // Keep the current project if it still exists, else follow the selected bot/session, else the first.
+      const sel = $.model.selection;
+      const selectedBot = sel._tag === "Bot" ? bots.find((b) => b.id === sel.botId) : undefined;
+      const selectedSession =
+        sel._tag === "ChatSession"
+          ? chatSessions.find(
+              (s) => s.id === sel.chatSessionId && !s.archived && s.owner._tag === "OneOff",
+            )
+          : undefined;
       const projectId =
         projects.find((p) => p.id === $.model.selectedProjectId)?.id ??
         selectedBot?.projectId ??
+        selectedSession?.projectId ??
         projects[0]?.id ??
         null;
-      const botInProject =
-        Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId;
+      const firstBot = bots.find((b) => b.projectId === projectId);
+      const selection: ActiveSelection =
+        Predicate.isNotUndefined(selectedSession) && selectedSession.projectId === projectId
+          ? SelectionChatSession.make({ chatSessionId: selectedSession.id })
+          : Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId
+            ? SelectionBot.make({ botId: selectedBot.id })
+            : Predicate.isNotUndefined(firstBot)
+              ? SelectionBot.make({ botId: firstBot.id })
+              : SelectionNone.make({});
       return $.evolve({
         projects: [...projects],
         bots: [...bots],
+        chatSessions: [...chatSessions],
         workTasks: [...workTasks],
         tasks: [...tasks],
         selectedProjectId: projectId,
-        selectedBotId: botInProject
-          ? $.model.selectedBotId
-          : (bots.find((b) => b.projectId === projectId)?.id ?? null),
+        selection,
       });
     },
     ReceivedEvent: ($, { event }) =>
@@ -1862,6 +2308,7 @@ export const ControlPlaneLogic = Component.define({
           TaskUpdated: ({ task }) => $.evolve({ tasks: upsertById($.model.tasks, task) }),
           WorkTaskUpdated: ({ workTask }) =>
             $.evolve({ workTasks: upsertWorkTask($.model.workTasks, workTask) }),
+          ChatSessionUpdated: ({ session }) => $.evolve(applyChatSessionUpdate($.model, session)),
           TaskTextDelta: ({ taskId, text }) =>
             $.evolve({
               deltas: {
@@ -1895,6 +2342,82 @@ export const ControlPlaneLogic = Component.define({
           ApprovalResolved: () => $.model,
         }),
       )(event),
+    SelectedRoutinesView: ($) =>
+      $.evolve({
+        workspaceArea: "routines",
+        newProjectForm: closedNewProjectForm(),
+        error: null,
+      }).run(
+        LoadRoutines.make({}),
+        ...(Predicate.isNotNull($.model.selectedRoutineId)
+          ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
+          : []),
+      ),
+    SelectedRoutine: ($, { routineId }) =>
+      $.evolve({
+        selectedRoutineId: routineId,
+        selectedRoutineRunId: null,
+        routineOutputTab: "output",
+        error: null,
+      }).run(LoadRoutineRuns.make({ routineId })),
+    SelectedRoutineRun: ($, { runId }) =>
+      $.evolve({ selectedRoutineRunId: runId, routineOutputTab: "output" }),
+    SelectedRoutineOutputTab: ($, { tab }) => $.evolve({ routineOutputTab: tab }),
+    RequestedRefreshRoutines: ($) =>
+      $.evolve({ error: null }).run(
+        LoadRoutines.make({}),
+        ...(Predicate.isNotNull($.model.selectedRoutineId)
+          ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
+          : []),
+      ),
+    RequestedRunRoutine: ($, { routineId }) =>
+      $.evolve({ error: null }).run(RunRoutine.make({ routineId })),
+    RequestedToggleRoutinePaused: ($, { routineId, paused }) =>
+      $.evolve({ error: null }).run(SetRoutinePaused.make({ routineId, paused })),
+    LoadedRoutines: ($, { result }) => {
+      const stillExists =
+        Predicate.isNotNull($.model.selectedRoutineId) &&
+        result.routines.some((r) => r.id === $.model.selectedRoutineId);
+      const nextSelectedId = stillExists
+        ? $.model.selectedRoutineId
+        : (result.routines[0]?.id ?? null);
+      const changedSelection = nextSelectedId !== $.model.selectedRoutineId;
+      const next = $.evolve({
+        routinesDir: result.routinesDir,
+        routines: [...result.routines],
+        routineLoadErrors: [...result.loadErrors],
+        selectedRoutineId: nextSelectedId,
+        routineRuns: changedSelection ? [] : $.model.routineRuns,
+        selectedRoutineRunId: changedSelection ? null : $.model.selectedRoutineRunId,
+      });
+      return Predicate.isNotNull(nextSelectedId) && changedSelection
+        ? next.run(LoadRoutineRuns.make({ routineId: nextSelectedId }))
+        : next;
+    },
+    LoadedRoutineRuns: ($, { routineId, runs }) => {
+      if ($.model.selectedRoutineId !== routineId) return $.model;
+      const stillExists =
+        Predicate.isNotNull($.model.selectedRoutineRunId) &&
+        runs.some((r) => r.id === $.model.selectedRoutineRunId);
+      return $.evolve({
+        routineRuns: [...runs],
+        selectedRoutineRunId: stillExists ? $.model.selectedRoutineRunId : (runs[0]?.id ?? null),
+      });
+    },
+    RoutineRan: ($, { run }) =>
+      $.evolve({
+        selectedRoutineRunId: run.id,
+        error: null,
+      }).run(LoadRoutines.make({}), LoadRoutineRuns.make({ routineId: run.routineId })),
+    RoutinesChanged: ($) =>
+      $.model.workspaceArea === "routines"
+        ? $.run(
+            LoadRoutines.make({}),
+            ...(Predicate.isNotNull($.model.selectedRoutineId)
+              ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
+              : []),
+          )
+        : $.model,
     CommandSucceeded: ($) => $.evolve({ error: null }),
     CommandFailed: ($, { message }) => $.evolve({ error: message }),
   },

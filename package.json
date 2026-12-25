@@ -9,7 +9,9 @@
     "check": "effect-tsgo vp check",
     "typecheck": "effect-tsgo tsc -p tsconfig.json",
     "test": "vitest run",
-    "start": "node src/server/main.ts"
+    "start": "node src/server/main.ts",
+    "generate-cron": "node src/routines/generateCron.ts",
+    "run-routine": "node src/routines/run.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.358",

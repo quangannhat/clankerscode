@@ -5,6 +5,10 @@ import type { ApprovalDecision } from "../harness/schema.ts";
 import {
   ApprovalId,
   BotConfig,
+  type BotId,
+  ChatSession,
+  type ChatSessionId,
+  CreateChatSessionInput,
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
@@ -12,10 +16,18 @@ import {
   OrchestratorEvent,
   ProjectConfig,
   type ProjectId,
+  SendToChatSessionInput,
   TaskId,
   TaskRecord,
   WorkTask,
 } from "../orchestrator/schema.ts";
+import type {
+  RoutineId,
+  RoutineListResult,
+  RoutineRun,
+  RoutinesChangedEvent,
+} from "../routines/schema.ts";
+import { RoutineError } from "../routines/schema.ts";
 import type { DirectoryListing } from "../rpc/directories.ts";
 import type {
   ImportJiraIssuesInput,
@@ -41,6 +53,12 @@ const toClientError = (cause: unknown): ClientError => {
   if (Schema.is(OrchestratorError)(cause)) {
     return new ClientError({ message: cause.reason._tag });
   }
+  if (Schema.is(RoutineError)(cause)) {
+    return new ClientError({
+      message:
+        cause.reason._tag === "RoutineExecutionFailed" ? cause.reason.message : cause.reason._tag,
+    });
+  }
   return new ClientError({
     message: Predicate.isError(cause) ? cause.message : String(cause),
   });
@@ -58,6 +76,17 @@ export class OrchestratorClient extends Context.Service<
     readonly registerProject: (config: ProjectConfig) => Effect.Effect<void, ClientError>;
     readonly listBots: () => Effect.Effect<ReadonlyArray<BotConfig>, ClientError>;
     readonly registerBot: (config: BotConfig) => Effect.Effect<void, ClientError>;
+    readonly listChatSessions: () => Effect.Effect<ReadonlyArray<ChatSession>, ClientError>;
+    readonly createChatSession: (
+      input: CreateChatSessionInput,
+    ) => Effect.Effect<ChatSession, ClientError>;
+    readonly sendToChatSession: (
+      input: SendToChatSessionInput,
+    ) => Effect.Effect<TaskId, ClientError>;
+    readonly archiveChatSession: (
+      chatSessionId: ChatSessionId,
+    ) => Effect.Effect<ChatSession, ClientError>;
+    readonly resetBotSession: (botId: BotId) => Effect.Effect<void, ClientError>;
     readonly listWorkTasks: () => Effect.Effect<ReadonlyArray<WorkTask>, ClientError>;
     readonly createWorkTask: (input: CreateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
     readonly dispatchWorkTask: (
@@ -90,6 +119,16 @@ export class OrchestratorClient extends Context.Service<
     readonly importJiraIssues: (
       input: ImportJiraIssuesInput,
     ) => Effect.Effect<JiraImportResult, ClientError>;
+    readonly listRoutines: () => Effect.Effect<RoutineListResult, ClientError>;
+    readonly listRoutineRuns: (
+      routineId: RoutineId,
+    ) => Effect.Effect<ReadonlyArray<RoutineRun>, ClientError>;
+    readonly runRoutine: (routineId: RoutineId) => Effect.Effect<RoutineRun, ClientError>;
+    readonly setRoutinePaused: (
+      routineId: RoutineId,
+      paused: boolean,
+    ) => Effect.Effect<void, ClientError>;
+    readonly routinesChanged: Stream.Stream<RoutinesChangedEvent, ClientError>;
     readonly events: Stream.Stream<OrchestratorEvent, ClientError>;
   }
 >()("clankerscode/ui/OrchestratorClient") {
@@ -101,6 +140,15 @@ export class OrchestratorClient extends Context.Service<
       registerProject: (config) => rpc.RegisterProject(config).pipe(Effect.mapError(toClientError)),
       listBots: () => rpc.ListBots().pipe(Effect.mapError(toClientError)),
       registerBot: (config) => rpc.RegisterBot(config).pipe(Effect.mapError(toClientError)),
+      listChatSessions: () => rpc.ListChatSessions().pipe(Effect.mapError(toClientError)),
+      createChatSession: (input) =>
+        rpc.CreateChatSession(input).pipe(Effect.mapError(toClientError)),
+      sendToChatSession: (input) =>
+        rpc.SendToChatSession(input).pipe(Effect.mapError(toClientError)),
+      archiveChatSession: (chatSessionId) =>
+        rpc.ArchiveChatSession({ chatSessionId }).pipe(Effect.mapError(toClientError)),
+      resetBotSession: (botId) =>
+        rpc.ResetBotSession({ botId }).pipe(Effect.mapError(toClientError)),
       listWorkTasks: () => rpc.ListWorkTasks().pipe(Effect.mapError(toClientError)),
       createWorkTask: (input) => rpc.CreateWorkTask(input).pipe(Effect.mapError(toClientError)),
       dispatchWorkTask: (input) => rpc.DispatchWorkTask(input).pipe(Effect.mapError(toClientError)),
@@ -128,6 +176,19 @@ export class OrchestratorClient extends Context.Service<
       listJiraProjects: () => rpc.ListJiraProjects().pipe(Effect.mapError(toClientError)),
       getJiraIssue: (key) => rpc.GetJiraIssue({ key }).pipe(Effect.mapError(toClientError)),
       importJiraIssues: (input) => rpc.ImportJiraIssues(input).pipe(Effect.mapError(toClientError)),
+      listRoutines: () => rpc.ListRoutines().pipe(Effect.mapError(toClientError)),
+      listRoutineRuns: (routineId) =>
+        rpc.ListRoutineRuns({ routineId }).pipe(Effect.mapError(toClientError)),
+      runRoutine: (routineId) => rpc.RunRoutine({ routineId }).pipe(Effect.mapError(toClientError)),
+      setRoutinePaused: (routineId, paused) =>
+        rpc.SetRoutinePaused({ routineId, paused }).pipe(Effect.mapError(toClientError)),
+      routinesChanged: rpc
+        .RoutinesChanged()
+        .pipe(
+          Stream.mapError(toClientError),
+          Stream.repeat(Schedule.spaced("2 seconds")),
+          Stream.retry(Schedule.spaced("2 seconds")),
+        ),
       events: rpc
         .Events()
         .pipe(

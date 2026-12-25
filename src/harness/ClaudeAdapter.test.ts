@@ -521,4 +521,53 @@ describe("ClaudeAdapter", () => {
       { behavior: "deny", message: "Denied in plan mode" },
     ]);
   });
+
+  it("auto-allows tool permissions in auto mode without invoking onApproval", async () => {
+    let approvalCalls = 0;
+    let capturedPermissionMode: string | undefined;
+    let permResult: unknown;
+
+    const queryFn: ClaudeQueryFn = ({ options }) => ({
+      async *[Symbol.asyncIterator]() {
+        capturedPermissionMode = options.permissionMode;
+        if (options.canUseTool) {
+          permResult = await options.canUseTool(
+            "Bash",
+            { command: "bun run test" },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tu-auto-1",
+              requestId: "req-auto-1",
+            },
+          );
+        }
+        yield {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          total_cost_usd: 0,
+          session_id: "sess-auto",
+        } as unknown as SDKMessage;
+      },
+      interrupt: async () => {},
+      close: () => {},
+    });
+
+    await runWithAdapter(
+      queryFn,
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, () => {
+            approvalCalls += 1;
+            return Effect.succeed("deny");
+          }),
+        );
+      }),
+    );
+
+    expect(capturedPermissionMode).toBe("auto");
+    expect(approvalCalls).toBe(0);
+    expect(permResult).toEqual({ behavior: "allow" });
+  });
 });

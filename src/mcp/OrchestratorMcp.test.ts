@@ -273,6 +273,26 @@ describe("Orchestrator MCP endpoint", () => {
         expect(userRedispatch.reason._tag).toBe("WorkTaskBusy");
         expect((yield* orch.getWorkTask(task.id)).assignedBotId).toBe(reviewer.id);
 
+        // message_bot rejects self-messages and queues messages for busy peers
+        const selfMsg = toolText(
+          (yield* Effect.promise(() =>
+            client.callTool("message_bot", { botId: lead.id, message: "talk to self" }),
+          )).result,
+        );
+        expect(selfMsg.isError).toBe(true);
+
+        const peerMsg = toolText(
+          (yield* Effect.promise(() =>
+            client.callTool("message_bot", {
+              botId: reviewer.id,
+              message: "Please check error handling too",
+              workTaskId: task.id,
+            }),
+          )).result,
+        );
+        expect(peerMsg.isError).toBe(false);
+        expect(peerMsg.text).toContain("Queued for reviewer");
+
         // Without the run header, the caller is unknown
         const anonymous = yield* Effect.promise(() => connect(handler, undefined));
         const rejected = yield* Effect.promise(() => anonymous.callTool("list_bots", {}));

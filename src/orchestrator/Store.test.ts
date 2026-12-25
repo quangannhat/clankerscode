@@ -120,6 +120,18 @@ describe("OrchestratorStore (SQLite)", () => {
           );
           const taskId = yield* orch.delegateTask({ botId: bot.id, prompt: "persist me" });
           yield* orch.waitTask(taskId);
+
+          const oneOff = yield* orch.createChatSession({
+            projectId: project.id,
+            title: "Ad-hoc debug",
+            target: { _tag: "Claude", model: "claude-sonnet-4-6" },
+            mode: "default",
+          });
+          const oneOffTaskId = yield* orch.sendToChatSession({
+            chatSessionId: oneOff.id,
+            prompt: "quick question",
+          });
+          yield* orch.waitTask(oneOffTaskId);
         }).pipe(Effect.provide(firstLayer));
 
         // Seed an orphaned Running task directly into SQLite to simulate a crash mid-turn,
@@ -130,9 +142,9 @@ describe("OrchestratorStore (SQLite)", () => {
           yield* store.saveTask(
             TaskRecord.make({
               id: crashedRunId,
+              owner: { _tag: "Bot", botId: bot.id },
               state: {
                 _tag: "Running",
-                assignedBotId: bot.id,
                 prompt: "crashed mid-turn",
               },
             }),
@@ -193,18 +205,24 @@ describe("OrchestratorStore (SQLite)", () => {
           const orch = yield* Orchestrator;
           const projects = yield* orch.listProjects();
           const bots = yield* orch.listBots();
+          const chatSessions = yield* orch.listChatSessions();
           const workTasks = yield* orch.listWorkTasks();
           const tasks = yield* orch.listTasks();
           const crashed = yield* orch.waitTask(decodeTaskId("task-99"));
           const nextTaskId = yield* orch.delegateTask({ botId: bot.id, prompt: "after restart" });
           const nextTask = yield* orch.waitTask(nextTaskId);
-          return { projects, bots, workTasks, tasks, crashed, nextTask };
+          return { projects, bots, chatSessions, workTasks, tasks, crashed, nextTask };
         }).pipe(Effect.provide(secondLayer));
       }),
     );
 
     expect(hydrated.projects.map((p) => p.id)).toEqual([project.id]);
-    expect(hydrated.bots[0]?.target.sessionId).toBe(decodeSessionId("sess-persisted"));
+    const botSession = hydrated.chatSessions.find(
+      (s) => s.owner._tag === "Bot" && s.owner.botId === bot.id,
+    );
+    const oneOffSession = hydrated.chatSessions.find((s) => s.owner._tag === "OneOff");
+    expect(botSession?.target.sessionId).toBe(decodeSessionId("sess-persisted"));
+    expect(oneOffSession?.target.sessionId).toBe(decodeSessionId("sess-persisted"));
     expect(hydrated.workTasks).toHaveLength(3);
     const byId = new Map(hydrated.workTasks.map((w) => [String(w.id), w]));
     expect(byId.get("wt-50")?.activity).toEqual([]);
@@ -229,5 +247,165 @@ describe("OrchestratorStore (SQLite)", () => {
     // Counter advanced past task-99 so new task IDs never collide
     expect(String(hydrated.nextTask.id)).toBe("task-100");
     expect(hydrated.nextTask.state._tag).toBe("Done");
+  });
+
+  it("migrates legacy v2 tasks through 0003_chat_sessions with chatSessionId undefined", async () => {
+    const snapshot = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TABLE projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE bots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE tasks (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE work_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`INSERT INTO projects ${sql.insert({
+              id: project.id,
+              data: JSON.stringify(project),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: bot.id,
+              project_id: project.id,
+              data: JSON.stringify({
+                id: bot.id,
+                projectId: project.id,
+                name: bot.name,
+                target: bot.target,
+                mode: bot.mode,
+              }),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-1",
+              bot_id: bot.id,
+              data: JSON.stringify({
+                id: "task-1",
+                state: {
+                  _tag: "Done",
+                  assignedBotId: bot.id,
+                  prompt: "legacy prompt",
+                  output: "legacy output",
+                  sessionId: "legacy-sess",
+                },
+              }),
+              updated_at: 1,
+            })}`;
+            // A legacy v2 WaitingApproval row whose approval used `botId` instead of `owner`
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-2",
+              bot_id: bot.id,
+              data: JSON.stringify({
+                id: "task-2",
+                state: {
+                  _tag: "WaitingApproval",
+                  assignedBotId: bot.id,
+                  prompt: "legacy pending approval",
+                  approvals: [
+                    {
+                      id: "approval-1",
+                      taskId: "task-2",
+                      botId: bot.id,
+                      toolName: "Bash",
+                      input: { cmd: "ls" },
+                    },
+                  ],
+                },
+              }),
+              updated_at: 2,
+            })}`;
+          }),
+        );
+        return yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          return yield* store.loadSnapshot();
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+      }),
+    );
+
+    expect(snapshot.bots[0]?.sessionScope).toBe("per_task");
+    expect(snapshot.tasks).toHaveLength(2);
+    expect(snapshot.tasks[0]?.id).toBe(decodeTaskId("task-1"));
+    expect(snapshot.tasks[0]?.owner).toEqual({ _tag: "Bot", botId: bot.id });
+    expect(snapshot.tasks[0]?.owner.chatSessionId).toBeUndefined();
+    expect(snapshot.tasks[1]?.owner).toEqual({ _tag: "Bot", botId: bot.id });
+    expect(snapshot.tasks[1]?.state._tag).toBe("WaitingApproval");
+    if (snapshot.tasks[1]?.state._tag === "WaitingApproval") {
+      expect(snapshot.tasks[1].state.approvals[0].owner).toEqual({
+        _tag: "Bot",
+        botId: bot.id,
+      });
+    }
+    expect(snapshot.chatSessions).toEqual([]);
+  });
+
+  it("rewrites legacy tasks in 0005 even when 0003 was already recorded as applied", async () => {
+    const snapshot = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TABLE effect_sql_migrations (
+              migration_id INTEGER PRIMARY KEY NOT NULL,
+              created_at DATETIME NOT NULL DEFAULT current_timestamp,
+              name VARCHAR(255) NOT NULL
+            )`;
+            yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+              (1, 'create_tables'),
+              (2, 'jira_copy'),
+              (3, 'chat_sessions')`;
+            yield* sql`CREATE TABLE projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE bots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE tasks (id TEXT PRIMARY KEY, bot_id TEXT REFERENCES bots(id), chat_session_id TEXT REFERENCES chat_sessions(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE work_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`INSERT INTO projects ${sql.insert({
+              id: project.id,
+              data: JSON.stringify(project),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: bot.id,
+              project_id: project.id,
+              data: JSON.stringify(bot),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-1",
+              bot_id: bot.id,
+              chat_session_id: null,
+              data: JSON.stringify({
+                id: "task-1",
+                state: {
+                  _tag: "Done",
+                  assignedBotId: bot.id,
+                  prompt: "already migrated 0003",
+                  output: "ok",
+                  sessionId: "s-1",
+                },
+              }),
+              updated_at: 1,
+            })}`;
+          }),
+        );
+        return yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          return yield* store.loadSnapshot();
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+      }),
+    );
+
+    expect(snapshot.tasks).toHaveLength(1);
+    expect(snapshot.tasks[0]?.owner).toEqual({ _tag: "Bot", botId: bot.id });
   });
 });

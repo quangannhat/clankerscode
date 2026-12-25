@@ -15,6 +15,7 @@ import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
 import { defaultJiraFilter, type JiraFilter } from "../rpc/jiraFilter.ts";
 import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
+import { fakeRoutines } from "../testing/fakeRoutines.ts";
 import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 import {
   ApprovalId,
@@ -105,12 +106,13 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
         );
-        expect(s.model.selectedBotId).toBe(claudeBot.id);
-        expect(s.subscriptions).toEqual(["orchestrator-events", "jira-copies"]);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
+        expect(s.subscriptions).toEqual(["orchestrator-events", "jira-copies", "routines-changed"]);
 
         // Blank prompt is ignored
         s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "   " })).send(
@@ -132,7 +134,8 @@ describe("ControlPlaneLogic", () => {
         const taskId = decodeTaskId("task-1");
         const runningTask = TaskRecord.make({
           id: taskId,
-          state: { _tag: "Running", assignedBotId: claudeBot.id, prompt: "Review PR" },
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: { _tag: "Running", prompt: "Review PR" },
         });
         s.send(
           ControlPlaneMessage.ReceivedEvent({ event: TaskUpdated.make({ task: runningTask }) }),
@@ -156,6 +159,7 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot, geminiBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
@@ -173,7 +177,7 @@ describe("ControlPlaneLogic", () => {
         expect(s.model.error).toBe("Approval expired");
 
         s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }));
-        expect(s.model.selectedBotId).toBe(geminiBot.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: geminiBot.id });
         expect(s.model.error).toBeNull();
 
         s.send(ControlPlaneMessage.RequestedCancel({ taskId }))
@@ -193,6 +197,7 @@ describe("ControlPlaneLogic", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [claudeBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
@@ -203,7 +208,8 @@ describe("ControlPlaneLogic", () => {
         const failedToolCallId = decodeToolCallId("tc-2");
         const runningTask = TaskRecord.make({
           id: taskId,
-          state: { _tag: "Running", assignedBotId: claudeBot.id, prompt: "Inspect repo" },
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: { _tag: "Running", prompt: "Inspect repo" },
         });
 
         s.send(
@@ -306,7 +312,7 @@ describe("ControlPlaneLogic", () => {
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: registered }));
         expect(s.model.bots).toHaveLength(2);
         expect(s.model.newBotForm._tag).toBe("Closed");
-        expect(s.model.selectedBotId).toBe(registered.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: registered.id });
 
         // Create independent WorkTask under newProj
         s.send(ControlPlaneMessage.OpenedNewWorkTaskForm({ projectId: newProj.id }))
@@ -441,6 +447,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
     });
 
     const rpcServerLayer = OrchestratorRpcHandlersLayer.pipe(
+      Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
@@ -489,19 +496,20 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject, sideProject],
             bots: [claudeBot, geminiBot, sideBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
         );
         expect(s.model.selectedProjectId).toBe(mainProject.id);
-        expect(s.model.selectedBotId).toBe(claudeBot.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
 
         // Switching project picks that project's first bot and drops the old drawer
         s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }))
           .send(ControlPlaneMessage.OpenedNewBotForm({ projectId: mainProject.id }))
           .send(ControlPlaneMessage.SelectedProject({ projectId: sideProject.id }));
         expect(s.model.selectedProjectId).toBe(sideProject.id);
-        expect(s.model.selectedBotId).toBe(sideBot.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: sideBot.id });
         expect(s.model.newBotForm._tag).toBe("Closed");
 
         // Selecting a bot from another project brings its project along
@@ -526,7 +534,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           }),
         ).send(ControlPlaneMessage.OpenedWorkTask({ workTaskId: sideTask.id }));
         expect(s.model.selectedProjectId).toBe(sideProject.id);
-        expect(s.model.selectedBotId).toBe(sideBot.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: sideBot.id });
         s.send(ControlPlaneMessage.SelectedBot({ botId: geminiBot.id }));
 
         // A reload keeps the project the user is looking at
@@ -534,12 +542,13 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject, sideProject],
             bots: [claudeBot, geminiBot, sideBot],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
         );
         expect(s.model.selectedProjectId).toBe(mainProject.id);
-        expect(s.model.selectedBotId).toBe(geminiBot.id);
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: geminiBot.id });
       }).pipe(Effect.scoped),
     );
   });
@@ -550,7 +559,13 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         const s = yield* Story.make(ControlPlaneLogic, {});
         s.resolve(
           LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({ projects: [], bots: [], workTasks: [], tasks: [] }),
+          ControlPlaneMessage.LoadedSnapshot({
+            projects: [],
+            bots: [],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
         );
         const listing = (path: string, entries: ReadonlyArray<string>) => ({
           path,
@@ -625,6 +640,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [],
+            chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
@@ -786,6 +802,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
             bots: [],
+            chatSessions: [],
             workTasks: [alreadyHere],
             tasks: [],
           }),

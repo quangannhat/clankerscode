@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import type { PermissionMode } from "../harness/schema.ts";
+import type { SessionScope } from "./schema.ts";
 
 export const BotRolePresetId = Schema.Literals(["lead", "builder", "reviewer", "researcher", "qa"]);
 export type BotRolePresetId = typeof BotRolePresetId.Type;
@@ -11,6 +12,7 @@ export interface BotRolePreset {
   readonly shortLabel: string;
   readonly defaultName: string;
   readonly mode: PermissionMode;
+  readonly sessionScope: SessionScope;
   readonly systemPrompt: string;
 }
 
@@ -21,6 +23,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
     label: "Lead / Coordinator",
     defaultName: "@lead",
     mode: "default",
+    sessionScope: "persistent",
     systemPrompt:
       "You are the technical lead and coordinator. Break goals into clear, minimal tasks, keep session chat replies concise (1-3 lines), and put detailed plans, progress notes, and summaries into task details.",
   },
@@ -29,7 +32,8 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
     shortLabel: "Builder",
     label: "Builder / Implementer",
     defaultName: "@builder",
-    mode: "default",
+    mode: "auto",
+    sessionScope: "per_task",
     systemPrompt:
       "You are an implementation engineer. Build small, clean vertical slices using strict types and discriminated unions (zero casts). Verify formatting, lint, typecheck, and tests before reporting completion.",
   },
@@ -39,6 +43,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
     label: "Reviewer (Read-Only)",
     defaultName: "@reviewer",
     mode: "plan",
+    sessionScope: "per_run",
     systemPrompt:
       "You are a strict read-only code and architecture reviewer. Never modify files. Focus on real bugs, race conditions, lifecycle flaws, and illegal representable states, citing exact file paths and line numbers.",
   },
@@ -48,6 +53,7 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
     label: "Researcher / Explorer",
     defaultName: "@researcher",
     mode: "plan",
+    sessionScope: "per_run",
     systemPrompt:
       "You are a read-only codebase researcher. Map modules, interfaces, and architectural trade-offs concisely so the team can decide the simplest design before writing code.",
   },
@@ -56,7 +62,8 @@ const BOT_ROLE_PRESET_MAP: Record<BotRolePresetId, BotRolePreset> = {
     shortLabel: "QA",
     label: "QA / Test Engineer",
     defaultName: "@qa",
-    mode: "default",
+    mode: "auto",
+    sessionScope: "per_task",
     systemPrompt:
       "You are a QA and test engineer. Write focused contract, edge-case, and regression tests that prove real behavior across failure, cancellation, and concurrency boundaries.",
   },

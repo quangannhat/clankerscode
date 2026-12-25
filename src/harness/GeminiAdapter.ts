@@ -417,6 +417,11 @@ const replyPermission = Effect.fnUntraced(function* (
     return;
   }
 
+  if (mode === "auto") {
+    sendSelectedPermission(proc, id, selectAllowOptionId(options));
+    return;
+  }
+
   if (Predicate.isNotUndefined(onApproval)) {
     const prompt = extractPermissionPrompt(params);
     const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);

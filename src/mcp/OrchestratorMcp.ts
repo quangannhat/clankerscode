@@ -47,6 +47,11 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       WorkTaskBusy: (r) =>
         `Work task ${r.workTaskId} is still being worked on by run ${r.activeRunId}; wait for it to finish.`,
       ApprovalNotFound: (r) => `Approval not found: ${r.approvalId}`,
+      ChatSessionNotFound: (r) => `Session not found: ${r.chatSessionId}`,
+      ChatSessionBusy: (r) => `Session ${r.chatSessionId} is busy with run ${r.activeTaskId}.`,
+      ChatSessionArchived: (r) => `Session ${r.chatSessionId} is archived.`,
+      AutoTurnLimitReached: (r) =>
+        `Bot ${r.botId} reached its automated turn limit (${r.limit}) without human input.`,
     }),
   )(err.reason);
 
@@ -110,13 +115,24 @@ const UpdateWorkTask = Tool.make("update_work_task", {
 const DelegateWorkTask = Tool.make("delegate_work_task", {
   ...toolOptions,
   description:
-    "Hand a work task to another bot in your project. It starts a run of that bot on the task right away, assigns it, and sets it to in_progress. Fails if the bot is busy.",
+    "Hand a work task to another bot in your project. It starts a run of that bot on the task right away, assigns it, and sets it to in_progress. You will automatically receive a completion notice in your inbox when it finishes — end your turn instead of polling. Fails if the bot is busy.",
   parameters: Schema.Struct({
     workTaskId: WorkTaskIdParam,
     botId: BotId.annotate({ description: "Target bot id from list_bots" }),
     note: Schema.optionalKey(NonBlankString).annotate({
       description: "Extra instructions for the receiving bot",
     }),
+  }),
+});
+
+const MessageBot = Tool.make("message_bot", {
+  ...toolOptions,
+  description:
+    "Send a direct message to another bot in your project (e.g. ask a question, share review feedback, or coordinate). If the target bot is idle it starts a turn right away; if busy, your message is queued and coalesced into its next turn.",
+  parameters: Schema.Struct({
+    botId: BotId.annotate({ description: "Target bot id from list_bots" }),
+    message: NonBlankString.annotate({ description: "Short, focused message for the target bot" }),
+    workTaskId: Schema.optionalKey(WorkTaskIdParam),
   }),
 });
 
@@ -127,6 +143,7 @@ export const OrchestratorToolkit = Toolkit.make(
   CreateWorkTask,
   UpdateWorkTask,
   DelegateWorkTask,
+  MessageBot,
 );
 
 // ---------------------------------------------------------------------------
@@ -199,9 +216,12 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
         const { bot: caller } = yield* McpCaller;
         const [bots, runs] = yield* Effect.all([orch.listBots(), orch.listTasks()]);
         const busy = new Set(
-          runs
-            .filter((r) => r.state._tag === "Running" || r.state._tag === "WaitingApproval")
-            .map((r) => r.state.assignedBotId),
+          runs.flatMap((r) =>
+            (r.state._tag === "Running" || r.state._tag === "WaitingApproval") &&
+            r.owner._tag === "Bot"
+              ? [r.owner.botId]
+              : [],
+          ),
         );
         const lines = bots
           .filter((b) => b.projectId === caller.projectId)
@@ -269,7 +289,30 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
         const { workTask, taskId } = yield* orch
           .dispatchWorkTask(handoff, actor)
           .pipe(Effect.mapError(toToolFailure));
-        return `Started run ${taskId} of ${handoff.botId} on ${formatWorkTaskLine(workTask)}. It will report on the task; check it later with get_work_task.`;
+        return `Started run ${taskId} of ${handoff.botId} on ${formatWorkTaskLine(workTask)}. You will be notified automatically when it finishes; end your turn instead of polling.`;
+      }),
+
+      message_bot: Effect.fn("Mcp.message_bot")(function* ({ botId, message, workTaskId }) {
+        const { bot: caller } = yield* McpCaller;
+        if (botId === caller.id) {
+          return yield* new ToolFailure({
+            message: "You cannot message yourself.",
+          });
+        }
+        const delivery = yield* orch
+          .sendBotMessage(
+            Predicate.isNotUndefined(workTaskId)
+              ? { fromBotId: caller.id, toBotId: botId, message, workTaskId }
+              : { fromBotId: caller.id, toBotId: botId, message },
+          )
+          .pipe(Effect.mapError(toToolFailure));
+        return Match.type<typeof delivery>().pipe(
+          Match.tagsExhaustive({
+            Delivered: ({ runId }) => `Delivered to ${botId} (started run ${runId}).`,
+            Queued: ({ queueDepth }) =>
+              `Queued for ${botId} (${queueDepth} pending in inbox; will deliver when its current turn finishes).`,
+          }),
+        )(delivery);
       }),
     });
   }),
@@ -296,7 +339,10 @@ export const CallerMiddleware = McpServer.middleware<{ provides: McpCaller }>()(
         if (run.state._tag !== "Running" && run.state._tag !== "WaitingApproval") {
           return yield* unknownCaller(`Run ${runId} is no longer active`);
         }
-        const bot = yield* orch.getBot(run.state.assignedBotId).pipe(Effect.option);
+        if (run.owner._tag !== "Bot") {
+          return yield* unknownCaller(`Run ${runId} is a one-off session with no bot identity`);
+        }
+        const bot = yield* orch.getBot(run.owner.botId).pipe(Effect.option);
         if (Option.isNone(bot)) {
           return yield* unknownCaller(`Bot of run ${runId} no longer exists`);
         }
