@@ -11,6 +11,8 @@ import {
   WorkTaskId,
   WorkTaskStatus,
   type BotConfig,
+  type TaskOwner,
+  type TaskState,
   type WorkTask,
   type WorkTaskActivity,
   type WorkTaskActor,
@@ -226,12 +228,13 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
         ]);
         const roles = new Map(roleList.map((r) => [r.id, r]));
         const busy = new Set(
-          runs.flatMap((r) =>
-            (r.state._tag === "Running" || r.state._tag === "WaitingApproval") &&
-            r.owner._tag === "Bot"
-              ? [r.owner.botId]
-              : [],
-          ),
+          runs.flatMap((r) => {
+            if (!isActiveTaskState(r.state)) return [];
+            return Option.match(botIdOfOwner(r.owner), {
+              onNone: () => [],
+              onSome: (botId) => [botId],
+            });
+          }),
         );
         const lines = bots
           .filter((b) => b.projectId === caller.projectId)
@@ -339,6 +342,23 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
 // Caller resolution + transport
 // ---------------------------------------------------------------------------
 
+const isActiveTaskState = Match.type<TaskState>().pipe(
+  Match.tagsExhaustive({
+    Running: () => true,
+    WaitingApproval: () => true,
+    Done: () => false,
+    Failed: () => false,
+    Cancelled: () => false,
+  }),
+);
+
+const botIdOfOwner = Match.type<TaskOwner>().pipe(
+  Match.tagsExhaustive({
+    Bot: (owner) => Option.some(owner.botId),
+    OneOff: () => Option.none(),
+  }),
+);
+
 const decodeRunId = Schema.decodeUnknownEffect(TaskId);
 
 export const CallerMiddleware = McpServer.middleware<{ provides: McpCaller }>()(
@@ -353,17 +373,19 @@ export const CallerMiddleware = McpServer.middleware<{ provides: McpCaller }>()(
         const run = yield* orch
           .getTask(runId)
           .pipe(Effect.mapError(() => unknownCaller(`Unknown run ${runId}`)));
-        if (run.state._tag !== "Running" && run.state._tag !== "WaitingApproval") {
+        if (!isActiveTaskState(run.state)) {
           return yield* unknownCaller(`Run ${runId} is no longer active`);
         }
-        if (run.owner._tag !== "Bot") {
-          return yield* unknownCaller(`Run ${runId} is a one-off session with no bot identity`);
-        }
-        const bot = yield* orch.getBot(run.owner.botId).pipe(Effect.option);
-        if (Option.isNone(bot)) {
-          return yield* unknownCaller(`Bot of run ${runId} no longer exists`);
-        }
-        return yield* Effect.provideService(effect, McpCaller, { runId, bot: bot.value });
+        const botId = yield* botIdOfOwner(run.owner).pipe(
+          Effect.fromOption,
+          Effect.mapError(() =>
+            unknownCaller(`Run ${runId} is a one-off session with no bot identity`),
+          ),
+        );
+        const bot = yield* orch
+          .getBot(botId)
+          .pipe(Effect.mapError(() => unknownCaller(`Bot of run ${runId} no longer exists`)));
+        return yield* Effect.provideService(effect, McpCaller, { runId, bot });
       });
   }),
 );

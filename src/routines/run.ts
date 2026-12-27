@@ -3,7 +3,11 @@ import { Config, Console, Effect, Layer, Match, Path, Predicate, Schema } from "
 import { RoutingAdapterLayer } from "../harness/RoutingAdapter.ts";
 import { sqliteDatabase } from "../orchestrator/Store.ts";
 import { Routines } from "./Routines.ts";
-import { RoutineId, type RoutineError } from "./schema.ts";
+import { RoutineId, type RoutineError, type RoutineRunState } from "./schema.ts";
+
+class RoutineCliError extends Schema.TaggedError<RoutineCliError>()("RoutineCliError", {
+  message: Schema.String,
+}) {}
 
 const formatError = (err: RoutineError): string =>
   Match.type<RoutineError["reason"]>().pipe(
@@ -14,47 +18,46 @@ const formatError = (err: RoutineError): string =>
     }),
   )(err.reason);
 
+const AppLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const dbPath = yield* Config.String("DB_PATH").pipe(
+      Config.withDefault(path.join(process.cwd(), ".data", "clankerscode.sqlite")),
+    );
+    const Database = sqliteDatabase(dbPath);
+    return Routines.layer({ enableScheduler: false }).pipe(
+      Layer.provide(Database),
+      Layer.provide(RoutingAdapterLayer),
+    );
+  }),
+).pipe(Layer.provide(NodeServices.layer));
+
 const program = Effect.gen(function* () {
   const rawId = process.argv[2];
   if (Predicate.isUndefined(rawId) || rawId.length === 0) {
     yield* Console.error("Usage: node src/routines/run.ts <routine-id>");
-    process.exitCode = 1;
-    return;
+    return yield* new RoutineCliError({
+      message: "Usage: node src/routines/run.ts <routine-id>",
+    });
   }
   const routineId = yield* Schema.decodeUnknownEffect(RoutineId)(rawId).pipe(
-    Effect.mapError(() => new Error(`Invalid routine id "${rawId}"`)),
-  );
-  const path = yield* Path.Path;
-  const dbPath = yield* Config.String("DB_PATH").pipe(
-    Config.withDefault(path.join(process.cwd(), ".data", "clankerscode.sqlite")),
-  );
-
-  const Database = sqliteDatabase(dbPath);
-  const RoutinesLive = Routines.layer({ enableScheduler: false }).pipe(
-    Layer.provide(Database),
-    Layer.provide(RoutingAdapterLayer),
+    Effect.mapError(() => new RoutineCliError({ message: `Invalid routine id "${rawId}"` })),
   );
 
   const runResult = yield* Effect.gen(function* () {
     const routines = yield* Routines;
-    return yield* routines.runNow(routineId, "cli");
-  }).pipe(
-    Effect.provide(RoutinesLive),
-    Effect.catchTag("RoutineError", (err) =>
-      Console.error(formatError(err)).pipe(
-        Effect.andThen(
-          Effect.sync(() => {
-            process.exitCode = 1;
-            return null;
-          }),
-        ),
-      ),
-    ),
-  );
+    return yield* routines
+      .runNow(routineId, "cli")
+      .pipe(Effect.tapError((err) => Console.error(formatError(err))));
+  }).pipe(Effect.provide(AppLayer));
 
-  if (Predicate.isNotNull(runResult) && runResult.state._tag === "Done") {
-    yield* Console.log(runResult.state.output);
-  }
-}).pipe(Effect.provide(NodeServices.layer));
+  yield* Match.type<RoutineRunState>().pipe(
+    Match.tagsExhaustive({
+      Done: (state) => Console.log(state.output),
+      Running: () => Effect.void,
+      Failed: () => Effect.void,
+    }),
+  )(runResult.state);
+});
 
 NodeRuntime.runMain(program);

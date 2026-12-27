@@ -1,8 +1,11 @@
 import {
+  Cache,
   Clock,
   Context,
   Deferred,
+  Duration,
   Effect,
+  Exit,
   Layer,
   Match,
   Option,
@@ -221,21 +224,27 @@ export class JiraMirror extends Context.Service<
       const sql = yield* SqlClient.SqlClient;
       const jira = yield* JiraCli;
       const orchestrator = yield* Orchestrator;
-      const spawner = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
       const scope = yield* Effect.scope;
-      const events = yield* PubSub.unbounded<JiraCopyChanged>();
+      const events = yield* Effect.acquireRelease(
+        PubSub.unbounded<JiraCopyChanged>(),
+        PubSub.shutdown,
+      );
       const syncs = yield* makeFlights<void, never>(scope);
       const projectFetches = yield* makeFlights<JiraProjectList, JiraUnavailable>(scope);
       const lastErrors = yield* Ref.make(new Map<string, string>());
       /** When each copy last started syncing, so a failing one isn't retried on every look. */
       const lastAttempts = yield* Ref.make(new Map<string, number>());
       const accountMissAt = yield* Ref.make(Number.NEGATIVE_INFINITY);
-      const liveCache = yield* Ref.make(
-        new Map<string, { readonly at: number; readonly result: JiraSearchResult }>(),
-      );
-      const gitHints = yield* Ref.make(
-        new Map<string, { readonly at: number; readonly counts: ReadonlyMap<string, number> }>(),
-      );
+      const liveCache = yield* Cache.makeWith((jql: string) => jira.search(jql), {
+        capacity: 64,
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) ? Duration.millis(LIVE_CACHE_MS) : Duration.zero,
+      });
+      const gitHints = yield* Cache.make({
+        capacity: 64,
+        timeToLive: Duration.millis(GIT_HINTS_CACHE_MS),
+        lookup: (cwd: string) => readGitMentions(cwd).pipe(Effect.map(countKeyPrefixes)),
+      });
 
       // --- stored rows -------------------------------------------------------
 
@@ -478,19 +487,7 @@ export class JiraMirror extends Context.Service<
 
       // --- suggestions ---------------------------------------------------------
 
-      const mentionsIn = (cwd: string) =>
-        Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis;
-          const cached = (yield* Ref.get(gitHints)).get(cwd);
-          if (Predicate.isNotUndefined(cached) && now - cached.at < GIT_HINTS_CACHE_MS) {
-            return cached.counts;
-          }
-          const counts = countKeyPrefixes(
-            yield* readGitMentions(cwd).pipe(Effect.provide(spawner)),
-          );
-          yield* Ref.update(gitHints, (hints) => new Map(hints).set(cwd, { at: now, counts }));
-          return counts;
-        });
+      const mentionsIn = (cwd: string) => Cache.get(gitHints, cwd);
 
       const suggestionsFor = (projectId: ProjectId) =>
         Effect.gen(function* () {
@@ -707,20 +704,7 @@ export class JiraMirror extends Context.Service<
           return Option.some(fromCopy(jql, found, synced.value));
         });
 
-      const searchLive = (jql: string) =>
-        Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis;
-          const cached = (yield* Ref.get(liveCache)).get(jql);
-          if (Predicate.isNotUndefined(cached) && now - cached.at < LIVE_CACHE_MS) {
-            return cached.result;
-          }
-          const result = yield* jira.search(jql);
-          yield* Ref.update(liveCache, (entries) => {
-            const kept = [...entries].filter(([, entry]) => now - entry.at < LIVE_CACHE_MS);
-            return new Map(kept).set(jql, { at: now, result });
-          });
-          return result;
-        });
+      const searchLive = (jql: string) => Cache.get(liveCache, jql);
 
       const find = Effect.fn("JiraMirror.find")(function* (filter: JiraFilter) {
         const copied = yield* findInCopy(filter);

@@ -1,8 +1,9 @@
-import { Layer, Match } from "effect";
+import { Effect, Layer, Match } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import { makeClaudeAdapter } from "./ClaudeAdapter.ts";
-import { makeGeminiAdapter } from "./GeminiAdapter.ts";
+import { makeGeminiAdapter, spawnAcpProcess } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
-import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
+import { makeOpenCodeAdapter, spawnOpenCode } from "./OpenCodeAdapter.ts";
 import type { HarnessTarget } from "./schema.ts";
 
 export interface RoutingAdapters {
@@ -26,8 +27,17 @@ export const makeRoutingAdapter = (adapters: RoutingAdapters): HarnessAdapter["S
 export const makeRoutingAdapterLayer = (adapters: RoutingAdapters): Layer.Layer<HarnessAdapter> =>
   Layer.succeed(HarnessAdapter, makeRoutingAdapter(adapters));
 
-export const RoutingAdapterLayer: Layer.Layer<HarnessAdapter> = makeRoutingAdapterLayer({
-  claude: makeClaudeAdapter(),
-  gemini: makeGeminiAdapter(),
-  opencode: makeOpenCodeAdapter(),
-});
+export const RoutingAdapterLayer: Layer.Layer<
+  HarnessAdapter,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> = Layer.effect(
+  HarnessAdapter,
+  Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+    makeRoutingAdapter({
+      claude: makeClaudeAdapter(),
+      gemini: makeGeminiAdapter((cwd) => spawnAcpProcess(spawner, cwd)),
+      opencode: makeOpenCodeAdapter((cwd) => spawnOpenCode(spawner, cwd)),
+    }),
+  ),
+);

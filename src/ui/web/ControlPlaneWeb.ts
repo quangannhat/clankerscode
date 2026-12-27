@@ -139,13 +139,13 @@ const taskMood = Match.type<TaskRecord["state"]>().pipe(
   }),
 );
 
+const stringifyPretty = Option.liftThrowable((value: unknown) => JSON.stringify(value, null, 2));
+
 const formatToolInput = (input: unknown): string => {
   if (Predicate.isString(input)) return input;
-  try {
-    return JSON.stringify(input, null, 2) ?? String(input);
-  } catch {
-    return String(input);
-  }
+  return Option.getOrElse(Option.filter(stringifyPretty(input), Predicate.isString), () =>
+    String(input),
+  );
 };
 
 const formatTokens = (n: number): string => {
@@ -221,14 +221,6 @@ const sessionScopeLabel = (scope: SessionScope): string =>
     Match.when("persistent", () => "persistent"),
     Match.exhaustive,
   );
-
-const formatTime = (at: number): string =>
-  new Date(at).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 
 /** Thin HTML host adapter over `ControlPlaneLogic` — zero domain logic here. */
 export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
@@ -1107,15 +1099,19 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       h.span
                         .class("muted-text")
                         .children(formatTimestamp(selectedRunRecord.state.startedAt)),
-                      selectedRunRecord.state._tag !== "Running" &&
-                        h.span
-                          .class("muted-text")
-                          .children(
-                            formatDurationMs(
-                              selectedRunRecord.state.startedAt,
-                              selectedRunRecord.state.finishedAt,
-                            ),
-                          ),
+                      Match.value(selectedRunRecord.state).pipe(
+                        Match.tagsExhaustive({
+                          Running: (): false => false,
+                          Done: (state) =>
+                            h.span
+                              .class("muted-text")
+                              .children(formatDurationMs(state.startedAt, state.finishedAt)),
+                          Failed: (state) =>
+                            h.span
+                              .class("muted-text")
+                              .children(formatDurationMs(state.startedAt, state.finishedAt)),
+                        }),
+                      ),
                       Predicate.isNotUndefined(copyableText) &&
                         h.button
                           .attr("type", "button")
@@ -1382,7 +1378,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           renderJiraChoice(
             "Status",
             "jira-status",
-            panel.filter.status._tag === "Any" ? "Any" : "NotDone",
+            Match.value(panel.filter.status).pipe(
+              Match.tagsExhaustive({
+                Any: () => "Any" as const,
+                NotDone: () => "NotDone" as const,
+                Named: () => "NotDone" as const,
+              }),
+            ),
             [
               ["NotDone", "Not done"],
               ["Any", "Any"],
@@ -2830,7 +2832,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .key(`${entry._tag}-${entry.at}-${index}`)
         .class(entry._tag === "Note" ? "activity-item activity-note" : "activity-item")
         .children(
-          h.span.class("activity-time").children(formatTime(entry.at)),
+          h.span.class("activity-time").children(formatTimestamp(entry.at)),
           entry.actor._tag === "Bot" &&
             clankerAvatar(h, {
               seed: avatarSeedOf(entry.actor.botId),

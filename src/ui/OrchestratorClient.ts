@@ -54,11 +54,14 @@ export class ClientError extends Schema.TaggedError<ClientError>()("ClientError"
   message: Schema.String,
 }) {}
 
+const isOrchestratorError = Schema.is(OrchestratorError);
+const isRoutineError = Schema.is(RoutineError);
+
 const toClientError = (cause: unknown): ClientError => {
-  if (Schema.is(OrchestratorError)(cause)) {
+  if (isOrchestratorError(cause)) {
     return new ClientError({ message: cause.reason._tag });
   }
-  if (Schema.is(RoutineError)(cause)) {
+  if (isRoutineError(cause)) {
     return new ClientError({
       message:
         cause.reason._tag === "RoutineExecutionFailed" ? cause.reason.message : cause.reason._tag,

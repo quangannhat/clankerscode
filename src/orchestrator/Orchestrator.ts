@@ -1,6 +1,7 @@
 import {
   Array as Arr,
   Cause,
+  Clock,
   Context,
   Deferred,
   Effect,
@@ -122,10 +123,6 @@ import { OrchestratorStore } from "./Store.ts";
 
 export type { DelegateTaskInput };
 
-const decodeTaskId = Schema.decodeUnknownEffect(TaskId);
-const decodeWorkTaskId = Schema.decodeUnknownEffect(WorkTaskId);
-const decodeChatSessionId = Schema.decodeUnknownEffect(ChatSessionId);
-const decodeApprovalId = Schema.decodeUnknownEffect(ApprovalId);
 const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 
 const buildWorkTaskPrompt = (workTask: WorkTask, note: string | undefined): string => {
@@ -432,9 +429,6 @@ const summarizeDelegationOutcome = (
   )(state);
 };
 
-const isTerminalState = (state: TaskState): boolean =>
-  state._tag === "Done" || state._tag === "Failed" || state._tag === "Cancelled";
-
 const formatFailureCause = (cause: Cause.Cause<HarnessError>): string => {
   const errOpt = Cause.findErrorOption(cause);
   if (Option.isSome(errOpt)) {
@@ -633,7 +627,7 @@ export class Orchestrator extends Context.Service<
                 const archived = ChatSession.make({
                   ...orphaned,
                   archived: true,
-                  updatedAt: Date.now(),
+                  updatedAt: yield* Clock.currentTimeMillis,
                 });
                 yield* store.saveChatSession(archived);
                 initialSessions.set(archived.id, archived);
@@ -684,9 +678,12 @@ export class Orchestrator extends Context.Service<
         const chatSessionCounterRef = yield* Ref.make(snapshot.nextChatSessionCounter);
         const mcpUrl = yield* OrchestratorMcpUrl;
         const maxAutoBotTurns = yield* MaxAutoBotTurns;
+        const pubsub = yield* Effect.acquireRelease(
+          PubSub.unbounded<OrchestratorEvent>(),
+          PubSub.shutdown,
+        );
         const fibers = yield* FiberMap.make<TaskId>();
         const backgroundFibers = yield* FiberSet.make<void, never>();
-        const pubsub = yield* PubSub.unbounded<OrchestratorEvent>();
 
         const nextCounter = Ref.updateAndGet(counterRef, (n) => n + 1);
         const nextWorkTaskCounter = Ref.updateAndGet(workTaskCounterRef, (n) => n + 1);
@@ -736,7 +733,7 @@ export class Orchestrator extends Context.Service<
             Effect.gen(function* () {
               const updated = yield* Ref.modify(tasksRef, (m) => {
                 const existing = m.get(taskId);
-                if (Predicate.isNotUndefined(existing) && isTerminalState(existing.state)) {
+                if (Predicate.isNotUndefined(existing) && isTerminalTaskState(existing.state)) {
                   return [Option.none<TaskRecord>(), m] as const;
                 }
                 const resolvedOwner = owner ?? existing?.owner;
@@ -756,7 +753,7 @@ export class Orchestrator extends Context.Service<
               if (Option.isSome(updated)) {
                 yield* store.saveTask(updated.value);
                 yield* PubSub.publish(pubsub, TaskUpdated.make({ task: updated.value }));
-                if (isTerminalState(nextState)) {
+                if (isTerminalTaskState(nextState)) {
                   yield* settleWorkTasksForRun(taskId);
                 }
               }
@@ -898,8 +895,8 @@ export class Orchestrator extends Context.Service<
           readonly systemPrompt: NonBlankString | undefined;
         }) {
           const seq = yield* nextChatSessionCounter;
-          const id = yield* decodeChatSessionId(`sess-${seq}`).pipe(Effect.orDie);
-          const now = Date.now();
+          const id = ChatSessionId.make(`sess-${seq}`);
+          const now = yield* Clock.currentTimeMillis;
           const session = Predicate.isNotUndefined(params.systemPrompt)
             ? ChatSession.make({
                 id,
@@ -967,7 +964,7 @@ export class Orchestrator extends Context.Service<
           const updated = ChatSession.make({
             ...existing,
             archived: true,
-            updatedAt: Date.now(),
+            updatedAt: yield* Clock.currentTimeMillis,
           });
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
@@ -992,7 +989,7 @@ export class Orchestrator extends Context.Service<
               (s.owner._tag === "Bot" || s.owner._tag === "WorkTask") &&
               s.owner.botId === botId,
           );
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
               yield* mapDelete(botInboxRef, botId);
@@ -1047,7 +1044,7 @@ export class Orchestrator extends Context.Service<
             ...Struct.omit(session, ["systemPrompt"]),
             mode: settings.mode,
             target,
-            updatedAt: Date.now(),
+            updatedAt: yield* Clock.currentTimeMillis,
           };
           const updated = Predicate.isUndefined(settings.systemPrompt)
             ? ChatSession.make(base)
@@ -1137,9 +1134,9 @@ export class Orchestrator extends Context.Service<
         /** Moves on any task whose current run just ended without the bot reporting a result. */
         const settleWorkTasksForRun = Effect.fnUntraced(function* (runId: TaskId) {
           const run = (yield* Ref.get(tasksRef)).get(runId);
-          if (Predicate.isUndefined(run) || !isTerminalState(run.state)) return;
+          if (Predicate.isUndefined(run) || !isTerminalTaskState(run.state)) return;
           const workTaskIds = Array.from((yield* Ref.get(workTasksRef)).keys());
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           yield* Effect.forEach(workTaskIds, (id) =>
             modifyWorkTask(id, (latest) => settleAfterRun(latest, runId, run.state, now)).pipe(
               Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: commitWorkTask })),
@@ -1159,8 +1156,8 @@ export class Orchestrator extends Context.Service<
             });
           }
           const seq = yield* nextWorkTaskCounter;
-          const id = yield* decodeWorkTaskId(`wt-${seq}`).pipe(Effect.orDie);
-          const now = Date.now();
+          const id = WorkTaskId.make(`wt-${seq}`);
+          const now = yield* Clock.currentTimeMillis;
           const workTask = WorkTask.make({
             id,
             projectId: input.projectId,
@@ -1181,7 +1178,7 @@ export class Orchestrator extends Context.Service<
           input: UpdateWorkTaskInput,
           actor: WorkTaskActor,
         ) {
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           const updated = yield* modifyWorkTask(input.id, (existing) =>
             Option.some(applyWorkTaskUpdate(existing, input, actor, now)),
           );
@@ -1244,7 +1241,7 @@ export class Orchestrator extends Context.Service<
               reason: new BotBusy({ botId, activeTaskId: unsettled.value }),
             });
           }
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           const system = SystemActor.make({});
           const note = yield* decodeNonBlank(
             `${bot.name} was deleted, so the task has no bot now.`,
@@ -1322,6 +1319,7 @@ export class Orchestrator extends Context.Service<
           }
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
               // From the latest copy: a running turn may have just recorded its session.
               const updated = yield* Ref.modify(chatSessionsRef, (m) => {
                 const latest = m.get(existing.id) ?? existing;
@@ -1329,7 +1327,7 @@ export class Orchestrator extends Context.Service<
                   ...latest,
                   owner: OneOffSessionOwner.make({ title: input.title }),
                   target: retarget(latest.target, input.target),
-                  updatedAt: Date.now(),
+                  updatedAt: now,
                 });
                 return [next, new Map(m).set(existing.id, next)] as const;
               });
@@ -1392,7 +1390,7 @@ export class Orchestrator extends Context.Service<
         const waitTask = Effect.fn("Orchestrator.waitTask")(function* (taskId: TaskId) {
           const tasks = yield* Ref.get(tasksRef);
           const existing = tasks.get(taskId);
-          if (Predicate.isNotUndefined(existing) && isTerminalState(existing.state)) {
+          if (Predicate.isNotUndefined(existing) && isTerminalTaskState(existing.state)) {
             return existing;
           }
           const completions = yield* Ref.get(completionsRef);
@@ -1451,7 +1449,7 @@ export class Orchestrator extends Context.Service<
           const onApproval: ApprovalHandler = (approvalPrompt) =>
             Effect.gen(function* () {
               const seq = yield* nextCounter;
-              const approvalId = yield* decodeApprovalId(`approval-${seq}`).pipe(Effect.orDie);
+              const approvalId = ApprovalId.make(`approval-${seq}`);
               const deferred = yield* Deferred.make<ApprovalDecision>();
 
               const approvalOwner: ApprovalOwner = Predicate.isNotUndefined(assignedBotId)
@@ -1489,7 +1487,7 @@ export class Orchestrator extends Context.Service<
               SessionReady: (e) =>
                 Effect.gen(function* () {
                   yield* Ref.set(sessionRef, Option.some(e.sessionId));
-                  const now = Date.now();
+                  const now = yield* Clock.currentTimeMillis;
                   const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
                     const current = m.get(chatSession.id);
                     if (Predicate.isUndefined(current)) {
@@ -1530,7 +1528,7 @@ export class Orchestrator extends Context.Service<
                 ),
               ContextUsageUpdated: (e) =>
                 Effect.gen(function* () {
-                  const now = Date.now();
+                  const now = yield* Clock.currentTimeMillis;
                   const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
                     const current = m.get(chatSession.id);
                     if (Predicate.isUndefined(current)) {
@@ -1646,7 +1644,7 @@ export class Orchestrator extends Context.Service<
                 const archived = ChatSession.make({
                   ...currentSession,
                   archived: true,
-                  updatedAt: Date.now(),
+                  updatedAt: yield* Clock.currentTimeMillis,
                 });
                 yield* commitChatSession(archived);
                 yield* mapSet(chatSessionsRef, chatSessionId, archived);
@@ -1680,7 +1678,7 @@ export class Orchestrator extends Context.Service<
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
               const seq = yield* nextCounter;
-              const taskId = yield* decodeTaskId(`task-${seq}`).pipe(Effect.orDie);
+              const taskId = TaskId.make(`task-${seq}`);
 
               const activeSessionTaskId = yield* Ref.modify(activeSessionTasksRef, (m) => {
                 const existing = m.get(chatSession.id);
@@ -1785,20 +1783,27 @@ export class Orchestrator extends Context.Service<
           cwd: NonBlankString,
           item: BotInboxItem,
         ) {
-          if (
-            item._tag === "DelegationCompleted" &&
-            Predicate.isNotUndefined(item.targetSessionId)
-          ) {
-            const existing = (yield* Ref.get(chatSessionsRef)).get(item.targetSessionId);
-            if (Predicate.isNotUndefined(existing) && !existing.archived) {
-              return yield* followBotRole(existing);
-            }
-            return yield* resolveSessionForBot(bot, cwd, item.workTaskId);
-          }
-          if (item._tag === "PeerMessage" && Predicate.isNotUndefined(item.workTaskId)) {
-            return yield* resolveSessionForBot(bot, cwd, item.workTaskId);
-          }
-          return yield* resolveSessionForBot(bot, cwd);
+          return yield* Match.value(item).pipe(
+            Match.tagsExhaustive({
+              DelegationCompleted: (delegation) =>
+                Effect.gen(function* () {
+                  if (Predicate.isNotUndefined(delegation.targetSessionId)) {
+                    const existing = (yield* Ref.get(chatSessionsRef)).get(
+                      delegation.targetSessionId,
+                    );
+                    if (Predicate.isNotUndefined(existing) && !existing.archived) {
+                      return yield* followBotRole(existing);
+                    }
+                    return yield* resolveSessionForBot(bot, cwd, delegation.workTaskId);
+                  }
+                  return yield* resolveSessionForBot(bot, cwd);
+                }),
+              PeerMessage: (msg) =>
+                Predicate.isNotUndefined(msg.workTaskId)
+                  ? resolveSessionForBot(bot, cwd, msg.workTaskId)
+                  : resolveSessionForBot(bot, cwd),
+            }),
+          );
         });
 
         const drainBotInboxUnlocked = Effect.fnUntraced(function* (
@@ -1820,12 +1825,12 @@ export class Orchestrator extends Context.Service<
                 return Option.none();
               }
 
-              const taken = yield* Ref.modify(botInboxRef, (m) => {
+              const takenOpt = yield* Ref.modify(botInboxRef, (m) => {
                 const existing = m.get(botId);
-                if (Predicate.isUndefined(existing) || existing.length === 0) {
-                  return [[] as ReadonlyArray<BotInboxItem>, m] as const;
+                if (Predicate.isUndefined(existing) || !Arr.isReadonlyArrayNonEmpty(existing)) {
+                  return [Option.none<Arr.NonEmptyReadonlyArray<BotInboxItem>>(), m] as const;
                 }
-                const firstKey = inboxItemDestinationKey(existing[0]!);
+                const firstKey = inboxItemDestinationKey(existing[0]);
                 const batch: Array<BotInboxItem> = [];
                 const remaining: Array<BotInboxItem> = [];
                 for (const item of existing) {
@@ -1835,15 +1840,19 @@ export class Orchestrator extends Context.Service<
                     remaining.push(item);
                   }
                 }
+                if (!Arr.isReadonlyArrayNonEmpty(batch)) {
+                  return [Option.none<Arr.NonEmptyReadonlyArray<BotInboxItem>>(), m] as const;
+                }
                 const next = new Map(m);
                 if (remaining.length > 0) {
                   next.set(botId, remaining);
                 } else {
                   next.delete(botId);
                 }
-                return [batch as ReadonlyArray<BotInboxItem>, next] as const;
+                return [Option.some(batch), next] as const;
               });
-              if (taken.length === 0) return Option.none();
+              if (Option.isNone(takenOpt)) return Option.none();
+              const taken = takenOpt.value;
 
               const project = (yield* Ref.get(projectsRef)).get(bot.projectId);
               if (Predicate.isUndefined(project)) return Option.none();
@@ -1852,7 +1861,7 @@ export class Orchestrator extends Context.Service<
                 Effect.orDie,
               );
               const effectiveCwd = bot.cwd ?? project.cwd;
-              const started = yield* resolveSessionForInboxItem(bot, effectiveCwd, taken[0]!).pipe(
+              const started = yield* resolveSessionForInboxItem(bot, effectiveCwd, taken[0]).pipe(
                 Effect.flatMap((chatSession) => startSessionRun(chatSession, prompt)),
                 Effect.option,
               );
@@ -2022,7 +2031,7 @@ export class Orchestrator extends Context.Service<
           if (Predicate.isUndefined(existing)) {
             return yield* new OrchestratorError({ reason: new TaskNotFound({ taskId }) });
           }
-          if (isTerminalState(existing.state)) {
+          if (isTerminalTaskState(existing.state)) {
             return;
           }
           if (existing.owner._tag === "Bot") {
@@ -2042,10 +2051,7 @@ export class Orchestrator extends Context.Service<
           }
           yield* FiberMap.remove(fibers, taskId);
           // Fallback if the fiber was interrupted before entering `onExit`.
-          const session =
-            existing.state._tag === "Running" || existing.state._tag === "WaitingApproval"
-              ? Option.fromUndefinedOr(existing.state.sessionId)
-              : Option.none<SessionId>();
+          const session = Option.fromUndefinedOr(existing.state.sessionId);
           yield* transitionTask(taskId, makeCancelledState(existing.state.prompt, "", session));
           yield* finalizeTaskRun(
             taskId,
@@ -2076,7 +2082,7 @@ export class Orchestrator extends Context.Service<
             const tasks = yield* Ref.get(tasksRef);
             const run = tasks.get(active.value.runId);
             const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
-            if (Predicate.isNotUndefined(run) && !isTerminalState(run.state) && !isHandoff) {
+            if (Predicate.isNotUndefined(run) && !isTerminalTaskState(run.state) && !isHandoff) {
               return yield* new OrchestratorError({
                 reason: new WorkTaskBusy({
                   workTaskId: current.id,
@@ -2101,7 +2107,7 @@ export class Orchestrator extends Context.Service<
             };
           }
           const taskId = yield* delegateBotTurn(input.botId, prompt, current.id, delegatedBy);
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
             Option.some(applyDispatch(latest, input.botId, taskId, actor, now)),
           );

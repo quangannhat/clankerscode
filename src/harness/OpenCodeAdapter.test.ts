@@ -1,6 +1,7 @@
 import { Effect, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
+import type { AcpProcess } from "./AcpAdapter.ts";
 import { SessionId, type TurnRequest } from "./schema.ts";
 
 const request: TurnRequest = {
@@ -11,36 +12,42 @@ const request: TurnRequest = {
   mcpServers: [],
 };
 
+const fakeAcp = ({ onClose, ...proc }: AcpProcess & { readonly onClose?: () => void }) =>
+  Effect.acquireRelease(Effect.succeed<AcpProcess>(proc), () => Effect.sync(() => onClose?.()));
+
 describe("OpenCodeAdapter", () => {
   it("uses the configured model, streams text, and closes the process", async () => {
     const sent: Array<Record<string, unknown>> = [];
     let closed = false;
-    const adapter = makeOpenCodeAdapter(() => ({
-      lines: (async function* () {
-        yield JSON.stringify({ id: 1, result: { protocolVersion: 1 } });
-        yield JSON.stringify({
-          id: 2,
-          result: {
-            sessionId: "ses_example",
-            configOptions: [{ id: "model", category: "model", currentValue: "custom/model" }],
-          },
-        });
-        yield JSON.stringify({
-          method: "session/update",
-          params: {
-            sessionId: "ses_example",
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi" } },
-          },
-        });
-        yield JSON.stringify({ id: 3, result: { stopReason: "end_turn" } });
-      })(),
-      send: (message) => {
-        sent.push(message);
-      },
-      close: () => {
-        closed = true;
-      },
-    }));
+    const adapter = makeOpenCodeAdapter(() =>
+      fakeAcp({
+        lines: Stream.fromIterable([
+          JSON.stringify({ id: 1, result: { protocolVersion: 1 } }),
+          JSON.stringify({
+            id: 2,
+            result: {
+              sessionId: "ses_example",
+              configOptions: [{ id: "model", category: "model", currentValue: "custom/model" }],
+            },
+          }),
+          JSON.stringify({
+            method: "session/update",
+            params: {
+              sessionId: "ses_example",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Hi" },
+              },
+            },
+          }),
+          JSON.stringify({ id: 3, result: { stopReason: "end_turn" } }),
+        ]),
+        send: (message) => Effect.sync(() => void sent.push(message)),
+        onClose: () => {
+          closed = true;
+        },
+      }),
+    );
 
     const events = await Effect.runPromise(Stream.runCollect(adapter.runTurn(request)));
     expect(sent.map((message) => message.method)).toEqual([
@@ -63,40 +70,41 @@ describe("OpenCodeAdapter", () => {
       { optionId: "once", kind: "allow_once" },
       { optionId: "reject", kind: "reject_once" },
     ];
-    const adapter = makeOpenCodeAdapter(() => ({
-      lines: (async function* () {
-        yield JSON.stringify({
-          id: 1,
-          result: { agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } },
-        });
-        yield JSON.stringify({
-          id: 2,
-          result: {
-            configOptions: [
-              { id: "model", category: "model", currentValue: "custom/old" },
-              { id: "mode", category: "mode", currentValue: "build" },
-            ],
-          },
-        });
-        yield JSON.stringify({ id: 3, result: {} });
-        yield JSON.stringify({ id: 4, result: {} });
-        yield JSON.stringify({
-          id: 101,
-          method: "session/request_permission",
-          params: { toolCall: { name: "clankers_list_bots", title: "List bots" }, options },
-        });
-        yield JSON.stringify({
-          id: 102,
-          method: "session/request_permission",
-          params: { toolCall: { kind: "execute", title: "clankers_list_bots" }, options },
-        });
-        yield JSON.stringify({ id: 5, result: { stopReason: "end_turn" } });
-      })(),
-      send: (message) => {
-        sent.push(message);
-      },
-      close: () => {},
-    }));
+    const adapter = makeOpenCodeAdapter(() =>
+      fakeAcp({
+        lines: Stream.fromIterable([
+          JSON.stringify({
+            id: 1,
+            result: {
+              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+            },
+          }),
+          JSON.stringify({
+            id: 2,
+            result: {
+              configOptions: [
+                { id: "model", category: "model", currentValue: "custom/old" },
+                { id: "mode", category: "mode", currentValue: "build" },
+              ],
+            },
+          }),
+          JSON.stringify({ id: 3, result: {} }),
+          JSON.stringify({ id: 4, result: {} }),
+          JSON.stringify({
+            id: 101,
+            method: "session/request_permission",
+            params: { toolCall: { name: "clankers_list_bots", title: "List bots" }, options },
+          }),
+          JSON.stringify({
+            id: 102,
+            method: "session/request_permission",
+            params: { toolCall: { kind: "execute", title: "clankers_list_bots" }, options },
+          }),
+          JSON.stringify({ id: 5, result: { stopReason: "end_turn" } }),
+        ]),
+        send: (message) => Effect.sync(() => void sent.push(message)),
+      }),
+    );
 
     await Effect.runPromise(
       Stream.runCollect(

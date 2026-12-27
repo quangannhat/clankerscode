@@ -76,51 +76,81 @@ const decodeCounterRows = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ prefix: Schema.String, value: Schema.Finite })),
 );
 
+const JsonObjectSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const decodeJsonObject = Schema.decodeUnknownOption(JsonObjectSchema);
+const encodeJsonObject = Schema.encodeUnknownOption(JsonObjectSchema);
+
+const LegacyTaskMigrationRow = Schema.Struct({
+  id: Schema.String,
+  bot_id: Schema.NullOr(Schema.String),
+  data: Schema.String,
+  updated_at: Schema.Finite,
+});
+const decodeLegacyTaskMigrationRows = Schema.decodeUnknownEffect(
+  Schema.Array(LegacyTaskMigrationRow),
+);
+
+const TaskRewriteMigrationRow = Schema.Struct({
+  id: Schema.String,
+  bot_id: Schema.NullOr(Schema.String),
+  data: Schema.String,
+});
+const decodeTaskRewriteMigrationRows = Schema.decodeUnknownEffect(
+  Schema.Array(TaskRewriteMigrationRow),
+);
+
+const BotMigrationRow = Schema.Struct({
+  id: Schema.String,
+  data: Schema.String,
+});
+const decodeBotMigrationRows = Schema.decodeUnknownEffect(Schema.Array(BotMigrationRow));
+
 /**
  * Idempotently rewrites pre-`TaskOwner` / pre-`ApprovalOwner` task JSON rows:
  * - moves `state.assignedBotId` to top-level `owner: { _tag: "Bot", botId }`
  * - rewrites `WaitingApproval.approvals[].botId` to `owner: { _tag: "Bot", botId }`
  */
 const rewriteLegacyTaskData = (raw: string, botIdCol: string | null): string => {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Predicate.isObject(parsed) || !Predicate.isObject(parsed.state)) return raw;
-    const { assignedBotId, ...stateRest } = parsed.state;
-    let nextState: Record<string, unknown> = stateRest;
-    if (stateRest._tag === "WaitingApproval" && Array.isArray(stateRest.approvals)) {
-      const rewritten = stateRest.approvals.map((item: unknown) => {
-        if (
-          Predicate.isObject(item) &&
-          Predicate.isUndefined(item.owner) &&
-          Predicate.isString(item.botId)
-        ) {
-          const { botId, ...rest } = item;
-          return { ...rest, owner: { _tag: "Bot", botId } };
-        }
-        return item;
-      });
-      nextState = { ...stateRest, approvals: rewritten };
-    }
-    const { chatSessionId, ...parsedRest } = parsed;
-    let owner = parsed.owner;
-    if (Predicate.isUndefined(owner)) {
-      const botId = Predicate.isString(assignedBotId) ? assignedBotId : botIdCol;
-      if (Predicate.isString(botId)) {
-        owner = Predicate.isString(chatSessionId)
-          ? { _tag: "Bot", botId, chatSessionId }
-          : { _tag: "Bot", botId };
-      } else if (Predicate.isString(chatSessionId)) {
-        owner = { _tag: "OneOff", chatSessionId };
+  const parsedOpt = decodeJsonObject(raw);
+  if (Option.isNone(parsedOpt)) return raw;
+  const parsed = parsedOpt.value;
+  if (!Predicate.isObject(parsed.state)) return raw;
+  const { assignedBotId, ...stateRest } = parsed.state;
+  let nextState: Record<string, unknown> = stateRest;
+  if (stateRest._tag === "WaitingApproval" && Array.isArray(stateRest.approvals)) {
+    const rewritten = stateRest.approvals.map((item: unknown) => {
+      if (
+        Predicate.isObject(item) &&
+        Predicate.isUndefined(item.owner) &&
+        Predicate.isString(item.botId)
+      ) {
+        const { botId, ...rest } = item;
+        return { ...rest, owner: { _tag: "Bot", botId } };
       }
+      return item;
+    });
+    nextState = { ...stateRest, approvals: rewritten };
+  }
+  const { chatSessionId, ...parsedRest } = parsed;
+  let owner = parsed.owner;
+  if (Predicate.isUndefined(owner)) {
+    const botId = Predicate.isString(assignedBotId) ? assignedBotId : botIdCol;
+    if (Predicate.isString(botId)) {
+      owner = Predicate.isString(chatSessionId)
+        ? { _tag: "Bot", botId, chatSessionId }
+        : { _tag: "Bot", botId };
+    } else if (Predicate.isString(chatSessionId)) {
+      owner = { _tag: "OneOff", chatSessionId };
     }
-    return JSON.stringify({
+  }
+  return Option.getOrElse(
+    encodeJsonObject({
       ...parsedRest,
       owner,
       state: nextState,
-    });
-  } catch {
-    return raw;
-  }
+    }),
+    () => raw,
+  );
 };
 
 /**
@@ -205,12 +235,10 @@ const Migrations = SqliteMigrator.layer({
         data TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       )`;
-      const legacyRows = yield* sql<{
-        readonly id: string;
-        readonly bot_id: string | null;
-        readonly data: string;
-        readonly updated_at: number;
-      }>`SELECT id, bot_id, data, updated_at FROM tasks_legacy ORDER BY rowid ASC`;
+      const legacyRows =
+        yield* sql`SELECT id, bot_id, data, updated_at FROM tasks_legacy ORDER BY rowid ASC`.pipe(
+          Effect.flatMap(decodeLegacyTaskMigrationRows),
+        );
       for (const row of legacyRows) {
         const data = rewriteLegacyTaskData(row.data, row.bot_id);
         yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
@@ -237,11 +265,9 @@ const Migrations = SqliteMigrator.layer({
     // Idempotent rewrite for databases where 0003 ran before TaskOwner/ApprovalOwner existed.
     "0005_rewrite_legacy_tasks": Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const rows = yield* sql<{
-        readonly id: string;
-        readonly bot_id: string | null;
-        readonly data: string;
-      }>`SELECT id, bot_id, data FROM tasks ORDER BY rowid ASC`;
+      const rows = yield* sql`SELECT id, bot_id, data FROM tasks ORDER BY rowid ASC`.pipe(
+        Effect.flatMap(decodeTaskRewriteMigrationRows),
+      );
       for (const row of rows) {
         const rewritten = rewriteLegacyTaskData(row.data, row.bot_id);
         if (rewritten !== row.data) {
@@ -266,8 +292,9 @@ const Migrations = SqliteMigrator.layer({
           yield* sql`INSERT INTO roles (id, data, created_at) VALUES (${role.id}, ${json}, ${index})`;
         }),
       );
-      const bots = yield* sql<{ readonly id: string; readonly data: string }>`
-        SELECT id, data FROM bots`;
+      const bots = yield* sql`SELECT id, data FROM bots`.pipe(
+        Effect.flatMap(decodeBotMigrationRows),
+      );
       yield* Effect.forEach(bots, (bot) =>
         Effect.gen(function* () {
           const row = yield* decodeLegacyBotRow(bot.data).pipe(
