@@ -1,4 +1,4 @@
-import { Effect, Layer } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { UserActor } from "../orchestrator/schema.ts";
 import { Routines } from "../routines/Routines.ts";
@@ -13,6 +13,7 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
     const directories = yield* DirectoryBrowser;
     const jira = yield* JiraMirror;
     const routines = yield* Routines;
+    const importContext = Context.make(Orchestrator, orch).pipe(Context.add(JiraMirror, jira));
     // RPC callers are the human control plane; bots act through the MCP endpoint instead.
     const user = UserActor.make({});
     return OrchestratorRpcs.of({
@@ -51,11 +52,7 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       UnlinkJiraProject: ({ projectId, jiraProject }) => jira.unlink(projectId, jiraProject),
       SyncJira: ({ projectId }) => jira.sync(projectId),
       JiraCopyChanged: () => jira.copyChanged,
-      ImportJiraIssues: (input) =>
-        importJiraIssues(input).pipe(
-          Effect.provideService(Orchestrator, orch),
-          Effect.provideService(JiraMirror, jira),
-        ),
+      ImportJiraIssues: (input) => importJiraIssues(input).pipe(Effect.provide(importContext)),
       ListRoutines: () => routines.list(),
       ListRoutineRuns: ({ routineId }) => routines.listRuns(routineId),
       RunRoutine: ({ routineId }) => routines.runNow(routineId, "manual"),

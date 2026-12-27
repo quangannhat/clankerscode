@@ -1,4 +1,5 @@
-import { Effect, Match, Predicate, Schema, Stream } from "effect";
+import { NodeRuntime, NodeServices } from "@effect/platform-node";
+import { Effect, Layer, Match, Predicate, Schema, Stream } from "effect";
 import { GeminiAdapterLayer } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import { TurnRequest, type HarnessEvent } from "./schema.ts";
@@ -27,9 +28,10 @@ const program = Effect.gen(function* () {
     prompt: "Reply with the exact word OK and nothing else.",
     cwd: process.cwd(),
     mode: "plan",
+    mcpServers: [],
   });
   const adapter = yield* HarnessAdapter;
   yield* adapter.runTurn(request).pipe(Stream.runForEach(logEvent));
-}).pipe(Effect.provide(GeminiAdapterLayer));
+}).pipe(Effect.provide(GeminiAdapterLayer.pipe(Layer.provide(NodeServices.layer))));
 
-void Effect.runPromise(program);
+NodeRuntime.runMain(program);

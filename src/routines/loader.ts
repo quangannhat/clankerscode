@@ -1,10 +1,16 @@
-import { pathToFileURL } from "node:url";
-import { Cron, Effect, FileSystem, Path, Predicate, Result, Schema } from "effect";
+import { Clock, Cron, Effect, FileSystem, Option, Path, Predicate, Result, Schema } from "effect";
 import { NonBlankString } from "../harness/schema.ts";
 import { RoutineId, type RoutineLoadError } from "./schema.ts";
 import { lookupRoutineDefinition, type RoutineDefinition } from "./sdk.ts";
 
 export const DEFAULT_ROUTINES_DIR = "local/routines";
+
+class RoutineValidationError extends Schema.TaggedError<RoutineValidationError>()(
+  "RoutineValidationError",
+  {
+    message: Schema.String,
+  },
+) {}
 
 export interface LoadedRoutine {
   readonly id: RoutineId;
@@ -28,42 +34,47 @@ const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 const isRoutineFile = (name: string): boolean =>
   name.endsWith(".ts") && !name.endsWith(".test.ts") && !name.endsWith(".d.ts");
 
+const validationFailure = (message: string) => new RoutineValidationError({ message });
+
 const validateModule = Effect.fn("routines.validateModule")(function* (
   filePath: string,
   mod: unknown,
 ) {
   if (!Predicate.isObject(mod) || !("default" in mod)) {
-    return yield* Effect.fail("File must `export default defineRoutine({ ... })`");
+    return yield* validationFailure("File must `export default defineRoutine({ ... })`");
   }
   const def = lookupRoutineDefinition(mod.default);
   if (Predicate.isUndefined(def)) {
-    return yield* Effect.fail("Default export must be created with `defineRoutine({ ... })`");
+    return yield* validationFailure("Default export must be created with `defineRoutine({ ... })`");
   }
   const id = yield* decodeRoutineId(def.id).pipe(
-    Effect.mapError(
-      () =>
+    Effect.mapError(() =>
+      validationFailure(
         "Invalid `id`: must be a non-empty slug (letters, digits, `-`, `_`, starting with a letter or digit)",
+      ),
     ),
   );
   const name = yield* decodeNonBlank(def.name).pipe(
-    Effect.mapError(() => "Invalid `name`: must be a non-blank string"),
+    Effect.mapError(() => validationFailure("Invalid `name`: must be a non-blank string")),
   );
   const cronExpression = yield* decodeNonBlank(def.cron).pipe(
-    Effect.mapError(() => "Invalid `cron`: must be a non-blank 5-field cron expression"),
+    Effect.mapError(() =>
+      validationFailure("Invalid `cron`: must be a non-blank 5-field cron expression"),
+    ),
   );
   if (cronExpression.trim().split(/\s+/).length !== 5) {
-    return yield* Effect.fail(
+    return yield* validationFailure(
       `Invalid cron expression "${cronExpression}": expected a 5-field cron expression (minute hour day month weekday)`,
     );
   }
   const parsedCron = Cron.parse(cronExpression);
   if (Result.isFailure(parsedCron)) {
-    return yield* Effect.fail(
+    return yield* validationFailure(
       `Invalid cron expression "${cronExpression}": ${parsedCron.failure.message}`,
     );
   }
   if (!Effect.isEffect(def.run)) {
-    return yield* Effect.fail("Invalid `run`: must be an Effect");
+    return yield* validationFailure("Invalid `run`: must be an Effect");
   }
   const description =
     Predicate.isString(def.description) && def.description.trim().length > 0
@@ -117,24 +128,35 @@ export const loadRoutinesFromDir = Effect.fn("routines.loadRoutinesFromDir")(fun
 
   for (const fileName of files) {
     const filePath = path.join(resolvedDir, fileName);
+    const now = yield* Clock.currentTimeMillis;
     const mtimeMs = yield* fs.stat(filePath).pipe(
-      Effect.map((info) => (info.mtime._tag === "Some" ? info.mtime.value.getTime() : Date.now())),
-      Effect.orElseSucceed(() => Date.now()),
+      Effect.map((info) =>
+        Option.match(info.mtime, {
+          onNone: () => now,
+          onSome: (date) => date.getTime(),
+        }),
+      ),
+      Effect.orElseSucceed(() => now),
     );
-    const importUrl = `${pathToFileURL(filePath).href}?t=${mtimeMs}`;
+    const fileUrlResult = yield* path.toFileUrl(filePath).pipe(Effect.result);
+    if (Result.isFailure(fileUrlResult)) {
+      loadErrors.push({ filePath, message: fileUrlResult.failure.message });
+      continue;
+    }
+    const importUrl = `${fileUrlResult.success.href}?t=${mtimeMs}`;
     const modResult = yield* Effect.tryPromise({
       try: () => import(importUrl),
-      catch: (cause) => (Predicate.isError(cause) ? cause.message : String(cause)),
+      catch: (cause) => validationFailure(Predicate.isError(cause) ? cause.message : String(cause)),
     }).pipe(Effect.result);
 
     if (Result.isFailure(modResult)) {
-      loadErrors.push({ filePath, message: modResult.failure });
+      loadErrors.push({ filePath, message: modResult.failure.message });
       continue;
     }
 
     const validated = yield* validateModule(filePath, modResult.success).pipe(Effect.result);
     if (Result.isFailure(validated)) {
-      loadErrors.push({ filePath, message: validated.failure });
+      loadErrors.push({ filePath, message: validated.failure.message });
       continue;
     }
 

@@ -171,13 +171,29 @@ const buildClaudeOptions = (
   return options;
 };
 
+const NonNegativeFinite = Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)));
+const PositiveFinite = Schema.Finite.pipe(Schema.check(Schema.isGreaterThan(0)));
+const decodeNonNegativeFinite = Schema.decodeUnknownOption(NonNegativeFinite);
+const decodeToolResultTextBlock = Schema.decodeUnknownOption(
+  Schema.Struct({
+    type: Schema.Literal("text"),
+    text: Schema.String,
+  }),
+);
+const decodeModelUsageEntry = Schema.decodeUnknownOption(
+  Schema.Struct({
+    contextWindow: PositiveFinite,
+  }),
+);
+
 const extractToolResultText = (content: unknown): string => {
   if (Predicate.isString(content)) return content;
   if (!Array.isArray(content)) return "";
   const parts: Array<string> = [];
   for (const item of content) {
-    if (Predicate.isObject(item) && item.type === "text" && Predicate.isString(item.text)) {
-      parts.push(item.text);
+    const block = decodeToolResultTextBlock(item);
+    if (Option.isSome(block)) {
+      parts.push(block.value.text);
     }
   }
   return parts.join("\n");
@@ -187,8 +203,7 @@ const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000;
 
 const extractClaudeUsedTokens = (usage: unknown): number | undefined => {
   if (!Predicate.isObject(usage)) return undefined;
-  const num = (v: unknown): number =>
-    Predicate.isNumber(v) && Number.isFinite(v) && v >= 0 ? v : 0;
+  const num = (v: unknown): number => Option.getOrElse(decodeNonNegativeFinite(v), () => 0);
   const input =
     num(usage.input_tokens) +
     num(usage.cache_creation_input_tokens) +
@@ -201,13 +216,9 @@ const extractClaudeUsedTokens = (usage: unknown): number | undefined => {
 const extractClaudeContextWindow = (modelUsage: unknown): number => {
   if (Predicate.isObject(modelUsage)) {
     for (const entry of Object.values(modelUsage)) {
-      if (
-        Predicate.isObject(entry) &&
-        Predicate.isNumber(entry.contextWindow) &&
-        Number.isFinite(entry.contextWindow) &&
-        entry.contextWindow > 0
-      ) {
-        return entry.contextWindow;
+      const parsed = decodeModelUsageEntry(entry);
+      if (Option.isSome(parsed)) {
+        return parsed.value.contextWindow;
       }
     }
   }
@@ -384,7 +395,7 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
           }),
           (q) =>
             Deferred.succeed(turnClosed, undefined).pipe(
-              Effect.andThen(Effect.promise(() => q.interrupt().catch(() => undefined))),
+              Effect.andThen(Effect.tryPromise(() => q.interrupt()).pipe(Effect.ignore)),
               Effect.andThen(Effect.sync(() => q.close())),
             ),
         );

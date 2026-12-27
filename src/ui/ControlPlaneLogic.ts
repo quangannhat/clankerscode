@@ -1,4 +1,4 @@
-import { Effect, Layer, Match, Option, Predicate, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Match, Option, Predicate, Schema, Stream } from "effect";
 import { Command, Component, Head, Subscription, UiSchema } from "effect/ui";
 import {
   ApprovalDecision,
@@ -439,19 +439,24 @@ export const linkedJiraProjects = (
 ): ReadonlyArray<JiraProjectKey> =>
   panel.links._tag === "Loaded" ? panel.links.overview.links.map((l) => l.jiraProject) : [];
 
+type StartingJiraProject =
+  | { readonly _tag: "Waiting" }
+  | { readonly _tag: "None" }
+  | { readonly _tag: "Picked"; readonly project: JiraProjectKey };
+
 /**
  * The synced Jira project a fresh dialog starts in: the one you used last if
- * it's synced here, else the first. Null when nothing is synced; undefined
- * while the links load.
+ * it's synced here, else the first.
  */
 const startingJiraProject = (
   panel: typeof JiraImportOpen.Type,
   remembered: JiraFilter | null,
-): JiraProjectKey | null | undefined => {
-  if (panel.links._tag === "Loading") return undefined;
+): StartingJiraProject => {
+  if (panel.links._tag === "Loading") return { _tag: "Waiting" };
   const linked = linkedJiraProjects(panel);
   const last = remembered?.project ?? null;
-  return Predicate.isNotNull(last) && linked.includes(last) ? last : (linked[0] ?? null);
+  const project = Predicate.isNotNull(last) && linked.includes(last) ? last : (linked[0] ?? null);
+  return Predicate.isNull(project) ? { _tag: "None" } : { _tag: "Picked", project };
 };
 
 /** The dialog moved to `project`: statuses picked elsewhere don't apply here. */
@@ -485,15 +490,24 @@ export const freshJiraKeys = (
 const settleJiraProject = (panel: typeof JiraImportOpen.Type, remembered: JiraFilter | null) => {
   const linked = linkedJiraProjects(panel);
   if (panel.results._tag === "Idle") {
-    const project = startingJiraProject(panel, remembered);
-    if (Predicate.isUndefined(project)) return { next: panel, search: false };
-    const shown = showJiraProject(panel, project);
-    // Back in the project you used last: so are the statuses you picked there.
-    const next =
-      Predicate.isNotNull(remembered) && project === remembered.project
-        ? JiraImportOpen.make({ ...shown, filter: { ...shown.filter, status: remembered.status } })
-        : shown;
-    return { next, search: Predicate.isNotNull(project) };
+    return Match.value(startingJiraProject(panel, remembered)).pipe(
+      Match.tagsExhaustive({
+        Waiting: () => ({ next: panel, search: false }),
+        None: () => ({ next: showJiraProject(panel, null), search: false }),
+        Picked: ({ project }) => {
+          const shown = showJiraProject(panel, project);
+          // Back in the project you used last: so are the statuses you picked there.
+          const next =
+            Predicate.isNotNull(remembered) && project === remembered.project
+              ? JiraImportOpen.make({
+                  ...shown,
+                  filter: { ...shown.filter, status: remembered.status },
+                })
+              : shown;
+          return { next, search: true };
+        },
+      }),
+    );
   }
   const shown = panel.filter.project;
   if (panel.links._tag !== "Loaded" || (Predicate.isNotNull(shown) && linked.includes(shown))) {
@@ -1551,30 +1565,31 @@ export class SetRoutinePaused extends Command.Service<SetRoutinePaused>()(
   );
 }
 
+export class ClipboardError extends Schema.TaggedError<ClipboardError>()("ClipboardError", {
+  message: Schema.String,
+}) {}
+
+/** Host-provided clipboard seam (browser provides `navigator.clipboard`, tests/TUI provide their own). */
+export class Clipboard extends Context.Service<
+  Clipboard,
+  { readonly writeText: (text: string) => Effect.Effect<void, ClipboardError> }
+>()("clankerscode/ui/Clipboard") {}
+
 export class CopyRoutineOutput extends Command.Service<CopyRoutineOutput>()(
   "clankerscode/ui/CopyRoutineOutput",
   { args: { runId: RoutineRunId, text: Schema.String }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.succeed(({ runId, text }) =>
-      Effect.tryPromise({
-        try: async () => {
-          const clipboard = globalThis.navigator?.clipboard;
-          if (Predicate.isUndefined(clipboard)) {
-            throw new Error("Clipboard API unavailable in this browser context");
-          }
-          await clipboard.writeText(text);
-        },
-        catch: (cause) => ({
-          message: Predicate.isError(cause) ? cause.message : String(cause),
-        }),
-      }).pipe(
-        Effect.match({
-          onSuccess: () => ControlPlaneMessage.RoutineOutputCopied({ runId }),
-          onFailure: (err) => ControlPlaneMessage.CommandFailed({ message: err.message }),
-        }),
-      ),
-    ),
+    Effect.gen(function* () {
+      const clipboard = yield* Clipboard;
+      return ({ runId, text }) =>
+        clipboard.writeText(text).pipe(
+          Effect.match({
+            onSuccess: () => ControlPlaneMessage.RoutineOutputCopied({ runId }),
+            onFailure: (err) => ControlPlaneMessage.CommandFailed({ message: err.message }),
+          }),
+        );
+    }),
   );
 }
 
@@ -1853,40 +1868,43 @@ export const ControlPlaneLogic = Component.define({
     },
     OpenedTask: ($, { taskId }) => {
       const task = $.model.tasks.find((t) => t.id === taskId);
-      if (Predicate.isNotUndefined(task)) {
-        if (task.owner._tag === "Bot") {
-          const ownerBotId = task.owner.botId;
-          const bot = $.model.bots.find((b) => b.id === ownerBotId);
-          if (Predicate.isNotUndefined(bot)) {
-            return $.evolve({
-              ...switchProject($.model, bot.projectId),
-              sidebarTab: "sessions",
-              drawer: closedDrawer(),
-              selection: SelectionBot.make({ botId: bot.id }),
-              error: null,
-            });
-          }
-        } else {
-          const ownerSessionId = task.owner.chatSessionId;
-          const oneOff = $.model.chatSessions.find(
-            (s) => s.id === ownerSessionId && !s.archived && s.owner._tag === "OneOff",
-          );
-          if (Predicate.isNotUndefined(oneOff)) {
-            return $.evolve({
-              ...switchProject($.model, oneOff.projectId),
-              sidebarTab: "sessions",
-              drawer: closedDrawer(),
-              selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
-              error: null,
-            });
-          }
-        }
-      }
-      return $.evolve({
-        sidebarTab: "sessions",
-        drawer: closedDrawer(),
-        error: null,
-      });
+      const fallback = () =>
+        $.evolve({
+          sidebarTab: "sessions",
+          drawer: closedDrawer(),
+          error: null,
+        });
+      if (Predicate.isUndefined(task)) return fallback();
+      return Match.value(task.owner).pipe(
+        Match.tagsExhaustive({
+          Bot: ({ botId }) => {
+            const bot = $.model.bots.find((b) => b.id === botId);
+            return Predicate.isNotUndefined(bot)
+              ? $.evolve({
+                  ...switchProject($.model, bot.projectId),
+                  sidebarTab: "sessions",
+                  drawer: closedDrawer(),
+                  selection: SelectionBot.make({ botId: bot.id }),
+                  error: null,
+                })
+              : fallback();
+          },
+          OneOff: ({ chatSessionId }) => {
+            const oneOff = $.model.chatSessions.find(
+              (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
+            );
+            return Predicate.isNotUndefined(oneOff)
+              ? $.evolve({
+                  ...switchProject($.model, oneOff.projectId),
+                  sidebarTab: "sessions",
+                  drawer: closedDrawer(),
+                  selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
+                  error: null,
+                })
+              : fallback();
+          },
+        }),
+      );
     },
     OpenedWorkTask: ($, { workTaskId }) => {
       const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
@@ -2482,7 +2500,15 @@ export const ControlPlaneLogic = Component.define({
     BotRemoved: ($, { botId }) => {
       const sessionIds = new Set(
         $.model.chatSessions
-          .filter((cs) => cs.owner._tag !== "OneOff" && cs.owner.botId === botId)
+          .filter((cs) =>
+            Match.value(cs.owner).pipe(
+              Match.tagsExhaustive({
+                OneOff: () => false,
+                Bot: (owner) => owner.botId === botId,
+                WorkTask: (owner) => owner.botId === botId,
+              }),
+            ),
+          )
           .map((cs) => cs.id),
       );
       return $.evolve({
@@ -2970,7 +2996,7 @@ export const ControlPlaneLogic = Component.define({
       }),
     ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
     SubmittedPrompt: ($) => {
-      const promptOpt = Schema.decodeUnknownOption(NonBlankString)($.model.prompt.trim());
+      const promptOpt = decodeNonBlankOption($.model.prompt.trim());
       if (Option.isNone(promptOpt)) {
         return $.model;
       }
@@ -2993,14 +3019,21 @@ export const ControlPlaneLogic = Component.define({
       $.run(ResolveApproval.make({ approvalId, decision })),
     LoadedSnapshot: ($, { projects, roles, bots, chatSessions, workTasks, tasks }) => {
       // Keep the current project if it still exists, else follow the selected bot/session, else the first.
-      const sel = $.model.selection;
-      const selectedBot = sel._tag === "Bot" ? bots.find((b) => b.id === sel.botId) : undefined;
-      const selectedSession =
-        sel._tag === "ChatSession"
-          ? chatSessions.find(
-              (s) => s.id === sel.chatSessionId && !s.archived && s.owner._tag === "OneOff",
-            )
-          : undefined;
+      const { selectedBot, selectedSession } = Match.value($.model.selection).pipe(
+        Match.tagsExhaustive({
+          None: () => ({ selectedBot: undefined, selectedSession: undefined }),
+          Bot: ({ botId }) => ({
+            selectedBot: bots.find((b) => b.id === botId),
+            selectedSession: undefined,
+          }),
+          ChatSession: ({ chatSessionId }) => ({
+            selectedBot: undefined,
+            selectedSession: chatSessions.find(
+              (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
+            ),
+          }),
+        }),
+      );
       const projectId =
         projects.find((p) => p.id === $.model.selectedProjectId)?.id ??
         selectedBot?.projectId ??

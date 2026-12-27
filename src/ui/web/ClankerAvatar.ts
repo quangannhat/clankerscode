@@ -1,3 +1,4 @@
+import { Match } from "effect";
 import { absurd } from "effect/Function";
 import type { Html } from "effect/ui/html";
 import { NO_GEAR } from "../../orchestrator/roles.ts";
@@ -525,27 +526,31 @@ const renderHat = <M>(h: Html.H<M>, hat: RoleGear["hat"]) => {
 };
 
 /** Face accessories that sit over the eyes. */
-const renderFaceGear = <M>(h: Html.H<M>, face: RoleGear["face"]) => {
-  if (face === "none") return false;
-  // A judgmental monocle on a little gold chain.
-  return h.g.class("clanker-gear clanker-gear-monocle").children(
-    h.circle.attrs({
-      cx: "41",
-      cy: "34",
-      r: "7.5",
-      fill: "#bfe3ff",
-      "fill-opacity": "0.25",
-      stroke: "#ffd166",
-      "stroke-width": "2.2",
-    }),
-    h.path.attrs({
-      d: "M47 39 q3 8 -2 15",
-      stroke: "#ffd166",
-      "stroke-width": "1.2",
-      fill: "none",
-    }),
+const renderFaceGear = <M>(h: Html.H<M>, face: RoleGear["face"]) =>
+  Match.value(face).pipe(
+    Match.when("none", (): false => false),
+    Match.when("monocle", () =>
+      // A judgmental monocle on a little gold chain.
+      h.g.class("clanker-gear clanker-gear-monocle").children(
+        h.circle.attrs({
+          cx: "41",
+          cy: "34",
+          r: "7.5",
+          fill: "#bfe3ff",
+          "fill-opacity": "0.25",
+          stroke: "#ffd166",
+          "stroke-width": "2.2",
+        }),
+        h.path.attrs({
+          d: "M47 39 q3 8 -2 15",
+          stroke: "#ffd166",
+          "stroke-width": "1.2",
+          fill: "none",
+        }),
+      ),
+    ),
+    Match.exhaustive,
   );
-};
 
 const renderProp = <M>(h: Html.H<M>, prop: RoleGear["prop"]) => {
   switch (prop) {
@@ -676,28 +681,32 @@ const renderProp = <M>(h: Html.H<M>, prop: RoleGear["prop"]) => {
 };
 
 /** The tester's bug net, swung over the shoulder behind the head. */
-const renderBackGear = <M>(h: Html.H<M>, back: RoleGear["back"]) => {
-  if (back === "none") return false;
-  return h.g.class("clanker-gear clanker-gear-net").children(
-    h.path.attrs({
-      d: "M10 50 L4 12",
-      stroke: "#8b5a2b",
-      "stroke-width": "2.5",
-      "stroke-linecap": "round",
-    }),
-    h.ellipse.attrs({
-      cx: "6",
-      cy: "9",
-      rx: "6",
-      ry: "4.5",
-      fill: "#e8ecf4",
-      "fill-opacity": "0.25",
-      stroke: METAL,
-      "stroke-width": "1.6",
-    }),
-    h.path.attrs({ d: "M2 9 h8 M6 5 v8", stroke: METAL, "stroke-width": "0.8" }),
+const renderBackGear = <M>(h: Html.H<M>, back: RoleGear["back"]) =>
+  Match.value(back).pipe(
+    Match.when("none", (): false => false),
+    Match.when("net", () =>
+      h.g.class("clanker-gear clanker-gear-net").children(
+        h.path.attrs({
+          d: "M10 50 L4 12",
+          stroke: "#8b5a2b",
+          "stroke-width": "2.5",
+          "stroke-linecap": "round",
+        }),
+        h.ellipse.attrs({
+          cx: "6",
+          cy: "9",
+          rx: "6",
+          ry: "4.5",
+          fill: "#e8ecf4",
+          "fill-opacity": "0.25",
+          stroke: METAL,
+          "stroke-width": "1.6",
+        }),
+        h.path.attrs({ d: "M2 9 h8 M6 5 v8", stroke: METAL, "stroke-width": "0.8" }),
+      ),
+    ),
+    Match.exhaustive,
   );
-};
 
 /** Steam when working, a sweat drop when waiting, smoke when broken. */
 const renderMoodFx = <M>(h: Html.H<M>, mood: ClankerMood) => {

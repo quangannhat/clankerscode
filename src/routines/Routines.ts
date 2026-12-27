@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   Cause,
   Clock,
+  Config,
   Context,
   Cron,
   Effect,
@@ -34,6 +35,7 @@ import {
   RoutineRunFailed,
   RoutineRunId,
   RoutineRunRunning,
+  type RoutineRunState,
   RoutinesChangedEvent,
   RoutineSummary,
   type RoutineTrigger,
@@ -70,6 +72,10 @@ const decodeRoutineReturn = Schema.decodeUnknownEffect(
   Schema.Union([Schema.String, RoutineOutputSchema]),
 );
 
+class RoutineOutputError extends Schema.TaggedError<RoutineOutputError>()("RoutineOutputError", {
+  message: Schema.String,
+}) {}
+
 const collectStream = <E>(stream: Stream.Stream<Uint8Array, E>) =>
   stream.pipe(Stream.decodeText(), Stream.mkString);
 
@@ -80,6 +86,7 @@ const makeRoutineShell = (spawner: ChildProcessSpawner.ChildProcessSpawner["Serv
         const spawnOptions: {
           stdin: "ignore";
           forceKillAfter: "3 seconds";
+          extendEnv?: boolean;
           cwd?: string;
           env?: Record<string, string | undefined>;
         } = {
@@ -90,7 +97,8 @@ const makeRoutineShell = (spawner: ChildProcessSpawner.ChildProcessSpawner["Serv
           spawnOptions.cwd = options.cwd;
         }
         if (Predicate.isNotUndefined(options?.env)) {
-          spawnOptions.env = { ...process.env, ...options.env };
+          spawnOptions.extendEnv = true;
+          spawnOptions.env = options.env;
         }
         const [stdout, stderr, exitCode] = yield* Effect.scoped(
           Effect.gen(function* () {
@@ -260,26 +268,37 @@ export class Routines extends Context.Service<
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
 
-        const routinesDir =
-          options?.routinesDir ?? process.env.ROUTINES_DIR ?? DEFAULT_ROUTINES_DIR;
+        const configuredRoutinesDir = yield* Config.String("ROUTINES_DIR").pipe(
+          Config.withDefault(DEFAULT_ROUTINES_DIR),
+          Effect.orElseSucceed(() => DEFAULT_ROUTINES_DIR),
+        );
+        const routinesDir = options?.routinesDir ?? configuredRoutinesDir;
         const enableScheduler = options?.enableScheduler ?? true;
         const defaultCwd = process.cwd();
 
         const shellService = makeRoutineShell(spawner);
         const llmService = makeRoutineLlm(adapter, defaultCwd);
 
+        const loaderContext = Context.make(FileSystem.FileSystem, fs).pipe(
+          Context.add(Path.Path, path),
+        );
+        const routineRunContext = loaderContext.pipe(
+          Context.add(RoutineShell, shellService),
+          Context.add(RoutineLlm, llmService),
+        );
+
         const runningIds = yield* Ref.make<ReadonlySet<RoutineId>>(new Set());
         const lastFiredMinute = yield* Ref.make<ReadonlyMap<RoutineId, number>>(new Map());
-        const changesPubSub = yield* PubSub.unbounded<RoutinesChangedEvent>();
+        const changesPubSub = yield* Effect.acquireRelease(
+          PubSub.unbounded<RoutinesChangedEvent>(),
+          PubSub.shutdown,
+        );
 
         const notifyChanged = PubSub.publish(changesPubSub, RoutinesChangedEvent.make({})).pipe(
           Effect.asVoid,
         );
 
-        const loadRoutines = loadRoutinesFromDir(routinesDir).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-        );
+        const loadRoutines = loadRoutinesFromDir(routinesDir).pipe(Effect.provide(loaderContext));
 
         const readPausedMap = Effect.gen(function* () {
           const rows = yield* sql`SELECT routine_id, paused FROM routine_state`;
@@ -396,16 +415,14 @@ export class Routines extends Context.Service<
                 decodeRoutineReturn(raw).pipe(
                   Effect.mapError(
                     () =>
-                      new Error(
-                        "Routine must return a string or `{ output: string, rawInput?: string }`",
-                      ),
+                      new RoutineOutputError({
+                        message:
+                          "Routine must return a string or `{ output: string, rawInput?: string }`",
+                      }),
                   ),
                 ),
               ),
-              Effect.provideService(RoutineShell, shellService),
-              Effect.provideService(RoutineLlm, llmService),
-              Effect.provideService(FileSystem.FileSystem, fs),
-              Effect.provideService(Path.Path, path),
+              Effect.provide(routineRunContext),
               Effect.exit,
             );
 
@@ -448,15 +465,21 @@ export class Routines extends Context.Service<
             yield* saveRun(finalRecord);
             yield* notifyChanged;
 
-            if (finalRecord.state._tag === "Failed") {
-              return yield* new RoutineError({
-                reason: RoutineExecutionFailed.make({
-                  routineId: routine.id,
-                  message: finalRecord.state.error,
-                }),
-              });
-            }
-            return finalRecord;
+            return yield* Match.type<RoutineRunState>().pipe(
+              Match.tagsExhaustive({
+                Failed: (state) =>
+                  Effect.fail(
+                    new RoutineError({
+                      reason: RoutineExecutionFailed.make({
+                        routineId: routine.id,
+                        message: state.error,
+                      }),
+                    }),
+                  ),
+                Done: () => Effect.succeed(finalRecord),
+                Running: () => Effect.succeed(finalRecord),
+              }),
+            )(finalRecord.state);
           }).pipe(
             Effect.ensuring(
               Ref.update(runningIds, (set) => {
@@ -535,20 +558,27 @@ export class Routines extends Context.Service<
           const now = yield* Clock.currentTimeMillis;
           for (const row of decoded) {
             const run = row.data;
-            if (run.state._tag === "Running" && run.trigger !== "cli") {
-              yield* saveRun(
-                RoutineRun.make({
-                  id: run.id,
-                  routineId: run.routineId,
-                  trigger: run.trigger,
-                  state: RoutineRunFailed.make({
-                    startedAt: run.state.startedAt,
-                    finishedAt: now,
-                    error: "Interrupted by server restart",
-                  }),
-                }),
-              );
-            }
+            yield* Match.type<RoutineRunState>().pipe(
+              Match.tagsExhaustive({
+                Running: (state) =>
+                  run.trigger !== "cli"
+                    ? saveRun(
+                        RoutineRun.make({
+                          id: run.id,
+                          routineId: run.routineId,
+                          trigger: run.trigger,
+                          state: RoutineRunFailed.make({
+                            startedAt: state.startedAt,
+                            finishedAt: now,
+                            error: "Interrupted by server restart",
+                          }),
+                        }),
+                      )
+                    : Effect.void,
+                Done: () => Effect.void,
+                Failed: () => Effect.void,
+              }),
+            )(run.state);
           }
         }).pipe(Effect.orDie);
 

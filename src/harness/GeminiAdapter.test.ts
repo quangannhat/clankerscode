@@ -1,5 +1,7 @@
+import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
-import { Effect, Exit, Predicate, Schema, Stream } from "effect";
+import { Effect, Exit, Predicate, Schema, Stream, type Scope } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import {
   makeGeminiAdapterLayer,
   spawnAcpCommand,
@@ -28,29 +30,32 @@ const makeFakeAcp = (
     throwAfter?: number;
     errorToThrow?: unknown;
   },
-): AcpProcess => ({
-  lines: {
-    async *[Symbol.asyncIterator]() {
-      let count = 0;
-      for (const line of lines) {
-        if (Predicate.isNotUndefined(options?.throwAfter) && count >= options.throwAfter) {
-          throw options.errorToThrow ?? new Error("acp stdout error");
-        }
-        count += 1;
-        yield line;
-      }
-      if (Predicate.isNotUndefined(options?.throwAfter) && count >= options.throwAfter) {
-        throw options.errorToThrow ?? new Error("acp stdout error");
-      }
-    },
-  },
-  send: (msg) => {
-    options?.onSend?.(msg);
-  },
-  close: () => {
-    options?.onClose?.();
-  },
-});
+): Effect.Effect<AcpProcess, never, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.succeed<AcpProcess>({
+      lines: Stream.fromIterable(lines).pipe(
+        Stream.zipWithIndex,
+        Stream.mapEffect(([line, index]) =>
+          Predicate.isNotUndefined(options?.throwAfter) && index >= options.throwAfter
+            ? Effect.fail(options.errorToThrow ?? new Error("acp stdout error"))
+            : Effect.succeed(line),
+        ),
+        Stream.concat(
+          Predicate.isNotUndefined(options?.throwAfter) && options.throwAfter >= lines.length
+            ? Stream.fail(options.errorToThrow ?? new Error("acp stdout error"))
+            : Stream.empty,
+        ),
+      ),
+      send: (msg) =>
+        Effect.sync(() => {
+          options?.onSend?.(msg);
+        }),
+    }),
+    () =>
+      Effect.sync(() => {
+        options?.onClose?.();
+      }),
+  );
 
 const runWithAdapter = <A, E>(spawnFn: AcpSpawnFn, effect: Effect.Effect<A, E, HarnessAdapter>) =>
   Effect.runPromise(effect.pipe(Effect.provide(makeGeminiAdapterLayer(spawnFn))));
@@ -454,14 +459,22 @@ describe("GeminiAdapter", () => {
   });
 
   it("maps ChildProcess spawn error to StartupFailed and drains >1MB stderr without deadlock", async () => {
-    const missingExit = await runWithAdapter(
-      (cwd) => spawnAcpCommand("definitely-nonexistent-acp-binary-xyz", [], cwd),
+    const missingExit = await Effect.runPromise(
       Effect.gen(function* () {
-        const adapter = yield* HarnessAdapter;
-        return yield* Effect.exit(
-          Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() })),
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        return yield* Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          return yield* Effect.exit(
+            Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() })),
+          );
+        }).pipe(
+          Effect.provide(
+            makeGeminiAdapterLayer((cwd) =>
+              spawnAcpCommand(spawner, "definitely-nonexistent-acp-binary-xyz", [], cwd),
+            ),
+          ),
         );
-      }),
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     expect(Exit.isFailure(missingExit)).toBe(true);
@@ -489,16 +502,37 @@ describe("GeminiAdapter", () => {
       });
     `;
 
-    let procRef: AcpProcess | undefined;
-    const events = await runWithAdapter(
-      (cwd) => {
-        procRef = spawnAcpCommand("bun", ["-e", script], cwd);
-        return procRef;
-      },
+    const { events, stderr } = await Effect.runPromise(
       Effect.gen(function* () {
-        const adapter = yield* HarnessAdapter;
-        return yield* Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() }));
-      }),
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let lastStderr = "";
+        const resultEvents = yield* Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          return yield* Stream.runCollect(adapter.runTurn({ ...baseRequest, cwd: process.cwd() }));
+        }).pipe(
+          Effect.provide(
+            makeGeminiAdapterLayer((cwd) =>
+              spawnAcpCommand(spawner, "bun", ["-e", script], cwd).pipe(
+                Effect.tap((proc) =>
+                  Effect.addFinalizer(() =>
+                    Predicate.isNotUndefined(proc.getStderr)
+                      ? proc.getStderr.pipe(
+                          Effect.tap((s) =>
+                            Effect.sync(() => {
+                              lastStderr = s;
+                            }),
+                          ),
+                          Effect.asVoid,
+                        )
+                      : Effect.void,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        return { events: resultEvents, stderr: lastStderr };
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     const realSessionId = Schema.decodeUnknownSync(SessionId)("real-sess");
@@ -506,7 +540,7 @@ describe("GeminiAdapter", () => {
       SessionReady.make({ sessionId: realSessionId }),
       TurnCompleted.make({ sessionId: realSessionId }),
     ]);
-    expect((procRef?.getStderr?.() ?? "").length).toBeLessThanOrEqual(8192);
+    expect(stderr.length).toBeLessThanOrEqual(8192);
   });
 
   it("rejects non-Gemini target with InvalidConfig without spawning", async () => {

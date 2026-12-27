@@ -1,3 +1,4 @@
+import { NodeRuntime } from "@effect/platform-node";
 import { Effect, Match, Predicate, Schema, Stream } from "effect";
 import { ClaudeAdapterLayer } from "./ClaudeAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
@@ -27,9 +28,10 @@ const program = Effect.gen(function* () {
     prompt: "Reply with the exact word OK and nothing else.",
     cwd: process.cwd(),
     mode: "plan",
+    mcpServers: [],
   });
   const adapter = yield* HarnessAdapter;
   yield* adapter.runTurn(request).pipe(Stream.runForEach(logEvent));
 }).pipe(Effect.provide(ClaudeAdapterLayer));
 
-void Effect.runPromise(program);
+NodeRuntime.runMain(program);

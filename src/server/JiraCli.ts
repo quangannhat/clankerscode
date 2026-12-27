@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Option, Predicate, Schema, Stream, SynchronizedRef } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { NonBlankString } from "../harness/schema.ts";
 import {
@@ -207,17 +207,16 @@ export class JiraCli extends Context.Service<
         new JiraUnavailable({ message: `acli returned ${what} we couldn't read` });
 
       // The site only changes on re-login, so ask once it is known; keep asking until then.
-      const siteRef = yield* Ref.make(Option.none<string>());
-      const site = Effect.gen(function* () {
-        const known = yield* Ref.get(siteRef);
-        if (Option.isSome(known)) return known;
-        const found = yield* acli(["jira", "auth", "status"]).pipe(
-          Effect.map(parseSite),
-          Effect.orElseSucceed(() => Option.none<string>()),
-        );
-        yield* Ref.set(siteRef, found);
-        return found;
-      });
+      const siteRef = yield* SynchronizedRef.make(Option.none<string>());
+      const site = SynchronizedRef.modifyEffect(siteRef, (known) =>
+        Option.isSome(known)
+          ? Effect.succeed([known, known] as const)
+          : acli(["jira", "auth", "status"]).pipe(
+              Effect.map(parseSite),
+              Effect.orElseSucceed(() => Option.none<string>()),
+              Effect.map((found) => [found, found] as const),
+            ),
+      );
 
       return JiraCli.of({
         search: Effect.fn("JiraCli.search")(function* (jql: string) {

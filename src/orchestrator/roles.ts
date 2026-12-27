@@ -1,3 +1,4 @@
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -79,7 +80,12 @@ export const sharedRoleOf = (
   bot: { readonly role: BotRole },
   roles: ReadonlyMap<RoleId, Role>,
 ): Option.Option<Role> =>
-  bot.role._tag === "Shared" ? Option.fromUndefinedOr(roles.get(bot.role.roleId)) : Option.none();
+  Match.value(bot.role).pipe(
+    Match.tagsExhaustive({
+      Shared: ({ roleId }) => Option.fromUndefinedOr(roles.get(roleId)),
+      Own: () => Option.none(),
+    }),
+  );
 
 export const settingsOfRole = (role: Role | typeof BotOwnRole.Type): BotSettings => ({
   mode: role.mode,
@@ -92,9 +98,12 @@ export const botSettings = (
   bot: BotConfig,
   roles: ReadonlyMap<RoleId, Role>,
 ): Option.Option<BotSettings> =>
-  bot.role._tag === "Own"
-    ? Option.some(settingsOfRole(bot.role))
-    : Option.map(sharedRoleOf(bot, roles), settingsOfRole);
+  Match.value(bot.role).pipe(
+    Match.tagsExhaustive({
+      Own: (own) => Option.some(settingsOfRole(own)),
+      Shared: ({ roleId }) => Option.map(Option.fromUndefinedOr(roles.get(roleId)), settingsOfRole),
+    }),
+  );
 
 /** What a bot wears: its shared role's gear; a bot with its own settings wears none. */
 export const botGear = (bot: BotConfig, roles: ReadonlyMap<RoleId, Role>): RoleGear =>

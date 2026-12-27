@@ -1,13 +1,20 @@
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
-import { Console, Effect, Path, Predicate } from "effect";
+import { Config, Console, Effect, Path, Predicate, Schema, Stream } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { DEFAULT_ROUTINES_DIR, loadRoutinesFromDir, type LoadedRoutine } from "./loader.ts";
 
 export const CRONTAB_BEGIN = "# BEGIN clankerscode routines";
 export const CRONTAB_END = "# END clankerscode routines";
 
+class CrontabInstallError extends Schema.TaggedError<CrontabInstallError>()("CrontabInstallError", {
+  message: Schema.String,
+}) {}
+
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+const collectStream = <E>(stream: Stream.Stream<Uint8Array, E>) =>
+  stream.pipe(Stream.decodeText(), Stream.mkString);
 
 /** Render the managed crontab block for all loaded routines. */
 export const renderCrontabBlock = (
@@ -48,8 +55,11 @@ export const mergeCrontab = (existing: string, block: string): string => {
 
 const program = Effect.gen(function* () {
   const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const repoDir = process.cwd();
-  const routinesDir = process.env.ROUTINES_DIR ?? path.join(repoDir, DEFAULT_ROUTINES_DIR);
+  const routinesDir = yield* Config.String("ROUTINES_DIR").pipe(
+    Config.withDefault(path.join(repoDir, DEFAULT_ROUTINES_DIR)),
+  );
   const install = process.argv.includes("--install");
 
   const loaded = yield* loadRoutinesFromDir(routinesDir);
@@ -57,8 +67,9 @@ const program = Effect.gen(function* () {
     for (const err of loaded.loadErrors) {
       yield* Console.error(`Error loading ${err.filePath}: ${err.message}`);
     }
-    process.exitCode = 1;
-    return;
+    return yield* new CrontabInstallError({
+      message: `Failed to load ${loaded.loadErrors.length} routine(s)`,
+    });
   }
 
   if (loaded.routines.length === 0) {
@@ -78,17 +89,41 @@ const program = Effect.gen(function* () {
     return;
   }
 
-  const read = yield* Effect.sync(() => spawnSync("crontab", ["-l"], { encoding: "utf8" }));
   // `crontab -l` exits 1 when the user has no crontab yet; treat that as empty.
-  const existing = read.status === 0 ? (read.stdout ?? "") : "";
+  const existing = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const handle = yield* spawner.spawn(
+        ChildProcess.make("crontab", ["-l"], { stdin: "ignore" }),
+      );
+      const [stdout, exitCode] = yield* Effect.all(
+        [collectStream(handle.stdout), handle.exitCode],
+        { concurrency: "unbounded" },
+      );
+      return exitCode === 0 ? stdout : "";
+    }),
+  ).pipe(Effect.orElseSucceed(() => ""));
+
   const merged = mergeCrontab(existing, block);
-  const write = yield* Effect.sync(() =>
-    spawnSync("crontab", ["-"], { input: merged, encoding: "utf8" }),
+  const [stderr, writeExitCode] = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const handle = yield* spawner.spawn(ChildProcess.make("crontab", ["-"], { stdin: "pipe" }));
+      const [, errOut, code] = yield* Effect.all(
+        [
+          Stream.make(new TextEncoder().encode(merged)).pipe(Stream.run(handle.stdin)),
+          collectStream(handle.stderr),
+          handle.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+      return [errOut, code] as const;
+    }),
   );
-  if (write.status !== 0) {
-    yield* Console.error(`Failed to install crontab: ${(write.stderr ?? "").trim()}`);
-    process.exitCode = 1;
-    return;
+  if (writeExitCode !== 0) {
+    const detail = stderr.trim();
+    yield* Console.error(`Failed to install crontab: ${detail}`);
+    return yield* new CrontabInstallError({
+      message: `Failed to install crontab: ${detail}`,
+    });
   }
   yield* Console.log(`Installed ${loaded.routines.length} routine(s) into user crontab.`);
 }).pipe(Effect.provide(NodeServices.layer));
