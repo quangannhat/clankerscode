@@ -1,0 +1,225 @@
+@derive(Copy, Eq)
+pub enum WorkTaskStatus { Todo, InProgress, InReview, Blocked, Done }
+
+@derive(Eq)
+pub struct RunId { pub value: str }
+
+pub struct BotId { pub value: str }
+
+pub enum WorkTaskActor { User, Bot(BotId), System }
+
+@derive(Copy)
+pub enum TaskProvider { Jira, Linear, Github }
+
+pub struct ExternalTask {
+    pub provider: TaskProvider
+    pub key: str
+    pub url: Option<str>
+    pub synced_at: Option<f64>
+}
+
+pub enum TaskSource { Local, External(ExternalTask) }
+
+pub struct StatusChange {
+    pub at: f64
+    pub actor: WorkTaskActor
+    pub from_status: WorkTaskStatus
+    pub to_status: WorkTaskStatus
+}
+
+pub struct TaskNote {
+    pub at: f64
+    pub actor: WorkTaskActor
+    pub text: str
+}
+
+pub struct Dispatch {
+    pub at: f64
+    pub actor: WorkTaskActor
+    pub bot_id: BotId
+    pub run_id: RunId
+}
+
+pub struct Creation {
+    pub at: f64
+    pub actor: WorkTaskActor
+}
+
+pub enum Activity {
+    Created(Creation),
+    StatusChanged(StatusChange),
+    Note(TaskNote),
+    Dispatched(Dispatch),
+}
+
+pub struct WorkTask {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub description: str
+    pub status: WorkTaskStatus
+    pub source: TaskSource
+    pub assigned_bot_id: Option<BotId>
+    pub details: str
+    pub activity: Vec<Activity>
+    pub updated_at: f64
+}
+
+pub struct CreateWorkTask {
+    pub project_id: str
+    pub title: str
+    pub description: Option<str>
+    pub source: Option<TaskSource>
+}
+
+pub struct WorkTaskUpdate {
+    pub status: Option<WorkTaskStatus>
+    pub details: Option<str>
+    pub note: Option<str>
+}
+
+pub enum RunOutcome {
+    Running,
+    WaitingApproval,
+    Done,
+    Failed(str),
+    Cancelled,
+}
+
+/// Creates a task after the caller has checked its project and allocated an ID.
+pub fn create_work_task(move id: str, move input: CreateWorkTask, move actor: WorkTaskActor, now: f64) -> WorkTask {
+    WorkTask {
+        id: move id,
+        project_id: move input.project_id,
+        title: move input.title,
+        description: input.description.unwrap_or(""),
+        status: .Todo,
+        source: input.source.unwrap_or(.Local),
+        assigned_bot_id: .None,
+        details: "",
+        activity: [.Created(Creation { at: now, actor: move actor })],
+        updated_at: now,
+    }
+}
+
+priv fn change_status(mut task: WorkTask, status: WorkTaskStatus, actor: WorkTaskActor, now: f64) {
+    if status == task.status { return }
+    task.activity.push(.StatusChanged(StatusChange {
+        at: now,
+        actor: actor.clone(),
+        from_status: task.status,
+        to_status: status,
+    }))
+    task.status = status
+}
+
+/// Appends a status change before the optional note. Only dispatch assigns a bot.
+pub fn apply_work_task_update(mut task: WorkTask, update: WorkTaskUpdate, actor: WorkTaskActor, now: f64) {
+    if update.status is .Some(status) {
+        change_status(mut task, status, actor, now)
+    }
+    if update.details is .Some(details) {
+        task.details = details.clone()
+    }
+    if update.note is .Some(note) {
+        task.activity.push(.Note(TaskNote { at: now, actor: actor.clone(), text: note.clone() }))
+    }
+    task.updated_at = now
+}
+
+/// Records the run responsible for the task, even when already in progress.
+pub fn apply_dispatch(mut task: WorkTask, bot: BotId, run: RunId, actor: WorkTaskActor, now: f64) {
+    change_status(mut task, .InProgress, actor, now)
+    task.activity.push(.Dispatched(Dispatch {
+        at: now,
+        actor: actor.clone(),
+        bot_id: bot.clone(),
+        run_id: run.clone(),
+    }))
+    task.assigned_bot_id = .Some(bot.clone())
+    task.updated_at = now
+}
+
+priv fn is_current_run(activity: [Activity], run: RunId) -> bool {
+    let remaining = activity.len()
+    while remaining > 0 {
+        remaining -= 1
+        if activity[remaining] is .Dispatched(entry) {
+            return entry.run_id == run
+        }
+    }
+    false
+}
+
+priv fn settlement(status: WorkTaskStatus, move note: str) -> WorkTaskUpdate {
+    WorkTaskUpdate { status: .Some(status), details: .None, note: .Some(move note) }
+}
+
+/// Leaves reports and later dispatches intact when a run completes.
+pub fn settle_after_run(mut task: WorkTask, run: RunId, outcome: RunOutcome, now: f64) -> bool {
+    if task.status != .InProgress || !is_current_run(task.activity, run) { return false }
+
+    let id = run.value
+    let update = match outcome {
+        .Done => settlement(.InReview, "Run $id finished without a status report; review its output."),
+        .Failed(error) => settlement(.Blocked, "Run $id failed: $error"),
+        .Cancelled => settlement(.Blocked, "Run $id was cancelled."),
+        .Running => { return false },
+        .WaitingApproval => { return false },
+    }
+    apply_work_task_update(mut task, update, .System, now)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum DelegationOutcome { Done, Failed, Cancelled }
+
+pub struct DelegationSummary {
+    pub outcome: DelegationOutcome
+    pub text: str
+}
+
+priv fn status_label(status: WorkTaskStatus) -> str {
+    match status {
+        .Todo => "todo",
+        .InProgress => "in_progress",
+        .InReview => "in_review",
+        .Blocked => "blocked",
+        .Done => "done",
+    }
+}
+
+priv fn latest_run_note(activity: [Activity], run: RunId) -> Option<str> {
+    let remaining = activity.len()
+    while remaining > 0 {
+        remaining -= 1
+        match activity[remaining] {
+            .Dispatched(entry) if entry.run_id == run => { return .None },
+            .Note(note) => { return .Some(note.text.clone()) },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Produces the result a delegating bot sees after its worker's run ends.
+pub fn summarize_delegation_outcome(outcome: RunOutcome, run: RunId, work_task: Option<WorkTask>) -> Option<DelegationSummary> {
+    let tag = match work_task {
+        .Some(task) => "[${status_label(task.status)}] ",
+        .None => "",
+    }
+    let summary = match outcome {
+        .Done => {
+            let note = match work_task {
+                .Some(task) => latest_run_note(task.activity, run) ?? "Completed.",
+                .None => "Completed.",
+            }
+            DelegationSummary { outcome: .Done, text: "$tag$note" }
+        },
+        .Failed(error) => DelegationSummary { outcome: .Failed, text: "${tag}Failed: $error" },
+        .Cancelled => DelegationSummary { outcome: .Cancelled, text: "${tag}Cancelled." },
+        .Running => { return .None },
+        .WaitingApproval => { return .None },
+    }
+    .Some(move summary)
+}

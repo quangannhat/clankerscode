@@ -1,0 +1,147 @@
+priv fn sample_task() -> WorkTask {
+    let input = CreateWorkTask {
+        project_id: "project",
+        title: "Fix the build",
+        description: .None,
+        source: .None,
+    }
+    create_work_task("wt-1", move input, .User, 0.0)
+}
+
+test "new tasks start unassigned with a creation record" {
+    let task = sample_task()
+    assert task.id == "wt-1"
+    assert task.project_id == "project"
+    assert task.title == "Fix the build"
+    assert task.description == ""
+    assert task.status == .Todo
+    assert task.assigned_bot_id.is_none()
+    assert task.source is .Local
+    assert task.details == ""
+    assert task.activity.len() == 1
+    assert task.activity[0] is .Created(_)
+}
+
+test "dispatch assigns the bot and records the status change before the run" {
+    let task = sample_task()
+    let bot = BotId { value: "bot" }
+    let first = RunId { value: "run-1" }
+    let second = RunId { value: "run-2" }
+    apply_dispatch(mut task, bot, first, .User, 1.0)
+    apply_dispatch(mut task, bot, second, .User, 2.0)
+    assert task.status == .InProgress
+    let .Some(assignee) = task.assigned_bot_id else {
+        assert false
+        return
+    }
+    assert assignee.value == "bot"
+    assert task.activity.len() == 4
+    let .StatusChanged(change) = task.activity[1] else {
+        assert false
+        return
+    }
+    assert change.from_status == .Todo && change.to_status == .InProgress
+    let .Dispatched(dispatch) = task.activity[3] else {
+        assert false
+        return
+    }
+    assert dispatch.run_id == second
+    assert task.updated_at == 2.0
+}
+
+test "progress keeps the assignee and appends the report in order" {
+    let task = sample_task()
+    let bot = BotId { value: "bot" }
+    let run = RunId { value: "run" }
+    apply_dispatch(mut task, bot, run, .User, 1.0)
+    let update = WorkTaskUpdate { status: .Some(.Done), details: .Some("fixed"), note: .Some("passed") }
+    apply_work_task_update(mut task, update, .Bot(bot.clone()), 2.0)
+    assert task.status == .Done && task.details == "fixed"
+    assert task.activity.len() == 5
+    assert task.activity[3] is .StatusChanged(_)
+    let .Note(note) = task.activity[4] else {
+        assert false
+        return
+    }
+    assert note.text == "passed"
+    let .Some(assignee) = task.assigned_bot_id else {
+        assert false
+        return
+    }
+    assert assignee.value == bot.value
+    assert !settle_after_run(mut task, run, .Done, 3.0)
+    assert task.updated_at == 2.0
+}
+
+test "only the latest terminal run can settle a task" {
+    let task = sample_task()
+    let bot = BotId { value: "bot" }
+    let first = RunId { value: "run-1" }
+    let second = RunId { value: "run-2" }
+    assert !settle_after_run(mut task, first, .Done, 0.0)
+    apply_dispatch(mut task, bot, first, .User, 1.0)
+    apply_dispatch(mut task, bot, second, .User, 2.0)
+    assert !settle_after_run(mut task, first, .Failed("stale"), 3.0)
+    assert !settle_after_run(mut task, second, .WaitingApproval, 3.0)
+    assert settle_after_run(mut task, second, .Done, 4.0)
+    assert task.status == .InReview
+    let .Note(note) = task.activity[5] else {
+        assert false
+        return
+    }
+    assert note.actor is .System
+    assert note.text == "Run run-2 finished without a status report; review its output."
+    assert !settle_after_run(mut task, second, .Done, 5.0)
+    assert task.updated_at == 4.0
+}
+
+test "failed and cancelled runs block the work task with the cause" {
+    let task = sample_task()
+    let bot = BotId { value: "bot" }
+    let run = RunId { value: "run" }
+    apply_dispatch(mut task, bot, run, .User, 1.0)
+    assert settle_after_run(mut task, run, .Failed("timed out"), 2.0)
+    assert task.status == .Blocked
+    let .Note(failure) = task.activity[4] else {
+        assert false
+        return
+    }
+    assert failure.text == "Run run failed: timed out"
+    apply_dispatch(mut task, bot, run, .User, 3.0)
+    assert settle_after_run(mut task, run, .Cancelled, 4.0)
+    assert task.status == .Blocked
+    let .Note(cancelled) = task.activity[8] else {
+        assert false
+        return
+    }
+    assert cancelled.text == "Run run was cancelled."
+}
+
+test "delegation summaries skip notes from before the run" {
+    let task = sample_task()
+    let bot = BotId { value: "bot" }
+    let run = RunId { value: "run" }
+    let stale = WorkTaskUpdate { status: .None, details: .None, note: .Some("old result") }
+    apply_work_task_update(mut task, stale, .User, 1.0)
+    apply_dispatch(mut task, bot, run, .User, 2.0)
+    let work: Option<WorkTask> = .Some(task.clone())
+    let .Some(initial) = summarize_delegation_outcome(.Done, run, work) else {
+        assert false
+        return
+    }
+    assert initial.text == "[in_progress] Completed."
+    let report = WorkTaskUpdate { status: .Some(.Done), details: .None, note: .Some("new result") }
+    apply_work_task_update(mut task, report, .Bot(bot.clone()), 3.0)
+    let .Some(done) = summarize_delegation_outcome(.Done, run, .Some(move task)) else {
+        assert false
+        return
+    }
+    assert done.outcome == .Done
+    assert done.text == "[done] new result"
+    let .Some(failed) = summarize_delegation_outcome(.Failed("timed out"), run, .None) else {
+        assert false
+        return
+    }
+    assert failed.outcome == .Failed
+    assert failed.text == "Failed: timed out"
+}

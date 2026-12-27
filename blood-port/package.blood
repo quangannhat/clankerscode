@@ -1,0 +1,5 @@
+Package {
+    name: "clankerscode"
+    toolchain: "0.0.24"
+    caps: []
+}
