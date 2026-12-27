@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Work board · Clankerscode</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">⌘</span>clankerscode<span class="brand-period">.</span></a>
+      <span class="nav-current" aria-current="page">Work board</span>
+      <span class="engine"><span aria-hidden="true"></span> Blood backend</span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero" aria-labelledby="page-title">
+      <div class="hero-copy">
+        <h1 id="page-title">Work board<span>.</span></h1>
+        <p>Assign work to your clankers and track each run.</p>
+      </div>
+      <img class="mascot" src="/mascot.svg" alt="" width="200" height="170">
+      <div class="progress" aria-label="Completion">
+        <div class="progress-caption"><span>Completion</span><strong id="progress-count">0 / 0</strong></div>
+        <progress id="completion" max="1" value="0"></progress>
+      </div>
+    </section>
+
+    <section class="board-section" aria-label="Tasks">
+      <div class="board-tools">
+        <div class="board-label"><h2>Tasks</h2><output id="task-count"></output></div>
+        <div class="board-actions">
+          <label class="search"><span aria-hidden="true">⌕</span><input type="search" id="search" placeholder="Search tasks" aria-label="Search tasks"></label>
+          <button type="button" id="new-task" class="primary"><span aria-hidden="true">+</span> New task</button>
+        </div>
+      </div>
+      <p id="board-error" class="error" role="alert" hidden></p>
+      <div id="board" class="board" aria-busy="true"></div>
+    </section>
+  </main>
+
+  <dialog id="create-dialog" aria-labelledby="create-title">
+    <form id="create-form" class="dialog-body">
+      <div class="dialog-heading">
+        <h2 id="create-title">New task</h2>
+        <button type="button" class="close" data-close="create-dialog" aria-label="Close">×</button>
+      </div>
+      <label>Title<input name="title" required maxlength="120" autofocus placeholder="What needs doing?"></label>
+      <label>Description<textarea name="description" maxlength="4000" rows="4" placeholder="Give the clanker some context"></textarea></label>
+      <p class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="create-dialog" class="secondary">Cancel</button>
+        <button class="primary">Create task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="task-dialog" class="task-dialog" aria-labelledby="detail-title">
+    <div id="task-content" class="dialog-body">
+      <div class="dialog-heading">
+        <div><p id="detail-id" class="task-id"></p><h2 id="detail-title"></h2></div>
+        <button type="button" class="close" data-close="task-dialog" aria-label="Close">×</button>
+      </div>
+      <p id="detail-description" class="detail-description"></p>
+      <p id="detail-error" class="error" role="alert" hidden></p>
+      <form id="report-form" class="detail-form">
+        <h3>Progress report</h3>
+        <label>Status<select name="status" aria-label="Status"></select></label>
+        <label>Report<textarea name="details" rows="3" maxlength="4000"></textarea></label>
+        <label>Activity note<input name="note" maxlength="1000" placeholder="Optional"></label>
+        <div><button class="primary">Save report</button></div>
+      </form>
+      <form id="dispatch-form" class="detail-form">
+        <h3>Dispatch</h3>
+        <p class="assistive-copy">Record a bot assignment and start tracking a run.</p>
+        <div class="inline-form"><label>Bot name<input name="bot" maxlength="48" required placeholder="Builder"></label><button class="secondary">Dispatch</button></div>
+      </form>
+      <form id="settle-form" class="detail-form" hidden>
+        <h3>Record run outcome</h3>
+        <p class="assistive-copy">Record the result of a run manually.</p>
+        <div class="inline-form">
+          <label>Outcome<select name="outcome" aria-label="Outcome"><option value="Done">Completed</option><option value="Failed">Failed</option><option value="Cancelled">Cancelled</option></select></label>
+          <button class="secondary">Record outcome</button>
+        </div>
+        <label id="failure-field" hidden>Failure reason<input name="error" maxlength="1000"></label>
+      </form>
+      <section class="activity-section" aria-labelledby="activity-title">
+        <h3 id="activity-title">Activity</h3>
+        <ol id="activity"></ol>
+      </section>
+    </div>
+  </dialog>
+  <div id="announcement" class="visually-hidden" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,91 @@
+@derive(std.Json)
+priv struct CreateCommand { priv id: str, priv title: str, priv description: str }
+
+@derive(std.Json)
+priv struct DispatchCommand { priv bot: str, priv run: str }
+
+@derive(std.Json)
+priv struct ReportCommand {
+    priv status: Option<WorkTaskStatus>
+    priv details: Option<str>
+    priv note: Option<str>
+}
+
+@derive(std.Json)
+priv struct SettleCommand { priv run: str, priv outcome: RunOutcome }
+
+@derive(std.Json)
+priv enum Command {
+    Create(CreateCommand),
+    Dispatch(DispatchCommand),
+    Report(ReportCommand),
+    Settle(SettleCommand),
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv task: Option<WorkTask>
+    priv now: f64
+    priv command: Command
+}
+
+@derive(std.Json)
+priv struct Response {
+    priv task: Option<WorkTask>
+    priv error: Option<str>
+    priv summary: Option<str>
+}
+
+priv fn execute(move request: Request) -> Response {
+    if request.command is .Create(create) {
+        let input = CreateWorkTask {
+            project_id: "board",
+            title: create.title.clone(),
+            description: .Some(create.description.clone()),
+            source: .None,
+        }
+        let task = create_work_task(create.id.clone(), move input, .User, request.now)
+        return Response { task: .Some(move task), error: .None, summary: .None }
+    }
+    let .Some(task) = request.task else {
+        return Response { task: .None, error: .Some("Work task not found."), summary: .None }
+    }
+    match request.command {
+        .Dispatch(dispatch) => {
+            let bot = BotId { value: dispatch.bot.clone() }
+            let run = RunId { value: dispatch.run.clone() }
+            apply_dispatch(mut task, bot, run, .User, request.now)
+        },
+        .Report(report) => {
+            let update = WorkTaskUpdate {
+                status: report.status,
+                details: report.details.clone(),
+                note: report.note.clone(),
+            }
+            apply_work_task_update(mut task, update, .User, request.now)
+        },
+        .Settle(settle) => {
+            let run = RunId { value: settle.run.clone() }
+            if !settle_after_run(mut task, run, settle.outcome, request.now) {
+                return Response { task: .None, error: .Some("This run is no longer active."), summary: .None }
+            }
+            let completed: Option<WorkTask> = .Some(task.clone())
+            let summary: Option<str> = match summarize_delegation_outcome(settle.outcome, run, completed) {
+                .Some(result) => .Some(result.text.clone()),
+                .None => .None,
+            }
+            return Response { task: .Some(move task), error: .None, summary: move summary }
+        },
+        .Create(_) => {},
+    }
+    Response { task: .Some(move task), error: .None, summary: .None }
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.SystemStdio } {
+        let input = std.sys.Stdio.read_all_bytes(8_000_000)?
+        let request = std.json.decode_bytes<Request>(input)?
+        let response = execute(move request)
+        std.sys.Stdio.write_out(std.json.encode(response))?
+    }
+}

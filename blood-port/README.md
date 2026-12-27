@@ -1,20 +1,26 @@
-# Clankerscode backend in Blood
+# Clankerscode work board in Blood
 
-This experimental Blood 0.0.24 package ports the work-task rules from
-`src/orchestrator/Orchestrator.ts`. It covers creation, dispatch, progress
-updates, activity ordering, settlement, and delegation summaries. The caller
-supplies IDs and timestamps, and owns project validation, concurrent updates,
-persistence, and event delivery.
+This experimental Blood 0.0.24 backend ports work-task creation, dispatch,
+progress reports, activity ordering, run settlement, and delegation summaries
+from `src/orchestrator/Orchestrator.ts`. Its browser board calls the compiled
+Blood engine through a small Node HTTP server.
 
-From this directory, with Blood 0.0.24 and Clang 16 or later installed:
+From `blood-port/`, with Blood 0.0.24, Clang 16 or later, and Node 24 installed:
 
 ```sh
+mkdir -p .data
 blood check
 blood lint
 blood test
+blood build main -o .data/task-board
+node web/server.mjs --demo
 ```
 
-The TypeScript server still serves the existing web UI. The Blood package has
-no server entry point. Connecting it to the app requires preserving the
-existing SQLite rows and RPC event formats, and wiring the harness adapters,
-approval handling, and routine execution to the new runtime.
+Open `http://127.0.0.1:3000`. Omit `--demo` to start with an empty board on
+first launch. By default the server saves tasks in `.data/board.json`.
+Set `BOARD_DATA` to use a different file, or pass `--port` to change the
+listener port.
+
+Dispatch records an assignment and run ID. Run outcomes are entered manually.
+This board uses its own task data and has no connection to the main app's
+SQLite database, live harnesses, approvals, or routine scheduler.

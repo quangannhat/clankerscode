@@ -1,16 +1,19 @@
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub enum WorkTaskStatus { Todo, InProgress, InReview, Blocked, Done }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct RunId { pub value: str }
 
+@derive(std.Json)
 pub struct BotId { pub value: str }
 
+@derive(std.Json)
 pub enum WorkTaskActor { User, Bot(BotId), System }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum TaskProvider { Jira, Linear, Github }
 
+@derive(std.Json)
 pub struct ExternalTask {
     pub provider: TaskProvider
     pub key: str
@@ -18,8 +21,10 @@ pub struct ExternalTask {
     pub synced_at: Option<f64>
 }
 
+@derive(std.Json)
 pub enum TaskSource { Local, External(ExternalTask) }
 
+@derive(std.Json)
 pub struct StatusChange {
     pub at: f64
     pub actor: WorkTaskActor
@@ -27,12 +32,14 @@ pub struct StatusChange {
     pub to_status: WorkTaskStatus
 }
 
+@derive(std.Json)
 pub struct TaskNote {
     pub at: f64
     pub actor: WorkTaskActor
     pub text: str
 }
 
+@derive(std.Json)
 pub struct Dispatch {
     pub at: f64
     pub actor: WorkTaskActor
@@ -40,11 +47,13 @@ pub struct Dispatch {
     pub run_id: RunId
 }
 
+@derive(std.Json)
 pub struct Creation {
     pub at: f64
     pub actor: WorkTaskActor
 }
 
+@derive(std.Json)
 pub enum Activity {
     Created(Creation),
     StatusChanged(StatusChange),
@@ -52,6 +61,7 @@ pub enum Activity {
     Dispatched(Dispatch),
 }
 
+@derive(std.Json)
 pub struct WorkTask {
     pub id: str
     pub project_id: str
@@ -78,6 +88,7 @@ pub struct WorkTaskUpdate {
     pub note: Option<str>
 }
 
+@derive(std.Json)
 pub enum RunOutcome {
     Running,
     WaitingApproval,
