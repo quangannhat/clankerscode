@@ -1316,6 +1316,7 @@ describe("isTrustedAcpToolTitle", () => {
             options: [{ label: "Red" }, { label: "Blue" }],
             multiSelect: false,
             allowFreeText: false,
+            required: true,
           },
         ],
       });
@@ -1480,7 +1481,7 @@ describe("isTrustedAcpToolTitle", () => {
     const grants = [
       AcpAllowCallGrant.make({
         kind: NonBlankString.make("execute"),
-        subject: NonBlankString.make("ls"),
+        subject: NonBlankString.make(JSON.stringify(["ls", ""])),
       }),
     ];
     const replyIn = async (mode: "default" | "plan") => {

@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Effect, Layer, Record, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
 import {
   HarnessCommandsReady,
@@ -22,7 +22,7 @@ import {
   TurnCompleted,
   UsageWindow,
 } from "../harness/schema.ts";
-import { ApprovalAllow } from "../harness/userRequests.ts";
+import { ApprovalAllow, QuestionItem } from "../harness/userRequests.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
@@ -85,6 +85,7 @@ import {
   LoadSnapshot,
   LoadTaskTrace,
   PreviewJiraIssue,
+  QuestionRequestDraft,
   SearchJira,
   RegisterBot,
   RegisterProject,
@@ -92,6 +93,7 @@ import {
   ResolveApproval,
   UpdateWorkTask,
   activeSlashMenu,
+  isQuestionDraftReady,
 } from "./ControlPlaneLogic.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
@@ -131,6 +133,27 @@ const geminiBot = decodeBot({
 });
 
 describe("ControlPlaneLogic", () => {
+  it("lets optional questions be skipped but needs the required ones and at least one answer", () => {
+    const question = (id: string, required: boolean) =>
+      QuestionItem.make({
+        id: NonBlankString.make(id),
+        question: NonBlankString.make(`${id}?`),
+        options: [],
+        multiSelect: false,
+        allowFreeText: true,
+        required,
+      });
+    const draft = (answers: Record.ReadonlyRecord<string, string>) =>
+      QuestionRequestDraft.make({
+        answers: Record.map(answers, (freeText) => ({ selectedLabels: [], freeText })),
+      });
+    const [must, may] = [question("must", true), question("may", false)];
+    expect(isQuestionDraftReady([must, may], draft({ must: "yes" }))).toBe(true);
+    expect(isQuestionDraftReady([must, may], draft({ may: "yes" }))).toBe(false);
+    expect(isQuestionDraftReady([may], draft({ may: "  " }))).toBe(false);
+    expect(isQuestionDraftReady([may], draft({ may: "yes" }))).toBe(true);
+  });
+
   it("loads snapshot, delegates trimmed prompt, and applies streaming events", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -1706,6 +1729,20 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           ControlPlaneMessage.ToggledRunTrace({ taskId }),
         );
         expect(s.pending).toHaveLength(0);
+
+        // A trace the user collapsed stays collapsed while the bot keeps calling tools
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId })).send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskToolStarted.make({
+              taskId,
+              toolCallId: decodeToolCallId("tc-4"),
+              name: "Read",
+              input: { text: "{}", clipped: false },
+            }),
+          }),
+        );
+        expect(s.model.toolTraces[taskId]?.open).toBe(false);
+        expect(s.model.toolTraces[taskId]?.entries).toHaveLength(4);
 
         // If the task transitions to Cancelled, any still-Running tool call becomes Interrupted
         s.send(

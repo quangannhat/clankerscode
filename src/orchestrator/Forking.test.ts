@@ -40,12 +40,14 @@ import {
   BotOwnRole,
   ChatSession,
   ChatSessionId,
+  OneOffSessionOwner,
   ProjectConfig,
   ProjectId,
   TaskId,
   TaskRecord,
   UserActor,
 } from "./schema.ts";
+import { buildForkedChatSession } from "./forking.ts";
 import { OrchestratorStore } from "./Store.ts";
 
 const project = ProjectConfig.make({
@@ -903,5 +905,177 @@ describe("Conversation forking", () => {
     expect(outcome.crossHarnessErr.reason).toEqual(
       expect.objectContaining({ _tag: "ChatSessionNotForkable", reason: "no_harness_session" }),
     );
+  });
+
+  it("keeps a bot's messages waiting and other bots free while its conversation is being forked", async () => {
+    const harness = makeStatefulHarness();
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const forkStarted = yield* Deferred.make<void>();
+        const forkGate = yield* Deferred.make<void>();
+        const adapter: HarnessAdapter["Service"] = {
+          ...harness.adapter,
+          forkSession: (req) =>
+            Deferred.succeed(forkStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(forkGate)),
+              Effect.as(SessionId.make(`fork-${req.sessionId}`)),
+            ),
+        };
+        return yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          const lead = makeBot();
+          const other = makeBot({
+            id: BotId.make("bot-other"),
+            name: NonBlankString.make("@other"),
+          });
+          yield* orch.registerBot(lead);
+          yield* orch.registerBot(other);
+          yield* orch.waitTask(
+            yield* orch.delegateTask({ botId: lead.id, prompt: NonBlankString.make("hello") }),
+          );
+          const leadSession = (yield* orch.listChatSessions()).find(
+            (session) => session.owner._tag === "Bot" && session.owner.botId === lead.id,
+          )!;
+          const newTask = (title: string) =>
+            orch.createWorkTask(
+              { projectId: project.id, title: NonBlankString.make(title) },
+              UserActor.make({}),
+            );
+          const [forLead, forOther] = [yield* newTask("Lead"), yield* newTask("Other")];
+
+          const fork = yield* Effect.forkChild(
+            orch.forkChatSession({ chatSessionId: leadSession.id }),
+          );
+          yield* Deferred.await(forkStarted);
+          const message = yield* orch.sendBotMessage({
+            fromBotId: other.id,
+            toBotId: lead.id,
+            message: NonBlankString.make("ping"),
+          });
+          const waiting = yield* Effect.forkChild(
+            orch.dispatchWorkTask(
+              { workTaskId: forLead.id, botId: lead.id, session: "new" },
+              UserActor.make({}),
+            ),
+          );
+          yield* Effect.yieldNow;
+          const dispatched = yield* orch.dispatchWorkTask(
+            { workTaskId: forOther.id, botId: other.id, session: "new" },
+            UserActor.make({}),
+          );
+          const otherRun = yield* orch.waitTask(dispatched.taskId);
+          const promptsDuringFork = harness.runRequests.map((r) => r.prompt);
+          yield* Fiber.interrupt(waiting);
+
+          const delivered = yield* orch.events.pipe(
+            Stream.filter(
+              (e) =>
+                e._tag === "TaskUpdated" &&
+                e.task.state._tag === "Done" &&
+                e.task.state.prompt.includes("ping"),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(forkGate, undefined);
+          yield* Fiber.join(fork);
+          yield* Fiber.join(delivered);
+          return { message, otherRun, promptsDuringFork };
+        }).pipe(
+          Effect.provide(
+            Orchestrator.layer.pipe(
+              Layer.provide(OrchestratorStore.layerMemory),
+              Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.timeout("5 seconds")),
+    );
+    expect(outcome.message._tag).toBe("Queued");
+    expect(outcome.otherRun.state._tag).toBe("Done");
+    expect(outcome.promptsDuringFork.some((prompt) => prompt.includes("ping"))).toBe(false);
+  });
+
+  it("puts a fork back in plan mode when only the source's plan was approved", () => {
+    const source = ChatSession.make({
+      id: ChatSessionId.make("sess-plan"),
+      projectId: project.id,
+      owner: { _tag: "OneOff", title: NonBlankString.make("Plan") },
+      target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+      cwd: project.cwd,
+      mode: "default",
+      setup: "full",
+      planApproved: true,
+      archived: false,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const fork = buildForkedChatSession({
+      id: ChatSessionId.make("sess-fork"),
+      source,
+      sourceOwner: OneOffSessionOwner.make({ title: NonBlankString.make("Plan") }),
+      sourceName: NonBlankString.make("Plan"),
+      title: NonBlankString.make("Fork"),
+      forkedSessionId: SessionId.make("forked"),
+      now: 2,
+    });
+    expect(fork).toMatchObject({ mode: "plan", planApproved: false, grants: [] });
+  });
+
+  it("waits for a finished run's harness process to close instead of refusing to fork", async () => {
+    const harness = makeStatefulHarness();
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const closing = yield* Deferred.make<void>();
+        const closeGate = yield* Deferred.make<void>();
+        const adapter: HarnessAdapter["Service"] = {
+          ...harness.adapter,
+          runTurn: (req) =>
+            Stream.unwrap(
+              Effect.as(
+                Effect.addFinalizer(() =>
+                  Deferred.succeed(closing, undefined).pipe(
+                    Effect.andThen(Deferred.await(closeGate)),
+                  ),
+                ),
+                harness.adapter.runTurn(req),
+              ),
+            ),
+        };
+        return yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          const chat = yield* orch.createChatSession({
+            projectId: project.id,
+            title: NonBlankString.make("Chat"),
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+            mode: "default",
+          });
+          const taskId = yield* orch.sendToChatSession({
+            chatSessionId: chat.id,
+            prompt: NonBlankString.make("hello"),
+          });
+          yield* Deferred.await(closing);
+          const shown = yield* orch.getTask(taskId);
+          const fork = yield* Effect.forkChild(orch.forkChatSession({ chatSessionId: chat.id }));
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(closeGate, undefined);
+          const { session } = yield* Fiber.join(fork);
+          return { shown, session, chat };
+        }).pipe(
+          Effect.provide(
+            Orchestrator.layer.pipe(
+              Layer.provide(OrchestratorStore.layerMemory),
+              Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.timeout("5 seconds")),
+    );
+    expect(outcome.shown.state._tag).toBe("Done");
+    expect(outcome.session.forkedFrom?.sourceSessionId).toBe(outcome.chat.id);
   });
 });

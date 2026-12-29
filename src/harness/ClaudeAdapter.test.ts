@@ -1105,6 +1105,10 @@ describe("ClaudeAdapter", () => {
             toolName: NonBlankString.make("Bash"),
             ruleContent: "git status",
           }),
+          ClaudePermissionRule.make({
+            toolName: NonBlankString.make("Bash"),
+            ruleContent: "echo (a, b)",
+          }),
         ],
       }),
       ClaudeAddDirectoriesGrant.make({ directories: [NonBlankString.make("/tmp/extra")] }),
@@ -1140,10 +1144,12 @@ describe("ClaudeAdapter", () => {
       }),
     );
 
-    expect(defaultOptions?.allowedTools).toEqual(["Bash(git status)"]);
+    expect(defaultOptions?.settings).toEqual({
+      permissions: { allow: ["Bash(git status)", String.raw`Bash(echo \(a, b\))`] },
+    });
     expect(defaultOptions?.additionalDirectories).toEqual(["/tmp/extra"]);
     expect(defaultOptions?.permissionMode).toBe("acceptEdits");
-    expect(planOptions?.allowedTools).toBeUndefined();
+    expect(planOptions?.settings).toBeUndefined();
     expect(planOptions?.additionalDirectories).toBeUndefined();
     expect(planOptions?.permissionMode).toBe("plan");
   });

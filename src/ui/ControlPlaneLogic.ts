@@ -50,6 +50,7 @@ import {
   QuestionAnswered,
   UserResponse,
   trimmedText,
+  type QuestionItem,
 } from "../harness/userRequests.ts";
 import {
   ApprovalId,
@@ -166,19 +167,20 @@ export const emptyQuestionDraftAnswer = (): QuestionDraftAnswer => ({
   freeText: "",
 });
 
-/** True once every question in `questions` has a chosen option or non-blank text answer. */
+/** True once every required question has an answer, and at least one question does. */
 export const isQuestionDraftReady = (
-  questions: ReadonlyArray<{ readonly id: NonBlankString }>,
+  questions: ReadonlyArray<QuestionItem>,
   draft: RequestDraft | undefined,
 ): boolean => {
   if (Predicate.isUndefined(draft) || draft._tag !== "QuestionDraft") return false;
-  return questions.every((q) => {
-    const entry = draft.answers[q.id];
+  const isAnswered = ({ id }: QuestionItem) => {
+    const entry = draft.answers[id];
     return (
       Predicate.isNotUndefined(entry) &&
       (entry.selectedLabels.length > 0 || entry.freeText.trim().length > 0)
     );
-  });
+  };
+  return questions.some(isAnswered) && questions.every((q) => !q.required || isAnswered(q));
 };
 
 export const RunTraceState = Schema.Struct({
@@ -2144,7 +2146,6 @@ const applyToolStarted = (
       : existing.outcome;
     return {
       ...state,
-      open: true,
       entries: state.entries.map((e, i) =>
         i === existingIdx ? ToolCallTrace.make({ toolCallId, name, input, outcome }) : e,
       ),
@@ -2156,7 +2157,6 @@ const applyToolStarted = (
     : ToolCallRunning.make({});
   return {
     ...state,
-    open: true,
     entries: [...state.entries, ToolCallTrace.make({ toolCallId, name, input, outcome })],
     pendingFinishes: nextPending,
   };

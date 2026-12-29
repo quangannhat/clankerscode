@@ -1075,6 +1075,15 @@ export class Orchestrator extends Context.Service<
             ),
           );
 
+        const waitForForksOf = (botId: BotId): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const forking = yield* Ref.get(forkingSessionsRef);
+            for (const id of yield* botSessionIdsOf(botId)) {
+              const fork = forking.get(id);
+              if (Predicate.isNotUndefined(fork)) yield* Deferred.await(fork);
+            }
+          });
+
         const withSessionLockAfterFork = <A, E, R>(
           sessionIds: () => Effect.Effect<ReadonlyArray<ChatSessionId>>,
           body: Effect.Effect<A, E, R>,
@@ -1178,10 +1187,29 @@ export class Orchestrator extends Context.Service<
           });
         });
 
+        /**
+         * A finished run keeps its session busy until its harness process has closed, which takes a
+         * few seconds when the process ignores SIGTERM. Runs still working are not waited for.
+         */
+        const waitForClosingRun = Effect.fnUntraced(function* (chatSessionId: ChatSessionId) {
+          const taskId = (yield* Ref.get(activeSessionTasksRef)).get(chatSessionId);
+          if (Predicate.isUndefined(taskId)) return;
+          const task = (yield* Ref.get(tasksRef)).get(taskId);
+          const completion = (yield* Ref.get(completionsRef)).get(taskId);
+          if (
+            Predicate.isNotUndefined(task) &&
+            isTerminalTaskState(task.state) &&
+            Predicate.isNotUndefined(completion)
+          ) {
+            yield* Deferred.await(completion);
+          }
+        });
+
         const forkChatSession = Effect.fn("Orchestrator.forkChatSession")(function* (
           input: ForkChatSessionInput,
         ): Effect.fn.Return<ForkChatSessionResult, OrchestratorError> {
           const sourceId = input.chatSessionId;
+          yield* waitForClosingRun(sourceId);
           const forkDone = yield* Deferred.make<void>();
           // Phase 1: validate, sync bot settings, snapshot turns/traces, and mark
           // the source session as forking — releasing `sessionLock` before harness I/O.
@@ -1360,7 +1388,19 @@ export class Orchestrator extends Context.Service<
                 forking.get(sourceId) === forkDone
                   ? new Map(Array.from(forking).filter(([id]) => id !== sourceId))
                   : forking,
-              ).pipe(Effect.andThen(Deferred.succeed(forkDone, undefined))),
+              ).pipe(
+                Effect.andThen(Deferred.succeed(forkDone, undefined)),
+                Effect.andThen(Ref.get(chatSessionsRef)),
+                Effect.flatMap((sessions) => {
+                  const source = sessions.get(sourceId);
+                  const botId = Predicate.isNotUndefined(source)
+                    ? botIdOfOwner(source.owner)
+                    : undefined;
+                  return Predicate.isNotUndefined(botId)
+                    ? scheduleDrainBotInbox(botId)
+                    : Effect.void;
+                }),
+              ),
             ),
           );
         });
@@ -2552,6 +2592,11 @@ export class Orchestrator extends Context.Service<
               const bot = bots.get(botId);
               if (Predicate.isUndefined(bot)) return Option.none();
               if ((yield* Ref.get(activeBotTasksRef)).has(botId)) return Option.none();
+              // A turn now could end up half inside the fork; the fork drains the inbox when done.
+              const forking = yield* Ref.get(forkingSessionsRef);
+              if ((yield* botSessionIdsOf(botId)).some((id) => forking.has(id))) {
+                return Option.none();
+              }
 
               const currentAutoTurns =
                 (yield* Ref.get(projectAutoTurnsRef)).get(bot.projectId) ?? 0;
@@ -2815,67 +2860,72 @@ export class Orchestrator extends Context.Service<
           }
         });
 
-        const dispatchWith = Effect.fnUntraced(function* (
-          input: DispatchWorkTaskInput,
-          actor: WorkTaskActor,
-          waiter: Deferred.Deferred<DelegationResult> | undefined,
-        ) {
-          const current = yield* getWorkTask(input.workTaskId);
-          const bot = yield* getBot(input.botId);
-          if (bot.projectId !== current.projectId) {
-            return yield* new OrchestratorError({
-              reason: new BotNotFound({ botId: input.botId }),
-            });
-          }
-          const active = yield* activeRunOfWorkTask(current);
-          if (Option.isSome(active)) {
-            const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
-            if (!isHandoff) {
+        const dispatchWith = Effect.fnUntraced(
+          function* (
+            input: DispatchWorkTaskInput,
+            actor: WorkTaskActor,
+            waiter: Deferred.Deferred<DelegationResult> | undefined,
+          ) {
+            const current = yield* getWorkTask(input.workTaskId);
+            const bot = yield* getBot(input.botId);
+            if (bot.projectId !== current.projectId) {
               return yield* new OrchestratorError({
-                reason: new WorkTaskBusy({
-                  workTaskId: current.id,
-                  activeRunId: active.value.runId,
-                }),
+                reason: new BotNotFound({ botId: input.botId }),
               });
             }
-          }
-          const prompt = yield* decodeNonBlank(buildWorkTaskPrompt(current, input.note)).pipe(
-            Effect.orDie,
-          );
-          let delegatedBy: DelegationCallback | undefined;
-          if (actor._tag === "Bot") {
-            const callerRunId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
-            const callerChatSessionId = Predicate.isNotUndefined(callerRunId)
-              ? (yield* Ref.get(tasksRef)).get(callerRunId)?.owner.chatSessionId
-              : undefined;
-            delegatedBy = {
-              callerBotId: actor.botId,
-              callerChatSessionId,
-              workTaskId: current.id,
-              waiter,
-            };
-          }
-          const taskId = yield* delegateBotTurn(
-            input.botId,
-            prompt,
-            current.id,
-            delegatedBy,
-            input.session,
-          );
-          const now = yield* Clock.currentTimeMillis;
-          const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
-            Option.some(applyDispatch(latest, input.botId, taskId, actor, now, input.note)),
-          );
-          // The task existed a moment ago and tasks are never deleted.
-          const workTask = Option.getOrElse(dispatched, () =>
-            applyDispatch(current, input.botId, taskId, actor, now, input.note),
-          );
-          yield* commitWorkTask(workTask);
-          // If the run finished before `Dispatched` was recorded, settle it now.
-          yield* settleWorkTasksForRun(taskId);
-          const settled = (yield* Ref.get(workTasksRef)).get(input.workTaskId) ?? workTask;
-          return { workTask: settled, taskId };
-        }, dispatchLock.withPermits(1));
+            const active = yield* activeRunOfWorkTask(current);
+            if (Option.isSome(active)) {
+              const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
+              if (!isHandoff) {
+                return yield* new OrchestratorError({
+                  reason: new WorkTaskBusy({
+                    workTaskId: current.id,
+                    activeRunId: active.value.runId,
+                  }),
+                });
+              }
+            }
+            const prompt = yield* decodeNonBlank(buildWorkTaskPrompt(current, input.note)).pipe(
+              Effect.orDie,
+            );
+            let delegatedBy: DelegationCallback | undefined;
+            if (actor._tag === "Bot") {
+              const callerRunId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
+              const callerChatSessionId = Predicate.isNotUndefined(callerRunId)
+                ? (yield* Ref.get(tasksRef)).get(callerRunId)?.owner.chatSessionId
+                : undefined;
+              delegatedBy = {
+                callerBotId: actor.botId,
+                callerChatSessionId,
+                workTaskId: current.id,
+                waiter,
+              };
+            }
+            const taskId = yield* delegateBotTurn(
+              input.botId,
+              prompt,
+              current.id,
+              delegatedBy,
+              input.session,
+            );
+            const now = yield* Clock.currentTimeMillis;
+            const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
+              Option.some(applyDispatch(latest, input.botId, taskId, actor, now, input.note)),
+            );
+            // The task existed a moment ago and tasks are never deleted.
+            const workTask = Option.getOrElse(dispatched, () =>
+              applyDispatch(current, input.botId, taskId, actor, now, input.note),
+            );
+            yield* commitWorkTask(workTask);
+            // If the run finished before `Dispatched` was recorded, settle it now.
+            yield* settleWorkTasksForRun(taskId);
+            const settled = (yield* Ref.get(workTasksRef)).get(input.workTaskId) ?? workTask;
+            return { workTask: settled, taskId };
+          },
+          (dispatch, input) =>
+            // Wait here first: the lock is shared by every project.
+            waitForForksOf(input.botId).pipe(Effect.andThen(dispatchLock.withPermits(1)(dispatch))),
+        );
 
         const dispatchWorkTask = Effect.fn("Orchestrator.dispatchWorkTask")(function* (
           input: DispatchWorkTaskInput,

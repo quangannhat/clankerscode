@@ -67,6 +67,7 @@ import {
   QuestionItem,
   QuestionOption,
   QuestionPrompt,
+  distinctLabels,
   trimmedText,
   type QuestionAnswer,
   type SessionGrant,
@@ -146,6 +147,12 @@ const ClaudeAskInputSchema = Schema.Struct({
 });
 const decodeClaudeAskInput = Schema.decodeUnknownOption(ClaudeAskInputSchema);
 const isNonBlankString = Schema.is(NonBlankString);
+
+/** A rule in the form Claude's settings take, escaped as its own serializer does. */
+const toClaudeRuleString = (rule: ClaudePermissionRule): string =>
+  Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
+    ? `${rule.toolName}(${rule.ruleContent.replace(/[\\()]/g, "\\$&")})`
+    : rule.toolName;
 
 const formatClaudeRule = (rule: ClaudePermissionRule): string =>
   Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
@@ -240,36 +247,16 @@ const parseClaudeQuestions = (
       const labelOpt = trimmedText(opt.label);
       return Option.isSome(labelOpt) ? [{ opt, baseLabel: labelOpt.value }] : [];
     });
-    const counts = new Map<string, number>();
-    for (const { baseLabel } of rawOpts) {
-      counts.set(baseLabel, (counts.get(baseLabel) ?? 0) + 1);
-    }
-    const used = new Set<string>();
-    for (const { baseLabel } of rawOpts) {
-      if (counts.get(baseLabel) === 1) used.add(baseLabel);
-    }
-    const options: Array<QuestionOption> = [];
+    const labels = distinctLabels(rawOpts.map(({ baseLabel }) => baseLabel));
     const labelMap = new Map<string, string>();
-    for (let j = 0; j < rawOpts.length; j += 1) {
-      const { opt, baseLabel } = rawOpts[j]!;
-      let display: NonBlankString = baseLabel;
-      if ((counts.get(baseLabel) ?? 0) > 1) {
-        let suffix = j + 1;
-        let candidate = `${baseLabel} (${suffix})`;
-        while (used.has(candidate)) {
-          suffix += 1;
-          candidate = `${baseLabel} (${suffix})`;
-        }
-        display = Option.getOrElse(trimmedText(candidate), () => baseLabel);
-      }
-      used.add(display);
-      labelMap.set(display, opt.label);
-      options.push(
-        Predicate.isString(opt.description) && opt.description.trim().length > 0
-          ? QuestionOption.make({ label: display, description: opt.description.trim() })
-          : QuestionOption.make({ label: display }),
-      );
-    }
+    const options = rawOpts.map(({ opt }, index) => {
+      const label = labels[index]!;
+      labelMap.set(label, opt.label);
+      const description = opt.description?.trim();
+      return Predicate.isString(description) && description.length > 0
+        ? QuestionOption.make({ label, description })
+        : QuestionOption.make({ label });
+    });
     items.push(
       Predicate.isNotUndefined(header)
         ? QuestionItem.make({
@@ -491,7 +478,7 @@ const applyClaudeGrants = (
 ): void => {
   if (mode !== "default" || grants.length === 0) return;
 
-  const allowedRules: Array<string> = [...(options.allowedTools ?? [])];
+  const allowedRules: Array<string> = [];
   const extraDirs: Array<string> = [...(options.additionalDirectories ?? [])];
   let acceptEdits = false;
 
@@ -500,7 +487,7 @@ const applyClaudeGrants = (
       Match.tagsExhaustive({
         ClaudeAllowRules: (g) => {
           for (const rule of g.rules) {
-            const formatted = formatClaudeRule(rule);
+            const formatted = toClaudeRuleString(rule);
             if (!allowedRules.includes(formatted)) allowedRules.push(formatted);
           }
         },
@@ -518,7 +505,8 @@ const applyClaudeGrants = (
   }
 
   if (allowedRules.length > 0) {
-    options.allowedTools = allowedRules;
+    // Not `allowedTools`: the SDK joins those with commas, which commands can contain.
+    options.settings = { permissions: { allow: allowedRules } };
   }
   if (extraDirs.length > 0) {
     options.additionalDirectories = extraDirs;
@@ -803,10 +791,14 @@ const mapSdkMessage = Effect.fnUntraced(function* (
   if (msg.type === "rate_limit_event") {
     const decoded = decodeClaudeRateLimitEvent(msg.rate_limit_info);
     if (Option.isNone(decoded)) return [];
-    if (decoded.value.rejected) {
-      yield* Ref.set(refs.rejectedLimit, Option.some(decoded.value.window));
-    }
-    return [RateLimitUpdated.make({ harness: "claude", window: decoded.value.window })];
+    const { window, blocksTurn } = decoded.value;
+    // A limit that stopped applying must not explain a later, unrelated failure.
+    yield* Ref.update(refs.rejectedLimit, (current) =>
+      blocksTurn
+        ? Option.some(window)
+        : Option.filter(current, (blocking) => blocking.id !== window.id),
+    );
+    return [RateLimitUpdated.make({ harness: "claude", window })];
   }
 
   if (msg.type === "result") {
@@ -896,7 +888,12 @@ export const makeClaudeAdapter = (
         toTurnFailed(
           `Failed to fork Claude session: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
         ),
-    });
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: "30 seconds",
+        orElse: () => Effect.fail(toTurnFailed("Claude took too long to fork the conversation")),
+      }),
+    );
     const forkedSessionId = yield* decodeSessionId(result.sessionId).pipe(
       Effect.mapError((err) =>
         toTurnFailed(`Invalid sessionId returned by Claude forkSession: ${String(err)}`),

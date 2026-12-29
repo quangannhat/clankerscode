@@ -1,7 +1,7 @@
 import {
-  Array as Arr,
   Duration,
   Effect,
+  Equal,
   Fiber,
   Match,
   Option,
@@ -56,6 +56,8 @@ import {
   QuestionItem,
   QuestionOption,
   QuestionPrompt,
+  distinctLabels,
+  mergeSessionGrants,
   trimmedText,
   type SessionGrant,
 } from "./userRequests.ts";
@@ -548,46 +550,67 @@ const sendSelectedPermission = (
     },
   });
 
-const commandOf = Schema.decodeUnknownOption(
-  Schema.Union([
-    Schema.Struct({ command: Schema.String }),
-    Schema.Struct({ CommandLine: Schema.String }),
-  ]),
+const decodeShellInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    command: Schema.optionalKey(Schema.String),
+    CommandLine: Schema.optionalKey(Schema.String),
+    cwd: Schema.optionalKey(Schema.String),
+    workdir: Schema.optionalKey(Schema.String),
+    Cwd: Schema.optionalKey(Schema.String),
+  }),
+);
+const decodeEditInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    path: Schema.optionalKey(Schema.String),
+    filePath: Schema.optionalKey(Schema.String),
+    file_path: Schema.optionalKey(Schema.String),
+    TargetFile: Schema.optionalKey(Schema.String),
+  }),
 );
 
 /**
  * What "always allow" covers for a permission request; none when the request doesn't say
- * precisely enough what would run. The agent's own "always" option goes unused because
- * OpenCode remembers it for the whole project, not just this conversation.
+ * precisely enough what would run. Titles alone don't: OpenCode calls any two-file patch
+ * "2 files". The agent's own "always" option goes unused because OpenCode remembers it for
+ * the whole project, not just this conversation.
  */
-const callGrantOf = (params: unknown): Option.Option<AcpAllowCallGrant> => {
+const alwaysAllowOf = (params: unknown): Option.Option<AlwaysAllowOffer> => {
   if (!Predicate.isObject(params)) return Option.none();
   const toolCall = Predicate.isObject(params.toolCall) ? params.toolCall : params;
-  const kind = trimmedText(Predicate.isString(toolCall.kind) ? toolCall.kind : "other");
-  const subject =
-    toolCall.kind === "execute"
-      ? Option.map(commandOf(toolCall.rawInput), (input) =>
-          "command" in input ? input.command : input.CommandLine,
-        )
-      : Option.liftPredicate(toolCall.title, Predicate.isString);
-  return Option.all({
-    kind,
-    subject: Option.flatMap(subject, trimmedText),
-  }).pipe(Option.map((fields) => AcpAllowCallGrant.make(fields)));
+  const { kind, title, rawInput } = toolCall;
+  const offer = (label: string, subject: string) =>
+    Option.all({
+      label: trimmedText(`${label} for this conversation`),
+      kind: trimmedText(Predicate.isString(kind) ? kind : "other"),
+      subject: trimmedText(subject),
+    }).pipe(
+      Option.map((fields) =>
+        AlwaysAllowOffer.make({
+          label: fields.label,
+          grants: [AcpAllowCallGrant.make({ kind: fields.kind, subject: fields.subject })],
+        }),
+      ),
+    );
+
+  if (kind === "execute") {
+    return Option.flatMap(decodeShellInput(rawInput), (input) => {
+      const command = input.command ?? input.CommandLine;
+      const folder = input.cwd ?? input.workdir ?? input.Cwd ?? "";
+      return Predicate.isUndefined(command)
+        ? Option.none()
+        : offer("Allow this exact command", JSON.stringify([command, folder]));
+    });
+  }
+  if (kind === "edit") {
+    return Option.flatMap(decodeEditInput(rawInput), (input) => {
+      const path = input.path ?? input.filePath ?? input.file_path ?? input.TargetFile;
+      return Predicate.isUndefined(path) ? Option.none() : offer(`Allow edits to "${path}"`, path);
+    });
+  }
+  return Predicate.isString(title) && Predicate.isObject(rawInput)
+    ? offer(`Allow "${title}" with this exact input`, JSON.stringify([title, rawInput]))
+    : Option.none();
 };
-
-const isSameCall = (grant: SessionGrant, call: AcpAllowCallGrant): boolean =>
-  grant._tag === "AcpAllowCall" && grant.kind === call.kind && grant.subject === call.subject;
-
-const alwaysAllowOffer = (grant: AcpAllowCallGrant): AlwaysAllowOffer =>
-  AlwaysAllowOffer.make({
-    label: NonBlankString.make(
-      grant.kind === "execute"
-        ? "Allow this exact command for this conversation"
-        : `Allow "${grant.subject}" for this conversation`,
-    ),
-    grants: [grant],
-  });
 
 const sendCancelledPermission = (proc: AcpProcess, id: number | string): Effect.Effect<void> =>
   proc.send({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
@@ -618,41 +641,18 @@ const replyInteractionQuestion = Effect.fnUntraced(function* (
     return;
   }
 
-  const seenIds = new Set<string>();
-  const rawEntries: Array<{ readonly optionId: string; readonly baseLabel: string }> = [];
-  for (const opt of options) {
-    const optId = opt.optionId?.trim() ?? "";
-    if (optId.length === 0 || seenIds.has(optId)) {
+  const optionIds: Array<string> = [];
+  const names: Array<NonBlankString> = [];
+  for (const { optionId = "", name = "" } of options) {
+    const label = Option.orElse(trimmedText(name), () => trimmedText(optionId));
+    if (Option.isNone(label) || optionId.length === 0 || optionIds.includes(optionId)) {
       yield* sendCancelledPermission(proc, id);
       return;
     }
-    seenIds.add(optId);
-    rawEntries.push({ optionId: optId, baseLabel: opt.name?.trim() || optId });
+    optionIds.push(optionId);
+    names.push(label.value);
   }
-  const counts = new Map<string, number>();
-  for (const entry of rawEntries) {
-    counts.set(entry.baseLabel, (counts.get(entry.baseLabel) ?? 0) + 1);
-  }
-  const usedLabels = new Set<string>();
-  for (const entry of rawEntries) {
-    if (counts.get(entry.baseLabel) === 1) usedLabels.add(entry.baseLabel);
-  }
-  const validOptions: Array<{ readonly optionId: string; readonly label: NonBlankString }> = [];
-  for (let i = 0; i < rawEntries.length; i += 1) {
-    const entry = rawEntries[i]!;
-    let display = entry.baseLabel;
-    if ((counts.get(entry.baseLabel) ?? 0) > 1) {
-      let suffix = i + 1;
-      display = `${entry.baseLabel} (${suffix})`;
-      while (usedLabels.has(display)) {
-        suffix += 1;
-        display = `${entry.baseLabel} (${suffix})`;
-      }
-    }
-    usedLabels.add(display);
-    const label = Option.getOrElse(trimmedText(display), () => NonBlankString.make(entry.optionId));
-    validOptions.push({ optionId: entry.optionId, label });
-  }
+  const labels = distinctLabels(names);
 
   const questionId = yield* decodeNonBlank(toolCallId).pipe(Effect.orDie);
   const questionText = Option.getOrElse(trimmedText(title ?? ""), () =>
@@ -662,7 +662,7 @@ const replyInteractionQuestion = Effect.fnUntraced(function* (
     id: questionId,
     header: NonBlankString.make("Question"),
     question: questionText,
-    options: validOptions.map((o) => QuestionOption.make({ label: o.label })),
+    options: labels.map((label) => QuestionOption.make({ label })),
     multiSelect: false,
     allowFreeText: false,
   });
@@ -674,11 +674,9 @@ const replyInteractionQuestion = Effect.fnUntraced(function* (
   }
   const answer = response.answers.find((a) => a.questionId === questionId);
   const chosen = answer?.selectedLabels[0];
-  const matched = Predicate.isNotUndefined(chosen)
-    ? validOptions.find((o) => o.optionId === chosen || o.label === chosen)
-    : undefined;
-  if (Predicate.isNotUndefined(matched)) {
-    yield* sendSelectedPermission(proc, id, matched.optionId);
+  const optionId = optionIds[labels.findIndex((label) => label === chosen)];
+  if (Predicate.isNotUndefined(optionId)) {
+    yield* sendSelectedPermission(proc, id, optionId);
   } else {
     yield* sendCancelledPermission(proc, id);
   }
@@ -700,8 +698,10 @@ const replyElicitation = Effect.fnUntraced(function* (
     return;
   }
   const response = yield* onRequest(QuestionPrompt.make({ questions: parsed.value.questions }));
-  const result =
+  const answered =
     response._tag === "Answered" ? parsed.value.buildResponse(response.answers) : unanswered;
+  // Cancelling would end the turn just like declining.
+  const result = answered.action === "accept" ? answered : unanswered;
   yield* proc.send({ jsonrpc: "2.0", id, result });
 });
 
@@ -765,31 +765,29 @@ const replyPermission = Effect.fnUntraced(function* (
     return;
   }
 
-  const callGrant = callGrantOf(params);
+  const alwaysAllow = alwaysAllowOf(params);
   const grants = yield* Ref.get(grantsRef);
-  const alreadyAllowed = Option.exists(callGrant, (call) =>
-    grants.some((grant) => isSameCall(grant, call)),
+  // Merging adds nothing when the conversation already has the grant.
+  const alreadyAllowed = Option.exists(
+    alwaysAllow,
+    (offer) => mergeSessionGrants(grants, offer.grants).length === grants.length,
   );
 
   if (!alreadyAllowed && Predicate.isNotUndefined(onRequest)) {
     const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);
     const response = yield* onRequest(
-      Option.match(callGrant, {
+      Option.match(alwaysAllow, {
         onNone: () => ApprovalPrompt.make({ toolName, input: prompt.input }),
-        onSome: (grant) =>
-          ApprovalPrompt.make({
-            toolName,
-            input: prompt.input,
-            alwaysAllow: alwaysAllowOffer(grant),
-          }),
+        onSome: (offer) =>
+          ApprovalPrompt.make({ toolName, input: prompt.input, alwaysAllow: offer }),
       }),
     );
     if (response._tag !== "Allow" && response._tag !== "AllowAlways") {
       yield* sendDenyPermission(proc, id, options);
       return;
     }
-    if (response._tag === "AllowAlways" && Option.isSome(callGrant)) {
-      yield* Ref.update(grantsRef, (current) => Arr.append(current, callGrant.value));
+    if (response._tag === "AllowAlways" && Option.isSome(alwaysAllow)) {
+      yield* Ref.set(grantsRef, mergeSessionGrants(grants, alwaysAllow.value.grants));
     }
   }
 
@@ -825,9 +823,12 @@ const resolveToolName = (
     Effect.mapError((err) => toTurnFailed(`Invalid ACP tool name: ${String(err)}`)),
   );
 
+type ToolStartedEvent = typeof ToolStarted.Type;
+
 const mapSessionUpdate = Effect.fnUntraced(function* (
   params: Record<string, unknown>,
   toTurnFailed: FailTurn,
+  toolCallsRef: Ref.Ref<ReadonlyMap<string, ToolStartedEvent>>,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   const update = Predicate.isObject(params.update) ? params.update : params;
   const kind = update.sessionUpdate ?? update.type;
@@ -845,16 +846,29 @@ const mapSessionUpdate = Effect.fnUntraced(function* (
       Effect.mapError((err) => toTurnFailed(`Invalid ACP toolCallId: ${String(err)}`)),
     );
     const name = yield* resolveToolName(update, toTurnFailed);
-    return [ToolStarted.make({ toolCallId, name, input: update.rawInput ?? {} })];
+    const started = ToolStarted.make({ toolCallId, name, input: update.rawInput ?? {} });
+    yield* Ref.update(toolCallsRef, (calls) => new Map(calls).set(toolCallId, started));
+    return [started];
   }
 
   if (kind === "tool_call_update") {
-    if (update.status !== "completed" && update.status !== "failed") {
-      return [];
-    }
     const toolCallId = yield* decodeToolCallId(update.toolCallId).pipe(
       Effect.mapError((err) => toTurnFailed(`Invalid ACP toolCallId: ${String(err)}`)),
     );
+    if (update.status !== "completed" && update.status !== "failed") {
+      // OpenCode announces a call before its input is known, then repeats the input on progress.
+      const started = (yield* Ref.get(toolCallsRef)).get(toolCallId);
+      if (
+        Predicate.isUndefined(started) ||
+        !Predicate.isObject(update.rawInput) ||
+        Equal.equals(started.input, update.rawInput)
+      ) {
+        return [];
+      }
+      const updated = ToolStarted.make({ toolCallId, name: started.name, input: update.rawInput });
+      yield* Ref.update(toolCallsRef, (calls) => new Map(calls).set(toolCallId, updated));
+      return [updated];
+    }
     const contentText = extractAcpContentText(update.content).trim();
     if (update.status === "failed") {
       const error =
@@ -929,6 +943,7 @@ const mapFrame = Effect.fnUntraced(function* (
   harnessId: AcpHarness["id"],
   toTurnFailed: FailTurn,
   grantsRef: Ref.Ref<ReadonlyArray<SessionGrant>>,
+  toolCallsRef: Ref.Ref<ReadonlyMap<string, ToolStartedEvent>>,
   onRequest?: UserRequestHandler,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   return yield* Match.value(frame).pipe(
@@ -962,7 +977,7 @@ const mapFrame = Effect.fnUntraced(function* (
         }),
       Notification: (notif) =>
         notif.method === "session/update" && Predicate.isNotUndefined(notif.params)
-          ? mapSessionUpdate(notif.params, toTurnFailed)
+          ? mapSessionUpdate(notif.params, toTurnFailed, toolCallsRef)
           : noEvents,
       ErrorResponse: (res) =>
         res.id === promptRequestId
@@ -1336,6 +1351,7 @@ export const makeAcpAdapter = (
       Effect.gen(function* () {
         const activeSessionRef = yield* Ref.make(Option.none<SessionId>());
         const grantsRef = yield* Ref.make<ReadonlyArray<SessionGrant>>(request.grants ?? []);
+        const toolCallsRef = yield* Ref.make<ReadonlyMap<string, ToolStartedEvent>>(new Map());
 
         const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
           harness,
@@ -1431,6 +1447,7 @@ export const makeAcpAdapter = (
               harness.id,
               toTurnFailed,
               grantsRef,
+              toolCallsRef,
               onRequest,
             ),
           ),

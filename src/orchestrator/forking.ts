@@ -118,7 +118,8 @@ export const buildForkedChatSession = (params: {
     owner: OneOffSessionOwner.make({ title }),
     target: withTargetSessionId(source.target, forkedSessionId),
     cwd: source.cwd,
-    mode: source.mode,
+    // An approved plan and always-allow grants belong to the source conversation only.
+    mode: source.planApproved ? ("plan" as const) : source.mode,
     setup: "full" as const,
     forkedFrom: buildForkOrigin(source.id, sourceOwner, sourceName, now),
     archived: false,

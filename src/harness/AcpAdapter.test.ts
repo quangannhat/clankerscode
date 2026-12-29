@@ -137,20 +137,26 @@ describe("AcpAdapter", () => {
   };
 
   it("remembers an always-allowed command itself, matches it exactly, and only ever tells the agent once", async () => {
-    const shell = (command: string) => ({
+    const shell = (command: string, workdir = "/app") => ({
       toolCallId: "call-1",
       kind: "execute",
       title: "Run a command",
-      rawInput: { command },
+      rawInput: { command, workdir },
     });
     const { prompts, resultOf } = await runCapturing(
-      [permission(90, shell("ls")), permission(91, shell("ls")), permission(92, shell("ls -a"))],
+      [
+        permission(90, shell("ls")),
+        permission(91, shell("ls")),
+        permission(92, shell("ls -a")),
+        permission(93, shell("ls", "/other")),
+      ],
       () => ApprovalAllowAlways.make({}),
     );
     const once = { outcome: { outcome: "selected", optionId: "once" } };
     expect(prompts.map((prompt) => prompt._tag === "Approval" && prompt.input)).toEqual([
-      { command: "ls" },
-      { command: "ls -a" },
+      { command: "ls", workdir: "/app" },
+      { command: "ls -a", workdir: "/app" },
+      { command: "ls", workdir: "/other" },
     ]);
     expect([resultOf(90), resultOf(91), resultOf(92)]).toEqual([once, once, once]);
 
@@ -161,13 +167,91 @@ describe("AcpAdapter", () => {
         grants: [
           AcpAllowCallGrant.make({
             kind: NonBlankString.make("execute"),
-            subject: NonBlankString.make("ls"),
+            subject: NonBlankString.make(JSON.stringify(["ls", "/app"])),
           }),
         ],
       },
     );
     expect(saved.prompts).toEqual([]);
     expect(saved.resultOf(90)).toEqual(once);
+  });
+
+  it("asks again for another patch or tool input, and allows edits per file", async () => {
+    const patch = (patchText: string) => ({
+      toolCallId: "call-1",
+      kind: "edit",
+      title: "2 files",
+      rawInput: { patchText },
+    });
+    const edit = (path: string, content: string) => ({
+      toolCallId: "call-2",
+      kind: "edit",
+      title: path,
+      rawInput: { path, content },
+    });
+    const deleteIssue = (id: string) => ({
+      toolCallId: "call-3",
+      kind: "other",
+      title: "delete_issue",
+      rawInput: { id },
+    });
+    const { prompts } = await runCapturing(
+      [
+        permission(90, patch("a")),
+        permission(91, patch("b")),
+        permission(92, edit("a.txt", "1")),
+        permission(93, edit("a.txt", "2")),
+        permission(94, edit("b.txt", "1")),
+        permission(95, deleteIssue("A-1")),
+        permission(96, deleteIssue("A-1")),
+        permission(97, deleteIssue("A-2")),
+      ],
+      () => ApprovalAllowAlways.make({}),
+    );
+    expect(prompts.map((p) => p._tag === "Approval" && [p.toolName, p.alwaysAllow?.label])).toEqual(
+      [
+        ["2 files", undefined],
+        ["2 files", undefined],
+        ["a.txt", 'Allow edits to "a.txt" for this conversation'],
+        ["b.txt", 'Allow edits to "b.txt" for this conversation'],
+        ["delete_issue", 'Allow "delete_issue" with this exact input for this conversation'],
+        ["delete_issue", 'Allow "delete_issue" with this exact input for this conversation'],
+      ],
+    );
+  });
+
+  it("records a tool's input when it only arrives after the call starts", async () => {
+    const update = (fields: Record<string, unknown>) => ({
+      method: "session/update",
+      params: { update: { toolCallId: "call-1", ...fields } },
+    });
+    const progress = {
+      sessionUpdate: "tool_call_update",
+      status: "in_progress",
+      title: "ls",
+      rawInput: { command: "ls" },
+    };
+    const events = await Effect.runPromise(
+      Stream.runCollect(
+        makeAdapter(
+          fakeSpawn([
+            ...handshake,
+            update({ sessionUpdate: "tool_call", title: "bash", kind: "execute", rawInput: {} }),
+            update(progress),
+            update(progress),
+            update({ sessionUpdate: "tool_call_update", status: "completed" }),
+            { id: 3, result: { stopReason: "end_turn" } },
+          ]),
+        ).runTurn(request),
+      ),
+    );
+    expect(events).toMatchObject([
+      { _tag: "SessionReady" },
+      { _tag: "ToolStarted", name: "bash", input: {} },
+      { _tag: "ToolStarted", name: "bash", input: { command: "ls" } },
+      { _tag: "ToolSucceeded" },
+      { _tag: "TurnCompleted" },
+    ]);
   });
 
   it("does not offer always allow when the request doesn't say what would run", async () => {

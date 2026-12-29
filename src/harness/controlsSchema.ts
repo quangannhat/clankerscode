@@ -438,3 +438,12 @@ export const detectUsageLimitFailure = (
   }
   return formatUsageLimitError(harness);
 };
+
+const MAX_COMMAND_DESC_CHARS = 180;
+
+/** A slash command description, short enough for one menu row. */
+export const clipCommandDescription = (text: string): string => {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_COMMAND_DESC_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_COMMAND_DESC_CHARS - 1).trimEnd()}…`;
+};

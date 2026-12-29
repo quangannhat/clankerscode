@@ -485,11 +485,17 @@ describe("HarnessInfo decoders & probes", () => {
       });
       expect(Option.isSome(live)).toBe(true);
       if (Option.isSome(live)) {
-        expect(live.value.rejected).toBe(true);
+        expect(live.value.blocksTurn).toBe(true);
         expect(live.value.window.usedPercent).toBe(92);
         expect(live.value.window.limitHit).toBe(true);
         expect(live.value.window.resetsAt).toBe(1798527000 * 1000);
       }
+      const onExtraUsage = decodeClaudeRateLimitEvent({
+        status: "rejected",
+        rateLimitType: "five_hour",
+        isUsingOverage: true,
+      });
+      expect(Option.map(onExtraUsage, ({ blocksTurn }) => blocksTurn)).toEqual(Option.some(false));
     });
 
     it("scrubs emails from Claude usage probe failures", async () => {

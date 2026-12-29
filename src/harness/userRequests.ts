@@ -30,7 +30,10 @@ export type ClaudeAddDirectoriesGrant = typeof ClaudeAddDirectoriesGrant.Type;
 export const ClaudeAcceptEditsGrant = Schema.TaggedStruct("ClaudeAcceptEdits", {});
 export type ClaudeAcceptEditsGrant = typeof ClaudeAcceptEditsGrant.Type;
 
-/** Allows repeats of one exact ACP call: the same shell command, or the same kind of call with the same title. */
+/**
+ * Allows repeats of one ACP call. `subject` identifies it: a shell command with its folder, the
+ * file an edit changes, or any other tool with its exact input.
+ */
 export const AcpAllowCallGrant = Schema.TaggedStruct("AcpAllowCall", {
   kind: NonBlankString,
   subject: NonBlankString,
@@ -66,6 +69,11 @@ export const QuestionItem = Schema.Struct({
   options: Schema.Array(QuestionOption),
   multiSelect: Schema.Boolean,
   allowFreeText: Schema.Boolean,
+  /** Whether the bot needs an answer; the others can be left empty. */
+  required: Schema.Boolean.pipe(
+    Schema.withConstructorDefault(Effect.succeed(true)),
+    Schema.withDecodingDefaultKey(Effect.succeed(true)),
+  ),
 });
 export type QuestionItem = typeof QuestionItem.Type;
 
@@ -148,6 +156,22 @@ export const UserResponse = Schema.Union([
   PlanFinishReadOnly,
 ]);
 export type UserResponse = typeof UserResponse.Type;
+
+/** The same labels, with repeated ones numbered so an answer names exactly one option. */
+export const distinctLabels = (
+  labels: ReadonlyArray<NonBlankString>,
+): ReadonlyArray<NonBlankString> => {
+  const isRepeated = (label: string) => labels.filter((other) => other === label).length > 1;
+  const used = new Set<string>(labels.filter((label) => !isRepeated(label)));
+  return labels.map((label, index) => {
+    if (!isRepeated(label)) return label;
+    let suffix = index + 1;
+    while (used.has(`${label} (${suffix})`)) suffix += 1;
+    const numbered = NonBlankString.make(`${label} (${suffix})`);
+    used.add(numbered);
+    return numbered;
+  });
+};
 
 const grantKey = (grant: SessionGrant): string => JSON.stringify(grant);
 

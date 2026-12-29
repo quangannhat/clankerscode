@@ -26,12 +26,12 @@ import {
   SlashCommandOption,
   type HarnessCommandList,
   type HarnessModelStatus,
+  clipCommandDescription,
 } from "./controlsSchema.ts";
 import { NonBlankString, type HarnessError, type ThinkingLevel } from "./schema.ts";
 
 const DEFAULT_PROBE_TIMEOUT = Duration.seconds(20);
 const DEFAULT_COMMANDS_GRACE = Duration.millis(750);
-const MAX_COMMAND_DESC_CHARS = 180;
 
 const decodeNonBlank = Schema.decodeUnknownOption(NonBlankString);
 
@@ -278,12 +278,6 @@ const decodeRawAcpCommands = Schema.decodeUnknownOption(Schema.Array(RawAcpComma
 /** Commands that need a terminal or a browser sign-in, which these sessions don't have. */
 const INTERACTIVE_COMMANDS = new Set(["login", "logout"]);
 
-const clipDescription = (text: string): string => {
-  const trimmed = text.trim();
-  if (trimmed.length <= MAX_COMMAND_DESC_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_COMMAND_DESC_CHARS - 1).trimEnd()}…`;
-};
-
 /** Decodes an ACP `available_commands_update` list. */
 export const decodeAcpCommands = (raw: unknown, fetchedAt: number): HarnessCommandList => {
   const decoded = decodeRawAcpCommands(raw);
@@ -300,7 +294,7 @@ export const decodeAcpCommands = (raw: unknown, fetchedAt: number): HarnessComma
     if (Option.isNone(name) || seen.has(name.value)) continue;
     if (/\s/.test(name.value) || INTERACTIVE_COMMANDS.has(name.value)) continue;
     seen.add(name.value);
-    const description = clipDescription(item.description ?? "");
+    const description = clipCommandDescription(item.description ?? "");
     const argumentHint = item.input?.hint?.trim() ?? "";
     commands.push(
       argumentHint.length > 0

@@ -6,6 +6,8 @@ import {
   NonBlankString,
   QuestionItem,
   QuestionOption,
+  distinctLabels,
+  trimmedText,
   type QuestionAnswer,
 } from "./userRequests.ts";
 
@@ -69,46 +71,23 @@ interface BuiltChoices {
 }
 
 const buildDistinctChoices = (entries: ReadonlyArray<ChoiceEntry>): BuiltChoices => {
-  const baseLabels = entries.map((entry) => {
-    const titled = entry.title?.trim();
-    if (Predicate.isString(titled) && titled.length > 0) return titled;
-    const raw = entry.const.trim();
-    return raw.length > 0 ? raw : JSON.stringify(entry.const);
-  });
-  const counts = new Map<string, number>();
-  for (const label of baseLabels) {
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  const used = new Set<string>();
-  for (const label of baseLabels) {
-    if (counts.get(label) === 1) used.add(label);
-  }
+  const labels = distinctLabels(
+    entries.map((entry, index) =>
+      trimmedText(entry.title ?? "").pipe(
+        Option.orElse(() => trimmedText(entry.const)),
+        Option.getOrElse(() => NonBlankString.make(`Option ${index + 1}`)),
+      ),
+    ),
+  );
   const labelToValue = new Map<string, string>();
-  const options: Array<QuestionOption> = [];
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    const base = baseLabels[i]!;
-    let label = base;
-    if ((counts.get(base) ?? 0) > 1) {
-      let suffix = i + 1;
-      label = `${base} (${suffix})`;
-      while (used.has(label)) {
-        suffix += 1;
-        label = `${base} (${suffix})`;
-      }
-    }
-    used.add(label);
-    const validLabel = Option.getOrElse(decodeNonBlank(label), () =>
-      NonBlankString.make(`Option ${i + 1}`),
-    );
-    labelToValue.set(validLabel, entry.const);
-    const desc = entry.description?.trim();
-    options.push(
-      Predicate.isString(desc) && desc.length > 0
-        ? QuestionOption.make({ label: validLabel, description: desc })
-        : QuestionOption.make({ label: validLabel }),
-    );
-  }
+  const options = entries.map((entry, index) => {
+    const label = labels[index]!;
+    labelToValue.set(label, entry.const);
+    const description = entry.description?.trim();
+    return Predicate.isString(description) && description.length > 0
+      ? QuestionOption.make({ label, description })
+      : QuestionOption.make({ label });
+  });
   return { options, labelToValue };
 };
 
@@ -246,6 +225,7 @@ export const parseAcpElicitationForm = (params: unknown): Option.Option<ParsedAc
           options: choices ? [...choices.options] : [],
           multiSelect: property.type === "array",
           allowFreeText,
+          required: required.has(key),
         })
       : QuestionItem.make({
           id: idOpt.value,
@@ -253,6 +233,7 @@ export const parseAcpElicitationForm = (params: unknown): Option.Option<ParsedAc
           options: choices ? [...choices.options] : [],
           multiSelect: property.type === "array",
           allowFreeText,
+          required: required.has(key),
         });
 
     parsedFields.push({ key, id: idOpt.value, property, otherKey, choices, question: item });

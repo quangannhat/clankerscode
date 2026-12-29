@@ -18,6 +18,7 @@ import {
   type HarnessCommandList,
   type HarnessModelStatus,
   type HarnessUsageStatus,
+  clipCommandDescription,
 } from "./controlsSchema.ts";
 import { ClaudeThinkingLevel, NonBlankString, UsageWindow } from "./schema.ts";
 
@@ -37,7 +38,6 @@ export type ClaudeProbeQueryFn = (params: {
 }) => ClaudeProbeQueryHandle;
 
 const DEFAULT_PROBE_TIMEOUT = Duration.seconds(20);
-const MAX_COMMAND_DESC_CHARS = 180;
 
 const decodeNonBlank = Schema.decodeUnknownOption(NonBlankString);
 const decodeClaudeThinking = Schema.decodeUnknownOption(ClaudeThinkingLevel);
@@ -257,12 +257,6 @@ const isHeadlessClaudeCommand = (name: string): boolean => {
   return !CLAUDE_NON_HEADLESS_COMMANDS.has(name);
 };
 
-const clipDescription = (text: string): string => {
-  const trimmed = text.trim();
-  if (trimmed.length <= MAX_COMMAND_DESC_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_COMMAND_DESC_CHARS - 1).trimEnd()}…`;
-};
-
 /** Decodes `Query.supportedCommands()` defensively into `HarnessCommandList`. */
 export const decodeClaudeCommands = (raw: unknown, fetchedAt: number): HarnessCommandList => {
   const decoded = decodeRawClaudeCommands(raw);
@@ -281,7 +275,7 @@ export const decodeClaudeCommands = (raw: unknown, fetchedAt: number): HarnessCo
     if (!isHeadlessClaudeCommand(nameOpt.value)) continue;
     seen.add(nameOpt.value);
     const rawDesc = item.menuDescription?.trim() || item.description?.trim() || "";
-    const description = clipDescription(rawDesc);
+    const description = clipCommandDescription(rawDesc);
     const hint = item.argumentHint?.trim();
     commands.push(
       Predicate.isNotUndefined(hint) && hint.length > 0
@@ -488,6 +482,8 @@ const RawRateLimitInfoSchema = Schema.Struct({
   resetsAt: Schema.optionalKey(Schema.Number),
   rateLimitType: Schema.optionalKey(Schema.String),
   utilization: Schema.optionalKey(Schema.Number),
+  isUsingOverage: Schema.optionalKey(Schema.Boolean),
+  overageInUse: Schema.optionalKey(Schema.Boolean),
 });
 const decodeRawRateLimitInfo = Schema.decodeUnknownOption(RawRateLimitInfoSchema);
 
@@ -506,7 +502,7 @@ const RATE_LIMIT_LABELS: Readonly<Record<string, string>> = {
  */
 export const decodeClaudeRateLimitEvent = (
   raw: unknown,
-): Option.Option<{ readonly window: UsageWindow; readonly rejected: boolean }> => {
+): Option.Option<{ readonly window: UsageWindow; readonly blocksTurn: boolean }> => {
   const decoded = decodeRawRateLimitInfo(raw);
   if (Option.isNone(decoded)) return Option.none();
   const info = decoded.value;
@@ -532,7 +528,8 @@ export const decodeClaudeRateLimitEvent = (
   const label = RATE_LIMIT_LABELS[type] ?? type.replaceAll("_", " ");
   return Option.some({
     window: buildUsageWindow(type, label, usedPercent, resetsAt, rejected),
-    rejected,
+    // On extra usage, the turn goes on past a used-up window.
+    blocksTurn: rejected && info.isUsingOverage !== true && info.overageInUse !== true,
   });
 };
 
