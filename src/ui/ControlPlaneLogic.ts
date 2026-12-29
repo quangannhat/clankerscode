@@ -2433,6 +2433,33 @@ const decodeCreateWorkTaskInput = Schema.decodeUnknownOption(CreateWorkTaskInput
 const decodeDispatchWorkTaskInput = Schema.decodeUnknownOption(DispatchWorkTaskInput);
 const decodeBotId = Schema.decodeUnknownOption(BotId);
 
+/** Whether the conversation this chat was forked from is still on screen, and not being edited. */
+const isStillOnForkSource = (model: ControlPlaneModel, fork: ChatSession): boolean => {
+  const { selection } = model;
+  const origin = fork.forkedFrom;
+  if (
+    Predicate.isUndefined(origin) ||
+    model.workspaceArea !== "projects" ||
+    model.sidebarTab !== "sessions"
+  ) {
+    return false;
+  }
+  // An edit of something else isn't on screen, so it doesn't count.
+  const isEditing = (item: EditedItem) => itemEditFor(model.itemEdit, item)._tag !== "Closed";
+  return Match.value(origin).pipe(
+    Match.tagsExhaustive({
+      Bot: ({ sourceBotId: botId }) =>
+        selection._tag === "Bot" &&
+        selection.botId === botId &&
+        !isEditing(EditedBot.make({ botId })),
+      OneOff: ({ sourceSessionId: chatSessionId }) =>
+        selection._tag === "ChatSession" &&
+        selection.chatSessionId === chatSessionId &&
+        !isEditing(EditedChatSession.make({ chatSessionId })),
+    }),
+  );
+};
+
 /**
  * Host-agnostic Effect UI logic for the control plane.
  * Finish with `Html.component(ControlPlaneLogic)` for web or `OpenTui.component(ControlPlaneLogic)` for terminal.
@@ -2543,6 +2570,7 @@ export const ControlPlaneLogic = Component.define({
       const task = $.model.tasks.find((t) => t.id === taskId);
       const fallback = () =>
         $.evolve({
+          workspaceArea: "projects",
           sidebarTab: "sessions",
           drawer: closedDrawer(),
           error: null,
@@ -2555,6 +2583,7 @@ export const ControlPlaneLogic = Component.define({
             return Predicate.isNotUndefined(bot)
               ? $.evolve({
                   ...switchProject($.model, bot.projectId),
+                  workspaceArea: "projects",
                   sidebarTab: "sessions",
                   drawer: closedDrawer(),
                   selection: SelectionBot.make({ botId: bot.id }),
@@ -2569,6 +2598,7 @@ export const ControlPlaneLogic = Component.define({
             return Predicate.isNotUndefined(oneOff)
               ? $.evolve({
                   ...switchProject($.model, oneOff.projectId),
+                  workspaceArea: "projects",
                   sidebarTab: "sessions",
                   drawer: closedDrawer(),
                   selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
@@ -3052,15 +3082,18 @@ export const ControlPlaneLogic = Component.define({
     RequestedForkSession: ($, { chatSessionId }) =>
       $.evolve({ error: null }).run(ForkChatSession.make({ chatSessionId })),
     ChatSessionForked: ($, { session, copiedTasks }) => {
-      const tasks = copiedTasks.reduce(upsertById, [...$.model.tasks]);
-      return $.evolve({
+      const added = {
         chatSessions: upsertChatSession($.model.chatSessions, session),
-        tasks,
+        tasks: copiedTasks.reduce(upsertById, [...$.model.tasks]),
+        collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "one_off"),
+      };
+      // Forking takes a while. If you moved on or started an edit, the fork just joins the sidebar.
+      if (!isStillOnForkSource($.model, session)) return $.evolve(added);
+      return $.evolve({
+        ...added,
         selectedProjectId: session.projectId,
         selection: SelectionChatSession.make({ chatSessionId: session.id }),
         sidebarTab: "sessions",
-        collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "one_off"),
-        itemEdit: ItemEditClosed.make({}),
         error: null,
       });
     },

@@ -2634,13 +2634,23 @@ describe("bot notes", () => {
           yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "go" }),
         );
 
+        // Another harness starts a new conversation, which the approval doesn't cover
+        yield* orch.updateChatSession({
+          chatSessionId: oneOff.id,
+          title: decodeNonBlank("Plan chat"),
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
+        });
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "elsewhere" }),
+        );
+
         yield* Fiber.interrupt(sub);
         return { reviewerApproveExit, ownAfterResetMode };
       }).pipe(Effect.provide(layer)),
     );
 
     expect(reviewerApproveExit && Exit.isFailure(reviewerApproveExit)).toBe(true);
-    // Requests: [rev plan, rev next, own plan, own implement, own fresh, oneOff plan, oneOff go]
+    // Requests: [rev plan, rev next, own plan, own implement, own fresh, oneOff plan, oneOff go, oneOff elsewhere]
     expect(
       seenRequests.map((r) => ({ mode: r.mode, allowPlanApproval: r.allowPlanApproval })),
     ).toEqual([
@@ -2651,6 +2661,7 @@ describe("bot notes", () => {
       { mode: "plan", allowPlanApproval: true },
       { mode: "plan", allowPlanApproval: true },
       { mode: "default", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
     ]);
     expect(ownAfterResetMode).toBe("plan");
   });

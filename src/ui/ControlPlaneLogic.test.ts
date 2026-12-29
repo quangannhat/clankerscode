@@ -79,6 +79,7 @@ import {
   LoadJiraLinks,
   LoadJiraProjects,
   LoadJiraStatuses,
+  LoadRoutines,
   LoadSlashCommands,
   SyncJiraCopies,
   UnlinkJiraProject,
@@ -613,9 +614,17 @@ describe("ControlPlaneLogic", () => {
           { id: "sub-1", description: "Find callers", status: "completed", totalTokens: 1200 },
         ]);
 
-        s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" })).send(
-          ControlPlaneMessage.OpenedTask({ taskId }),
-        );
+        s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" }))
+          .send(ControlPlaneMessage.SelectedRoutinesView())
+          .resolve(
+            LoadRoutines,
+            ControlPlaneMessage.LoadedRoutines({
+              result: { routinesDir: "/tmp/routines", routines: [], loadErrors: [] },
+            }),
+          )
+          .send(ControlPlaneMessage.OpenedTask({ taskId }));
+        // The "Needs you" banner shows on every page, so opening a run also leaves Routines or Usage.
+        expect(s.model.workspaceArea).toBe("projects");
         // Runs belong to a bot's session, so opening one jumps to that bot on the Sessions tab
         expect(s.model.sidebarTab).toBe("sessions");
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
@@ -1830,6 +1839,10 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
                   name: NonBlankString.make("code-review"),
                   description: "Review diff",
                 }),
+                SlashCommandOption.make({
+                  name: NonBlankString.make("code"),
+                  description: "Write it",
+                }),
               ],
               fetchedAt: 100,
             }),
@@ -1842,7 +1855,15 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
           "compact",
           "code-review",
+          "code",
         ]);
+        // An exact name comes first, wherever the harness listed it.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/code" }));
+        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
+          "code",
+          "code-review",
+        ]);
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
         s.send(ControlPlaneMessage.MovedSlashSelection({ delta: 1 }));
         expect(activeSlashMenu(s.model).activeIndex).toBe(1);
         s.send(ControlPlaneMessage.AcceptedSlashCommand());

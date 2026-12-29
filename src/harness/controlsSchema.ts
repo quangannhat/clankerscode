@@ -298,25 +298,28 @@ export const slashQueryOf = (prompt: string): Option.Option<string> => {
   return Option.some(rest);
 };
 
-/** Filters slash commands case-insensitively, preferring prefix matches over substring matches. */
+/** Filters slash commands case-insensitively: an exact name first, then prefix, then substring matches. */
 export const filterSlashCommands = (
   commands: ReadonlyArray<SlashCommandOption>,
   query: string,
 ): ReadonlyArray<SlashCommandOption> => {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return commands;
+  const exact: Array<SlashCommandOption> = [];
   const prefix: Array<SlashCommandOption> = [];
   const contains: Array<SlashCommandOption> = [];
   for (const cmd of commands) {
     const name = cmd.name.toLowerCase();
     const desc = cmd.description.toLowerCase();
-    if (name.startsWith(needle)) {
+    if (name === needle) {
+      exact.push(cmd);
+    } else if (name.startsWith(needle)) {
       prefix.push(cmd);
     } else if (name.includes(needle) || desc.includes(needle)) {
       contains.push(cmd);
     }
   }
-  return [...prefix, ...contains];
+  return [...exact, ...prefix, ...contains];
 };
 
 export const USAGE_WARNING_THRESHOLD = 80;

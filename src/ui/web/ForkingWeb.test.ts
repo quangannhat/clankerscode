@@ -395,6 +395,40 @@ describe("ControlPlaneWeb forking", () => {
         s.send(ControlPlaneMessage.ToggledSidebarGroup({ group: "one_off" }));
         expect(s.model.collapsedSidebarGroups).toContain("one_off");
 
+        // Editing or looking elsewhere when the fork arrives: it is listed, and nothing else moves.
+        const forkArrives = () =>
+          s
+            .send(ControlPlaneMessage.RequestedForkSession({ chatSessionId: src.id }))
+            .resolve(
+              ForkChatSession,
+              ControlPlaneMessage.ChatSessionForked({ session: forked, copiedTasks: [] }),
+            );
+        s.send(ControlPlaneMessage.SelectedBot({ botId: bot.id }));
+        forkArrives();
+        expect(s.model.selection).toEqual({ _tag: "Bot", botId: bot.id });
+        expect(s.model.chatSessions.map((c) => c.id)).toContain(forked.id);
+        s.send(ControlPlaneMessage.SelectedChatSession({ chatSessionId: src.id }))
+          .send(
+            ControlPlaneMessage.StartedEditing({
+              item: { _tag: "ChatSession", chatSessionId: src.id },
+            }),
+          )
+          .send(ControlPlaneMessage.ChangedEditName({ value: "Half-typed" }));
+        forkArrives();
+        expect(s.model.itemEdit).toMatchObject({ _tag: "Editing", name: "Half-typed" });
+        expect(s.model.selection).toEqual({ _tag: "ChatSession", chatSessionId: src.id });
+
+        s.send(ControlPlaneMessage.CancelledEdit()).send(
+          ControlPlaneMessage.SelectedTab({ tab: "tasks" }),
+        );
+        forkArrives();
+        expect(s.model.sidebarTab).toBe("tasks");
+        expect(s.model.selection).toEqual({ _tag: "ChatSession", chatSessionId: src.id });
+
+        // Still on the source: open the fork.
+        s.send(ControlPlaneMessage.SelectedTab({ tab: "sessions" })).send(
+          ControlPlaneMessage.ToggledSidebarGroup({ group: "one_off" }),
+        );
         s.send(ControlPlaneMessage.RequestedForkSession({ chatSessionId: src.id }))
           .expectExact(ForkChatSession)
           .resolve(

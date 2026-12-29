@@ -1925,6 +1925,8 @@ export class Orchestrator extends Context.Service<
                       target: nextTarget,
                       grants: startsOver ? [] : latest.grants,
                       planApproved: startsOver ? false : latest.planApproved,
+                      // The approval covered the old conversation only; the new one plans again.
+                      mode: startsOver && latest.planApproved ? "plan" : latest.mode,
                       updatedAt: now,
                     });
                     return [next, new Map(m).set(existing.id, next)] as const;
