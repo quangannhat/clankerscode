@@ -1,0 +1,205 @@
+namespace clankers
+
+priv fn prompted(harness: Harness, text: str) -> Event {
+    .Prompted(Prompt { harness, model: "", access: .Plan, text: text.clone() })
+}
+
+test "status follows the last event" {
+    assert status([]) == .Idle
+    assert status([.Created("C:/work")]) == .Idle
+    assert status([prompted(.Claude, "hi"), .Text("he")]) == .Running
+    assert status([prompted(.Claude, "hi"), .Done]) == .Idle
+    assert status([prompted(.Claude, "hi"), .Failed("no")]) == .Failed
+}
+
+test "a title is the first line of the first prompt, cut between characters" {
+    assert title([.Created("C:/work")]) == "New thread"
+    assert title([prompted(.Claude, "Fix it\nplease")]) == "Fix it"
+    let long = title([prompted(.Claude, "ééééééééééééééééééééééééééééééééééééééé")])
+    assert long.ends_with("…") && long.len() <= 63
+}
+
+test "a finished thread has no pending turn" {
+    assert pending_turn([prompted(.Claude, "hi"), .Done]) == .None
+}
+
+test "the same harness resumes its own session with nothing repeated" {
+    let log: Vec<Event> = [
+        .Created("C:/work"), prompted(.Claude, "one"), .Session("c1"), .Text("first"), .Done, prompted(.Claude, "two"),
+    ]
+    let .Some(turn) = pending_turn(log) else { assert false; return }
+    assert turn.project == "C:/work"
+    assert turn.resume == .Some("c1")
+    assert turn.missed == ""
+    assert launch(turn, "err").stdin == "two"
+}
+
+test "a handoff carries only what the target harness missed" {
+    let log: Vec<Event> = [
+        .Created("C:/work"),
+        prompted(.Claude, "one"), .Session("c1"), .Text("first"), .Done,
+        prompted(.Antigravity, "two"), .Session("g1"), .Tool { name: "read_file", detail: "a.txt" }, .Text("second"), .Done,
+        prompted(.Claude, "three"),
+    ]
+    let .Some(turn) = pending_turn(log) else { assert false; return }
+    assert turn.resume == .Some("c1")
+    assert turn.missed == "User: two\n\nGemini: \n[read_file a.txt]\nsecond"
+    let stdin = launch(turn, "err").stdin
+    assert stdin.contains("second") && !stdin.contains("first") && stdin.ends_with("three")
+}
+
+test "a turn that failed before getting a session is handed over again" {
+    let log: Vec<Event> = [prompted(.Claude, "one"), .Failed("offline"), prompted(.Claude, "two")]
+    let .Some(turn) = pending_turn(log) else { assert false; return }
+    assert turn.resume == .None
+    assert turn.missed.contains("one") && turn.missed.contains("offline")
+}
+
+test "a stopped turn is handed over, because its harness may not have saved it" {
+    let log: Vec<Event> = [
+        prompted(.Claude, "one"), .Session("c1"), .Text("first"), .Done,
+        prompted(.Claude, "two"), .Session("c1"), .Text("half"), .Stopped,
+        prompted(.Claude, "three"),
+    ]
+    let .Some(turn) = pending_turn(log) else { assert false; return }
+    assert turn.resume == .Some("c1")
+    assert turn.missed.contains("half") && !turn.missed.contains("first")
+}
+
+test "a long handoff keeps its end" {
+    let log: Vec<Event> = [prompted(.Claude, "start"), .Session("c1"), .Text("é".repeat(9_000)), .Text("END"), .Done, prompted(.Antigravity, "go")]
+    let .Some(turn) = pending_turn(log) else { assert false; return }
+    assert turn.missed.len() < MAX_HANDOFF + 100
+    assert turn.missed.ends_with("END") && !turn.missed.contains("start")
+}
+
+test "each harness gets its own flags" {
+    let claude = Turn {
+        prompt: Prompt { harness: .Claude, model: "opus", access: .Edit, text: "go" },
+        project: "C:/work", resume: .Some("c1"), missed: "",
+    }
+    let args = launch(claude, "err").command.args
+    assert args.contains("--model=opus") && args.contains("--permission-mode=acceptEdits") && args.contains("--resume=c1")
+    let gemini = Turn {
+        prompt: Prompt { harness: .Antigravity, model: "", access: .Plan, text: "--help" },
+        project: "C:/work", resume: .None, missed: "",
+    }
+    let plan = launch(gemini, "err")
+    assert plan.command.args == ["--output-format=stream-json", "--mode=plan", "-p=--help"]
+    assert plan.stdin == "" && plan.command.cwd == "C:/work"
+}
+
+priv fn one(harness: Harness, line: str) -> Vec<Event> { parse_line(harness, std.bytes.of_str(line)) }
+
+test "claude lines become events" {
+    assert one(.Claude, r#"{"type":"system","subtype":"init","session_id":"s1"}"#) == [.Session("s1")]
+    assert one(.Claude, r#"{"type":"system","subtype":"status","session_id":"s1"}"#) == []
+    assert one(.Claude, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\n"}},"parent_tool_use_id":null}"#) == [.Text("a\n")]
+    assert one(.Claude, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}},"parent_tool_use_id":"t1"}"#) == []
+    assert one(.Claude, r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","name":"Read","input":{"limit":3,"file_path":"note.txt"}}]}}"#) == [.Tool { name: "Read", detail: "note.txt" }]
+    assert one(.Claude, r#"{"type":"result","is_error":false,"result":"x"}"#) == [.Done]
+    assert one(.Claude, r#"{"type":"result","is_error":true,"result":"Not logged in"}"#) == [.Failed("Not logged in")]
+    assert one(.Claude, "warning: not json") == []
+}
+
+test "antigravity lines become events" {
+    assert one(.Antigravity, r#"{"event":"init","conversation_id":"g1","init":{}}"#) == [.Session("g1")]
+    assert one(.Antigravity, r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input"}}"#) == []
+    assert one(.Antigravity, r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"beep"}}"#) == [.Text("beep")]
+    assert one(.Antigravity, r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"a"}}}}"#) == [.Tool { name: "read_file", detail: "a" }]
+    assert one(.Antigravity, r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"a"}}}}"#) == []
+    assert one(.Antigravity, r#"{"event":"result","result":{"status":"SUCCESS"}}"#) == [.Done]
+    assert one(.Antigravity, r#"{"event":"result","result":{"status":"ERROR","error":"quota"}}"#) == [.Failed("quota")]
+}
+
+test "split lines wait for their end and neighbouring text is joined" {
+    let delta = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"a"}}"#
+    let (events, rest) = take_events(.Antigravity, std.bytes.of_str("$delta\n$delta\r\n{\"event\":"))
+    assert events == [.Text("aa")]
+    assert std.text.from_utf8(rest)? == "{\"event\":"
+}
+
+test "threads survive a restart and an interrupted turn is failed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let hub = std.sync.Shared.new_mutex(load()?)
+        defer std.sync.Shared.release_mutex(move hub)
+        let id = create_thread(hub, "C:/work")?
+        begin_turn(hub, id, Prompt { harness: .Claude, model: "", access: .Plan, text: "hi" })?
+        let refused = try {
+            begin_turn(hub, id, Prompt { harness: .Claude, model: "", access: .Plan, text: "again" })?
+            false
+        } catch {
+            Refusal.Busy => true
+            _ => ?
+        }
+        assert refused
+        let again = load()?
+        assert again.threads.len() == 1
+        assert again.threads[0].log.len() == 3
+        assert status(again.threads[0].log) == .Failed
+    }
+}
+
+test "a queued turn stops at once and is never claimed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let hub = std.sync.Shared.new_mutex(load()?)
+        defer std.sync.Shared.release_mutex(move hub)
+        let id = create_thread(hub, "C:/work")?
+        begin_turn(hub, id, Prompt { harness: .Claude, model: "", access: .Plan, text: "hi" })?
+        stop_turn(hub, id)?
+        assert thread_status(hub, id)? == .Idle
+        assert claim(hub, id) == .None
+        begin_turn(hub, id, Prompt { harness: .Claude, model: "", access: .Plan, text: "again" })?
+        assert claim(hub, id).is_some()
+        assert claim(hub, id) == .None
+    }
+}
+
+test "a half-written line costs one event, not the thread" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all(DATA_DIR)?
+        std.sys.write_text("$DATA_DIR/3.ndjson", "\n{\"type\":\"created\",\"project\":\"p\"}\n{\"type\":\"te")?
+        let hub = std.sync.Shared.new_mutex(load()?)
+        defer std.sync.Shared.release_mutex(move hub)
+        begin_turn(hub, 3, Prompt { harness: .Claude, model: "", access: .Plan, text: "hi" })?
+        let again = load()?
+        assert again.threads[0].log.len() == 3
+        assert title(again.threads[0].log) == "hi"
+    }
+}
+
+test "only this machine's own page is served" {
+    assert !is_foreign(.Some("localhost:4141"), .None, 4141)
+    assert !is_foreign(.Some("127.0.0.1:4141"), .Some("http://127.0.0.1:4141"), 4141)
+    assert is_foreign(.Some("evil.example:4141"), .None, 4141)
+    assert is_foreign(.Some("localhost:4141"), .Some("https://evil.example"), 4141)
+    assert is_foreign(.Some("localhost:4141"), .Some("null"), 4141)
+    assert is_foreign(.None, .None, 4141)
+}
+
+priv fn post(path: str, body: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.post(path).host("localhost:80").body_json(body))
+}
+
+test "the API creates a thread, queues its prompt and refuses a second one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("work")?
+        let hub = std.sync.Shared.new_mutex(load()?)
+        defer std.sync.Shared.release_mutex(move hub)
+        let queue: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move queue)
+        provide { App.Live(hub, queue, 80, "work") } {
+            assert post("/api/threads", r#"{"project":"nowhere"}"#).status == 400
+            assert post("/api/threads", r#"{"project":"work"}"#).status == 201
+            let prompt = r#"{"harness":"claude","model":"","access":"plan","text":"hi"}"#
+            assert post("/api/threads/9/prompt", prompt).status == 404
+            assert post("/api/threads/1/prompt", r#"{"harness":"claude","model":"","access":"plan","text":" "}"#).status == 400
+            assert post("/api/threads/1/prompt", prompt).status == 204
+            assert post("/api/threads/1/prompt", prompt).status == 409
+            assert queue.len() == 1
+            let page = http.call_req(http.TestReq.get("/api/threads/1/events/1").host("localhost:80")).body_text()?
+            assert page == r#"{"events":[{"type":"prompted","prompt":{"harness":"claude","model":"","access":"plan","text":"hi"}}],"status":"running"}"#
+            assert http.call_req(http.TestReq.get("/api/threads").host("evil.example")).status == 403
+        }
+    }
+}

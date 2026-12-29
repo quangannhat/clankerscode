@@ -1,0 +1,322 @@
+/* Tokens come from src/ui/web/styles.css; the two agent colours are the logo's two heads. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0d11;
+  --surface: #12151c;
+  --raised: #181c26;
+  --hover: #1e2432;
+  --border: #262c3a;
+  --fg: #e8ecf4;
+  --muted: #8b95a9;
+  --claude: #d9824b;
+  --antigravity: #5fb3a6;
+  --bulb: #ffd166;
+  --danger: #f87171;
+  --mono: ui-monospace, Consolas, Menlo, monospace;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    14px/1.55 system-ui,
+    "Segoe UI",
+    sans-serif;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button,
+select,
+input {
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 10px;
+}
+button {
+  cursor: pointer;
+}
+button:hover {
+  background: var(--hover);
+}
+:focus-visible {
+  outline: 2px solid var(--bulb);
+  outline-offset: 1px;
+}
+
+aside {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+aside header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+}
+aside header strong {
+  font-size: 16px;
+  flex: 1;
+}
+nav h2 {
+  margin: 14px 12px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% - 12px);
+  margin: 1px 6px;
+  background: none;
+  border-color: transparent;
+  text-align: left;
+}
+nav button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+nav button[aria-current] {
+  background: var(--hover);
+}
+nav button::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border);
+}
+nav button.running::before {
+  background: var(--bulb);
+  animation: blink 1s steps(2) infinite;
+}
+nav button.failed::before {
+  background: var(--danger);
+}
+@keyframes blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+}
+#bar {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--border);
+}
+#bar h1 {
+  margin: 0;
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#project-path {
+  color: var(--muted);
+  font: 12px var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#log {
+  overflow-y: auto;
+  padding: 24px;
+}
+#log > * {
+  max-width: 780px;
+  margin-inline: auto;
+}
+.empty {
+  text-align: center;
+  color: var(--muted);
+  padding-top: 9vh;
+}
+.prompt {
+  width: fit-content;
+  margin: 24px max(0px, calc((100% - 780px) / 2)) 14px auto !important;
+  padding: 9px 14px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 12px 12px 3px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.speaker {
+  color: var(--agent);
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+.speaker small {
+  color: var(--muted);
+  font-weight: 400;
+  margin-left: 6px;
+}
+.claude {
+  --agent: var(--claude);
+}
+.antigravity {
+  --agent: var(--antigravity);
+}
+.text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-block: 6px;
+}
+.text pre {
+  background: #0d1016;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.text code {
+  font: 12.5px var(--mono);
+  background: var(--raised);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.text pre code {
+  background: none;
+  padding: 0;
+}
+.tool {
+  color: var(--muted);
+  font: 12px/1.7 var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool b {
+  color: var(--agent);
+  font-weight: 600;
+}
+.failed-note {
+  color: var(--danger);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-block: 8px;
+}
+.stopped-note {
+  color: var(--muted);
+  margin-block: 8px;
+}
+#working {
+  color: var(--muted);
+  margin: 8px 0 0;
+}
+#working::before {
+  content: "● ";
+  color: var(--bulb);
+  animation: blink 1s steps(2) infinite;
+}
+
+#composer {
+  width: min(828px, 100%);
+  margin-inline: auto;
+  padding: 0 24px 20px;
+}
+#project-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+#project {
+  flex: 1;
+  min-width: 0;
+  font: 12.5px var(--mono);
+  color: var(--fg);
+}
+#text {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 13px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+#notice {
+  flex: 1;
+  color: var(--danger);
+  font-size: 13px;
+}
+#send {
+  background: var(--claude);
+  border-color: var(--claude);
+  color: #1a1d24;
+  font-weight: 650;
+}
+#composer.antigravity #send {
+  background: var(--antigravity);
+  border-color: var(--antigravity);
+}
+#send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 720px) {
+  body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  aside {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    max-height: 32vh;
+  }
+  #log {
+    padding: 16px;
+  }
+  #bar {
+    padding: 10px 16px;
+  }
+  #composer {
+    padding: 0 16px 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+  }
+}

@@ -1,0 +1,246 @@
+/// Holds every thread in memory, writes each event through to disk, and runs turns.
+namespace clankers
+
+const DATA_DIR: str = ".data/threads"
+/// Turns that can run at once.
+pub const WORKERS: u64 = 4
+const POLL_NS: u64 = 200_000_000
+const EXIT_GRACE_NS: u64 = 5_000_000_000
+
+/// What the workers are doing with a thread. A thread whose status is `Running` while its worker
+/// is `Unclaimed` is waiting in the queue.
+@derive(Copy, Eq)
+pub enum Worker { Unclaimed, Running, Stopping }
+
+pub struct Thread {
+    pub id: u64
+    pub log: Vec<Event>
+    pub worker: Worker
+}
+
+pub struct Hub {
+    pub threads: Vec<Thread>
+    pub closing: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { NoThread, Busy }
+
+priv fn log_path(id: u64) -> str { "$DATA_DIR/$id.ndjson" }
+
+/// Reads every thread. A turn that was running when the server died is marked failed.
+pub fn load() -> Hub needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(DATA_DIR)?
+    let threads: Vec<Thread> = []
+    for entry in std.sys.Fs.list(DATA_DIR)? {
+        if !entry.name.ends_with(".ndjson") { continue }
+        let id = std.num.parse_u64(entry.name[0..entry.name.len() - 7]) ?? continue
+        let log: Vec<Event> = []
+        for line in std.sys.Fs.read_text(log_path(id))?.lines() {
+            if line.is_empty() { continue }
+            // A crash or a full disk can leave half a line. It costs that event, not the thread.
+            match try std.json.decode<Event>(line) {
+                .Ok(event) => log.push(move event),
+                .Err(_) => std.sys.Stdio.eprintln("thread $id: skipped a damaged line"),
+            }
+        }
+        threads.push(Thread { id, log: move log, worker: .Unclaimed })
+    }
+    threads.sort_by { a, b => a.id.cmp(b.id) }
+    for thread in mut threads {
+        if status(thread.log) == .Running {
+            record(mut thread, [.Failed("The server stopped during this turn.")])?
+        }
+    }
+    Hub { threads: move threads, closing: false }
+}
+
+/// Appends to disk first, so memory never holds an event that a restart would lose. Each event
+/// starts a new line, so one that was cut short can't spoil the next.
+priv fn record(mut thread: Thread, move events: Vec<Event>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = ""
+    for event in events { lines.push("\n${std.json.encode(event)}") }
+    let file = std.sys.Fs.open(log_path(thread.id), .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(lines))?
+    for event in move events { thread.log.push(move event) }
+}
+
+priv fn find(hub: Hub, id: u64) -> u64 fails { Refusal } {
+    for i in 0..hub.threads.len() {
+        if hub.threads[i].id == id { return i }
+    }
+    fail Refusal.NoThread
+}
+
+pub fn create_thread(hub: Shared<Mutex<Hub>>, project: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    hub.with_mutex { mut h =>
+        let id: u64 = if h.threads.is_empty() { 1 } else { h.threads[h.threads.len() - 1].id + 1 }
+        let thread = Thread { id, log: [], worker: .Unclaimed }
+        record(mut thread, [.Created(project.clone())])?
+        h.threads.push(move thread)
+        id
+    }
+}
+
+/// Records the prompt, which makes the thread `Running`. The caller then queues the id.
+pub fn begin_turn(hub: Shared<Mutex<Hub>>, id: u64, move prompt: Prompt) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    hub.with_mutex { mut h =>
+        let i = find(h, id)?
+        if status(h.threads[i].log) == .Running { fail Refusal.Busy }
+        record(mut h.threads[i], [.Prompted(move prompt)])?
+    }
+}
+
+/// Ends a queued turn at once, and asks the worker to end a running one.
+pub fn stop_turn(hub: Shared<Mutex<Hub>>, id: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    hub.with_mutex { mut h =>
+        let i = find(h, id)?
+        if h.threads[i].worker != .Unclaimed {
+            h.threads[i].worker = .Stopping
+        } else if status(h.threads[i].log) == .Running {
+            record(mut h.threads[i], [.Stopped])?
+        }
+    }
+}
+
+/// Takes a queued turn. `.None` when it was stopped, another worker has it, or the server is
+/// closing.
+pub fn claim(hub: Shared<Mutex<Hub>>, id: u64) -> Option<Turn> {
+    hub.with_mutex { mut h =>
+        if h.closing { return .None }
+        let i = find(h, id) ?? return .None
+        if h.threads[i].worker != .Unclaimed { return .None }
+        let turn = pending_turn(h.threads[i].log)
+        if turn.is_some() { h.threads[i].worker = .Running }
+        turn
+    }
+}
+
+/// Records how a claimed turn ended. If the disk refuses, the ending is kept in memory, because
+/// a thread left `Running` with no worker could never be used again.
+priv fn release(hub: Shared<Mutex<Hub>>, id: u64, ending: Event) needs { std.sys.Fs, std.sys.Stdio } {
+    hub.with_mutex { mut h =>
+        let i = find(h, id) ?? return
+        try { record(mut h.threads[i], [ending.clone()])? } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("thread $id: $path: $kind")
+                h.threads[i].log.push(ending.clone())
+            }
+        }
+        h.threads[i].worker = .Unclaimed
+    }
+}
+
+pub fn events_after(hub: Shared<Mutex<Hub>>, id: u64, after: u64) -> Vec<Event> fails { Refusal } {
+    hub.with_mutex { h =>
+        let log = h.threads[find(h, id)?].log
+        log.slice(std.num.min(after, log.len()), log.len())
+    }
+}
+
+/// Runs queued turns until the queue closes.
+pub fn work(hub: Shared<Mutex<Hub>>, queue: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    while (try queue.recv()).ok() is .Some(id) {
+        let .Some(turn) = claim(hub, id) else { continue }
+        let ending: Event = try { run_turn(hub, id, turn)? } catch {
+            std.sys.IoError { path, kind } => .Failed("$path: $kind")
+            Refusal.NoThread | Refusal.Busy => .Failed("The thread is gone.")
+        }
+        release(hub, id, ending)
+    }
+}
+
+priv fn append(hub: Shared<Mutex<Hub>>, id: u64, move events: Vec<Event>) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    hub.with_mutex { mut h =>
+        let i = find(h, id)?
+        record(mut h.threads[i], move events)?
+    }
+}
+
+priv fn should_stop(hub: Shared<Mutex<Hub>>, id: u64) -> bool fails { Refusal } {
+    hub.with_mutex { h => h.closing || h.threads[find(h, id)?].worker == .Stopping }
+}
+
+/// Runs one turn and answers how it ended, once its process is gone.
+priv fn run_turn(hub: Shared<Mutex<Hub>>, id: u64, turn: Turn) -> Event needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let errors = "$DATA_DIR/$id.stderr"
+    let plan = launch(turn, errors)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = plan.command.stderr.clone()
+    let child = std.sys.spawn_io(plan.command, options)?
+    let ending = try { follow(hub, id, turn.prompt.harness, plan.stdin, mut child)? } catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    // Kills the whole process tree, and does nothing when it already exited.
+    child.abort()
+    match ending {
+        .Failed(message) if message.trim().is_empty() => {
+            let detail = std.sys.Fs.read_text(errors) ?? ""
+            let text = detail.trim()
+            .Failed(if text.is_empty() { "The harness exited without a result." } else { text })
+        },
+        other => other.clone(),
+    }
+}
+
+/// Streams the child's events into the thread until it reports an ending, exits or is stopped.
+priv fn follow(hub: Shared<Mutex<Hub>>, id: u64, harness: Harness, stdin: str, mut child: std.sys.IoChild) -> Event
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal }
+{
+    child.write_all(std.bytes.of_str(stdin))?
+    child.close_stdin()
+    let ending: Event = .Failed("")
+    let pending = std.bytes.Bytes.new()
+    loop {
+        if should_stop(hub, id)? { return .Stopped }
+        let chunk = std.bytes.Bytes.new()
+        let count: u64 = try { child.read_stdout_within(mut chunk, POLL_NS)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            _ => ?
+        }
+        if count == 0 { break }
+        pending.push_bytes(chunk.view_of())
+        let (events, rest) = take_events(harness, pending.view_of())
+        pending = std.bytes.Bytes.new()
+        pending.push_bytes(rest)
+        let live: Vec<Event> = []
+        let ended = false
+        for event in move events {
+            if event is .Done | .Failed(_) {
+                ending = move event
+                ended = true
+            } else {
+                live.push(move event)
+            }
+        }
+        if !live.is_empty() { append(hub, id, move live)? }
+        if ended { break }
+    }
+    let _ = child.wait_within(EXIT_GRACE_NS)?
+    move ending
+}
+
+/// Splits complete lines off `bytes`. Neighbouring text deltas are joined, which keeps logs short.
+pub fn take_events(harness: Harness, bytes: [u8]) -> (Vec<Event>, Vec<u8>) {
+    let events: Vec<Event> = []
+    let start: u64 = 0
+    let text = ""
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        for event in move parse_line(harness, bytes[start..i]) {
+            if event is .Text(delta) {
+                text.push(delta)
+                continue
+            }
+            if !text.is_empty() { events.push(.Text(std.mem.take(mut text))) }
+            events.push(move event)
+        }
+        start = i + 1
+    }
+    if !text.is_empty() { events.push(.Text(move text)) }
+    (move events, bytes[start..bytes.len()].to_vec())
+}

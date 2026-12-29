@@ -1,0 +1,131 @@
+/// A thread is one append-only event log. Its title, status, resumable sessions and handoff
+/// context are folds over that log, so no second record can disagree with it.
+namespace clankers
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Harness { Claude, Antigravity }
+
+/// What a turn may do without asking. A headless harness refuses anything beyond this.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Access { Plan, Edit }
+
+@derive(Eq, Show, std.Json)
+pub struct Prompt {
+    pub harness: Harness
+    /// Empty means the harness's own default.
+    pub model: str
+    pub access: Access
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum Event {
+    Created { project: str },
+    Prompted { prompt: Prompt },
+    /// The harness's own session id for the current turn.
+    Session { id: str },
+    Text { text: str },
+    Tool { name: str, detail: str },
+    Done,
+    Failed { message: str },
+    Stopped,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Status { Idle, Running, Failed }
+
+pub fn status(log: Vec<Event>) -> Status {
+    match log.get_view(log.len().saturating_sub(1)) {
+        .None | .Some(.Created(_)) | .Some(.Done) | .Some(.Stopped) => .Idle,
+        .Some(.Failed(_)) => .Failed,
+        .Some(.Prompted(_)) | .Some(.Session(_)) | .Some(.Text(_)) | .Some(.Tool { .. }) => .Running,
+    }
+}
+
+pub fn project(log: Vec<Event>) -> str {
+    for event in log {
+        if event is .Created(path) { return path.clone() }
+    }
+    ""
+}
+
+pub fn title(log: Vec<Event>) -> str {
+    for event in log {
+        if event is .Prompted(prompt) {
+            let first = prompt.text.lines()[0].clone()
+            if first.len() <= 60 { return first }
+            return "${first[0..first.floor_char_boundary(60)]}…"
+        }
+    }
+    "New thread"
+}
+
+/// Everything needed to launch the turn that the log's last prompt asked for.
+@derive(Eq, Show)
+pub struct Turn {
+    pub prompt: Prompt
+    pub project: str
+    /// The harness session to continue, if this harness already took part in the thread.
+    pub resume: Option<str>
+    /// What other harnesses did since this one last ran. Empty when nothing was missed.
+    pub missed: str
+}
+
+/// Longest handoff transcript, in bytes. `agy` takes its prompt as an argument, and Windows caps
+/// a command line at 32,767 characters, counting a backslash added before each quote.
+const MAX_HANDOFF: u64 = 8_000
+
+/// Folds the log into its pending turn: `.None` when the last turn already ended.
+pub fn pending_turn(log: Vec<Event>) -> Option<Turn> {
+    if status(log) != .Running { return .None }
+    let last: Option<Prompt> = .None
+    for event in log {
+        if event is .Prompted(prompt) { last = .Some(prompt.clone()) }
+    }
+    let .Some(prompt) = last else { return .None }
+
+    let resume: Option<str> = .None
+    let missed = ""
+    let turn = ""
+    // The session of the turn being read, when the target harness ran it.
+    let session: Option<str> = .None
+    let in_target = false
+    for event in log {
+        match event {
+            .Prompted(p) => {
+                missed.push(turn)
+                session = .None
+                in_target = p.harness == prompt.harness
+                turn = "\n\nUser: ${p.text}\n\n${harness_name(p.harness)}: "
+            },
+            .Session(id) => if in_target { session = .Some(id.clone()) },
+            .Text(text) => turn.push(text),
+            .Tool { name, detail } => turn.push("\n[$name $detail]\n"),
+            .Failed(message) => turn.push("\n[failed: $message]"),
+            .Stopped => turn.push("\n[stopped by the user]"),
+            // Only a finished turn is sure to be saved in the harness's own session.
+            .Done => if session is .Some(id) {
+                resume = .Some(id.clone())
+                missed = ""
+                turn = ""
+            },
+            .Created(_) => {},
+        }
+    }
+    if missed.len() > MAX_HANDOFF {
+        let cut = missed.floor_char_boundary(missed.len() - MAX_HANDOFF)
+        missed = "[earlier messages omitted]\n${missed[cut..missed.len()]}"
+    }
+    .Some(Turn { prompt: move prompt, project: project(log), resume: move resume, missed: missed.trim() })
+}
+
+pub fn harness_name(harness: Harness) -> str {
+    match harness {
+        .Claude => "Claude",
+        .Antigravity => "Gemini",
+    }
+}

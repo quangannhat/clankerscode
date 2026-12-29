@@ -1,0 +1,134 @@
+/// The browser's side: static files, and a small JSON API that the page polls.
+namespace clankers
+
+const MAX_PROMPT: u64 = 12_000
+
+@derive(std.Json)
+struct Summary { id: u64, project: str, title: str, status: Status }
+
+@derive(std.Json)
+struct Overview { cwd: str, threads: Vec<Summary> }
+
+@derive(std.Json)
+struct NewThread { project: str }
+
+@derive(Copy, std.Json)
+struct Created { id: u64 }
+
+@derive(std.Json)
+struct Page { events: Vec<Event>, status: Status }
+
+/// There is no login, so any site open in the browser could otherwise drive the agents. `Host`
+/// stops DNS rebinding and `Origin` stops cross-site posts.
+pub fn is_foreign(host: Option<str>, origin: Option<str>, port: u16) -> bool {
+    let .Some(name) = host else { return true }
+    if name != "localhost:$port" && name != "127.0.0.1:$port" { return true }
+    match origin {
+        .None => false,
+        .Some(from) => from != "http://$name",
+    }
+}
+
+priv fn file(path: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    try {
+        http.Response.bytes(200, std.sys.Fs.read(path)?)
+            .with_content_type(content_type)
+            .with_header("Cache-Control", "no-cache")
+            .with_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+    } catch {
+        std.sys.IoError { .. } => http.Response.text(404, "Missing $path. Start the server from blood-poc/.")
+    }
+}
+
+priv fn refused(why: Refusal) -> http.Response {
+    match why {
+        .NoThread => http.Response.error_json(404, "no_thread", "That thread doesn't exist."),
+        .Busy => http.Response.error_json(409, "busy", "This thread is still working. Stop it first."),
+    }
+}
+
+pub layer App.Live(hub: view Shared<Mutex<Hub>>, queue: view std.sync.Channel<u64>, port: u16, move cwd: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/app.js", 2)?
+        b.add(.Get, "/style.css", 3)?
+        b.add(.Get, "/logo.svg", 4)?
+        b.add(.Get, "/mascot.svg", 5)?
+        b.add(.Get, "/api/threads", 10)?
+        b.add(.Post, "/api/threads", 11)?
+        b.add(.Get, "/api/threads/{id}/events/{after}", 12)?
+        b.add(.Post, "/api/threads/{id}/prompt", 13)?
+        b.add(.Post, "/api/threads/{id}/stop", 14)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if is_foreign(req.header("host"), req.header("origin"), port) {
+            return http.Response.text(403, "Refused: open this page through localhost.")
+        }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let id = std.num.parse_u64(req.param(0) ?? "") ?? 0
+        try {
+            match req.route_id {
+                1 => file("web/index.html", "text/html; charset=utf-8"),
+                2 => file("web/app.js", "text/javascript; charset=utf-8"),
+                3 => file("web/style.css", "text/css; charset=utf-8"),
+                4 => file("../src/ui/web/assets/clankers-logo.svg", "image/svg+xml"),
+                5 => file("../src/ui/web/assets/clanker-mascot.svg", "image/svg+xml"),
+                10 => http.Response.json(200, Overview { cwd: cwd.clone(), threads: summaries(hub) }),
+                11 => {
+                    let input = req.json<NewThread>()?
+                    let path = input.project.trim()
+                    if !is_directory(path) {
+                        return http.Response.error_json(400, "no_directory", "That project folder doesn't exist.")
+                    }
+                    http.Response.json(201, Created { id: create_thread(hub, path)? })
+                },
+                12 => {
+                    let after = std.num.parse_u64(req.param(1) ?? "") ?? 0
+                    let events = events_after(hub, id, after)?
+                    http.Response.json(200, Page { events: move events, status: thread_status(hub, id)? })
+                },
+                13 => {
+                    let prompt = req.json<Prompt>()?
+                    if prompt.text.trim().is_empty() || prompt.text.len() > MAX_PROMPT {
+                        return http.Response.error_json(400, "bad_prompt", "Write a message of up to $MAX_PROMPT bytes.")
+                    }
+                    begin_turn(hub, id, move prompt)?
+                    let _ = queue.send(id)
+                    http.Response.no_content()
+                },
+                _ => {
+                    stop_turn(hub, id)?
+                    http.Response.no_content()
+                },
+            }
+        } catch {
+            http.Answered { answer } => answer,
+            std.sys.IoError { path, kind } => http.Response.error_json(500, "io", "$path: $kind"),
+            Refusal.NoThread => refused(.NoThread),
+            Refusal.Busy => refused(.Busy),
+        }
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn thread_status(hub: Shared<Mutex<Hub>>, id: u64) -> Status fails { Refusal } {
+    hub.with_mutex { h => status(h.threads[find(h, id)?].log) }
+}
+
+priv fn summaries(hub: Shared<Mutex<Hub>>) -> Vec<Summary> {
+    hub.with_mutex { h =>
+        let out: Vec<Summary> = []
+        for t in h.threads {
+            out.push(Summary { id: t.id, project: project(t.log), title: title(t.log), status: status(t.log) })
+        }
+        move out
+    }
+}

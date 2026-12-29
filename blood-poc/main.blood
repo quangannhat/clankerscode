@@ -1,0 +1,30 @@
+namespace clankers
+
+const PORT: u16 = 4141
+
+pub fn main() fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hub = std.sync.Shared.new_mutex(load()?)
+        defer std.sync.Shared.release_mutex(move hub)
+        let queue: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move queue)
+        let cwd = std.path.resolve(".")?
+        scope {
+            let workers = fork { std.tasks.for_n_unordered(WORKERS, WORKERS, { _ => work(hub, queue) }) }
+            // Lets the workers end, and kills their harnesses, however serving stops.
+            defer {
+                hub.with_mutex { mut h => h.closing = true }
+                std.sync.Channel.close(queue)
+                std.tasks.Task.join_ok(move workers)
+            }
+            let listener = http.listen(PORT)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            std.sys.Stdio.eprintln("clankers: http://localhost:$PORT")
+            provide { App.Live(hub, queue, PORT, cwd) } {
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>clankers</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <aside>
+      <header>
+        <img src="/logo.svg" alt="" width="42" height="28" />
+        <strong>clankers</strong>
+        <button id="new" type="button">New thread</button>
+      </header>
+      <nav id="threads" aria-label="Threads"></nav>
+    </aside>
+    <main>
+      <header id="bar">
+        <h1 id="title"></h1>
+        <span id="project-path"></span>
+      </header>
+      <section id="log" aria-live="polite"></section>
+      <form id="composer">
+        <label id="project-row"
+          >Project folder <input id="project" list="projects" spellcheck="false" required
+        /></label>
+        <datalist id="projects"></datalist>
+        <textarea
+          id="text"
+          rows="3"
+          maxlength="12000"
+          aria-label="Message"
+          placeholder="Give a clanker something to do"
+        ></textarea>
+        <p id="working" hidden>Clanking away</p>
+        <div class="controls">
+          <select id="harness" aria-label="Agent">
+            <option value="claude">Claude</option>
+            <option value="antigravity">Gemini</option>
+          </select>
+          <select id="model" aria-label="Model"></select>
+          <select id="access" aria-label="Access">
+            <option value="plan">Plan only</option>
+            <option value="edit">Can edit files</option>
+          </select>
+          <span id="notice" role="status"></span>
+          <button id="stop" type="button" hidden>Stop</button>
+          <button id="send" type="submit">Send</button>
+        </div>
+      </form>
+    </main>
+  </body>
+</html>

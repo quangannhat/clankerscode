@@ -1,0 +1,132 @@
+/// The adapter boundary: how each CLI is launched, and how its JSON lines become events.
+/// Nothing outside this file knows a harness's flags or wire format.
+namespace clankers
+
+pub struct Launch {
+    pub command: std.sys.Command
+    pub stdin: str
+}
+
+priv fn full_prompt(turn: Turn) -> str {
+    if turn.missed.is_empty() { return turn.prompt.text.clone() }
+    """
+    You are joining a conversation that other coding agents worked on in this same directory.
+    What happened since your last turn:
+
+    <handoff>
+    ${turn.missed}
+    </handoff>
+
+    ${turn.prompt.text}
+    """
+}
+
+/// `errors` is the file that receives the child's stderr.
+pub fn launch(turn: Turn, errors: str) -> Launch {
+    let prompt = full_prompt(turn)
+    let args: Vec<str> = match turn.prompt.harness {
+        .Claude => ["-p", "--output-format=stream-json", "--verbose", "--include-partial-messages"],
+        .Antigravity => ["--output-format=stream-json"],
+    }
+    if !turn.prompt.model.is_empty() { args.push("--model=${turn.prompt.model}") }
+    let stdin = match turn.prompt.harness {
+        .Claude => {
+            args.push(if turn.prompt.access == .Plan { "--permission-mode=plan" } else { "--permission-mode=acceptEdits" })
+            if turn.resume is .Some(id) { args.push("--resume=$id") }
+            move prompt
+        },
+        .Antigravity => {
+            args.push(if turn.prompt.access == .Plan { "--mode=plan" } else { "--mode=accept-edits" })
+            if turn.resume is .Some(id) { args.push("--conversation=$id") }
+            // `agy -p` doesn't read stdin.
+            args.push("-p=$prompt")
+            ""
+        },
+    }
+    let command = std.sys.command(match turn.prompt.harness { .Claude => "claude", .Antigravity => "agy" })
+    command.args = move args
+    command.cwd = turn.project.clone()
+    command.stderr = .File { path: errors.clone() }
+    Launch { command: move command, stdin: move stdin }
+}
+
+/// The events in one line of harness output. Unknown or malformed lines carry none.
+pub fn parse_line(harness: Harness, line: [u8]) -> Vec<Event> {
+    let root = std.json.Cursor.new(line)
+    match harness {
+        .Claude => parse_claude(root) ?? [],
+        .Antigravity => parse_antigravity(root) ?? [],
+    }
+}
+
+priv fn parse_claude(root: std.json.Cursor) -> Vec<Event> fails { std.json.Bad } {
+    // Subagents report through the same stream; only the main agent speaks in the thread.
+    if (root.str_or("parent_tool_use_id", "") ?? "") != "" { return [] }
+    match root.str_or("type", "")? {
+        "system" => {
+            if root.str_or("subtype", "")? != "init" { return [] }
+            [.Session(root.field("session_id")?.as_str()?)]
+        },
+        "stream_event" => {
+            let .Some(delta) = root.field("event")?.opt_field("delta")? else { return [] }
+            if delta.str_or("type", "")? != "text_delta" { return [] }
+            [.Text(delta.field("text")?.as_str()?)]
+        },
+        // Text already arrived as deltas, so only tool calls are read from whole messages.
+        "assistant" => {
+            let events: Vec<Event> = []
+            let blocks = root.field("message")?.field("content")?
+            while blocks.next_elem()? is .Some(block) {
+                if block.str_or("type", "")? == "tool_use" {
+                    events.push(.Tool { name: block.field("name")?.as_str()?, detail: tool_detail(block.field("input")?)? })
+                }
+            }
+            move events
+        },
+        "result" => {
+            if !root.bool_or("is_error", false)? { return [.Done] }
+            [.Failed(root.str_or("result", "") ?? "")]
+        },
+        _ => [],
+    }
+}
+
+priv fn parse_antigravity(root: std.json.Cursor) -> Vec<Event> fails { std.json.Bad } {
+    match root.str_or("event", "")? {
+        "init" => [.Session(root.field("conversation_id")?.as_str()?)],
+        "step_update" => {
+            let step = root.field("step_update")?
+            let state = step.str_or("state", "")?
+            match step.str_or("step_type", "")? {
+                "agent_response" => {
+                    let text = step.str_or("text_delta", "")?
+                    if text.is_empty() { [] } else { [.Text(move text)] }
+                },
+                // A tool step is reported again as DONE.
+                "tool" if state == "ACTIVE" => {
+                    let info = step.field("tool_info")?
+                    [.Tool { name: info.field("name")?.as_str()?, detail: tool_detail(info.field("parameters")?)? }]
+                },
+                _ => [],
+            }
+        },
+        "result" => {
+            let result = root.field("result")?
+            if result.str_or("status", "")? == "SUCCESS" { return [.Done] }
+            [.Failed(result.str_or("error", "")?)]
+        },
+        _ => [],
+    }
+}
+
+/// The first text among a tool's inputs: a path, a command or a query.
+priv fn tool_detail(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    let fields = input
+    while fields.next_field()? is .Some(field) {
+        if !(field.value.kind()? is .Str) { continue }
+        let text = field.value.as_str()?
+        if text.len() <= 200 { return text }
+        return "${text[0..text.floor_char_boundary(200)]}…"
+    }
+    ""
+}
