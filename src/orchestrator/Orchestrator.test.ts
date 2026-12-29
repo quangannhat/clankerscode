@@ -16,28 +16,53 @@ import {
 } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ClaudeModel,
   ContextCompacted,
+  GeminiModel,
   HarnessError,
   NonBlankString,
+  RateLimitUpdated,
   SessionId,
   SessionReady,
   SubagentUpdated,
   StartupFailed,
   TextDelta,
   ToolCallId,
+  ToolFailed,
   ToolStarted,
   ToolSucceeded,
   TurnCompleted,
+  UsageWindow,
   type TurnRequest,
 } from "../harness/schema.ts";
+import {
+  AlwaysAllowOffer,
+  ApprovalAllow,
+  ApprovalAllowAlways,
+  ApprovalDeny,
+  ApprovalPrompt,
+  ClaudeAcceptEditsGrant,
+  PlanApprove,
+  PlanFinishReadOnly,
+  PlanPrompt,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+} from "../harness/userRequests.ts";
 import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator.ts";
 import { OrchestratorStore } from "./Store.ts";
 import {
   ApprovalId,
+  BotActor,
   BotConfig,
   BotId,
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
   ProjectConfig,
   TaskId,
+  UserActor,
   type OrchestratorEvent,
   type WorkTaskId,
 } from "./schema.ts";
@@ -61,7 +86,7 @@ const claudeBot = decodeBot({
   id: "bot-claude",
   projectId: mainProject.id,
   name: "Claude Reviewer",
-  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+  target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
   role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
@@ -69,7 +94,7 @@ const geminiBot = decodeBot({
   id: "bot-gemini",
   projectId: mainProject.id,
   name: "Gemini Builder",
-  target: { _tag: "Gemini", model: "gemini-4-neon" },
+  target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
   role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 
@@ -143,11 +168,13 @@ describe("Orchestrator", () => {
         return Stream.unwrap(
           Effect.gen(function* () {
             const decision = onApproval
-              ? yield* onApproval({ toolName: "Edit", input: { file: "a.ts" } })
-              : "deny";
+              ? yield* onApproval(
+                  ApprovalPrompt.make({ toolName: "Edit", input: { file: "a.ts" } }),
+                )
+              : ApprovalDeny.make({});
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
-              TextDelta.make({ text: `decision=${decision}` }),
+              TextDelta.make({ text: `decision=${decision._tag}` }),
               TurnCompleted.make({ sessionId }),
             ]);
           }),
@@ -184,7 +211,7 @@ describe("Orchestrator", () => {
         if (reqEvent._tag === "ApprovalRequested") {
           const waiting = yield* orch.getTask(taskId);
           expect(waiting.state._tag).toBe("WaitingApproval");
-          yield* orch.resolveApproval(reqEvent.approval.id, "allow");
+          yield* orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({}));
         }
 
         const done = yield* orch.waitTask(taskId);
@@ -195,7 +222,7 @@ describe("Orchestrator", () => {
 
     expect(result.state._tag).toBe("Done");
     if (result.state._tag === "Done") {
-      expect(result.state.output).toBe("decision=allow");
+      expect(result.state.output).toBe("decision=Allow");
     }
   });
 
@@ -241,7 +268,9 @@ describe("Orchestrator", () => {
         Stream.unwrap(
           Effect.gen(function* () {
             if (onApproval) {
-              yield* onApproval({ toolName: "Bash", input: { command: "ls" } });
+              yield* onApproval(
+                ApprovalPrompt.make({ toolName: "Bash", input: { command: "ls" } }),
+              );
             }
             return Stream.empty;
           }),
@@ -288,7 +317,7 @@ describe("Orchestrator", () => {
 
         const resolveAfterCancel =
           reqEvent._tag === "ApprovalRequested"
-            ? yield* Effect.exit(orch.resolveApproval(reqEvent.approval.id, "allow"))
+            ? yield* Effect.exit(orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({})))
             : undefined;
 
         return { cancelled, states, resolveAfterCancel };
@@ -334,7 +363,7 @@ describe("Orchestrator", () => {
           );
           const missingTaskExit = yield* Effect.exit(orch.getTask(decodeTaskId("nope")));
           const missingApprExit = yield* Effect.exit(
-            orch.resolveApproval(decodeApprovalId("nope"), "allow"),
+            orch.resolveApproval(decodeApprovalId("nope"), ApprovalAllow.make({})),
           );
 
           return { failedTask, dupExit, missingBotExit, missingTaskExit, missingApprExit };
@@ -545,15 +574,15 @@ describe("Orchestrator", () => {
             const decisions = onApproval
               ? yield* Effect.all(
                   [
-                    onApproval({ toolName: "Edit", input: { file: "a.ts" } }),
-                    onApproval({ toolName: "Bash", input: { command: "ls" } }),
+                    onApproval(ApprovalPrompt.make({ toolName: "Edit", input: { file: "a.ts" } })),
+                    onApproval(ApprovalPrompt.make({ toolName: "Bash", input: { command: "ls" } })),
                   ],
                   { concurrency: "unbounded" },
                 )
-              : ["deny", "deny"];
+              : [ApprovalDeny.make({}), ApprovalDeny.make({})];
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
-              TextDelta.make({ text: decisions.join(",") }),
+              TextDelta.make({ text: decisions.map((d) => d._tag).join(",") }),
               TurnCompleted.make({ sessionId }),
             ]);
           }),
@@ -593,12 +622,12 @@ describe("Orchestrator", () => {
         const bothPendingCount =
           bothWaiting.state._tag === "WaitingApproval" ? bothWaiting.state.approvals.length : 0;
 
-        yield* orch.resolveApproval(firstId, "allow");
+        yield* orch.resolveApproval(firstId, ApprovalAllow.make({}));
         yield* Effect.yieldNow;
         const afterFirst = yield* orch.getTask(taskId);
         const afterFirstState = afterFirst.state;
 
-        yield* orch.resolveApproval(secondId, "deny");
+        yield* orch.resolveApproval(secondId, ApprovalDeny.make({}));
         const finalTask = yield* orch.waitTask(taskId);
         yield* Fiber.interrupt(subFiber);
 
@@ -613,7 +642,7 @@ describe("Orchestrator", () => {
     }
     expect(finalTask.state._tag).toBe("Done");
     if (finalTask.state._tag === "Done") {
-      expect(finalTask.state.output).toBe("allow,deny");
+      expect(finalTask.state.output).toBe("Allow,Deny");
     }
   });
 
@@ -786,7 +815,7 @@ describe("Orchestrator", () => {
         return Stream.unwrap(
           Effect.gen(function* () {
             if (request.prompt === "needs approval" && onApproval) {
-              yield* onApproval({ toolName: "Bash", input: { cmd: "ls" } });
+              yield* onApproval(ApprovalPrompt.make({ toolName: "Bash", input: { cmd: "ls" } }));
             }
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
@@ -815,7 +844,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Scratchpad",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
 
@@ -837,7 +866,7 @@ describe("Orchestrator", () => {
         const approval = yield* Fiber.join(approvalFiber);
         const owner = approval?._tag === "ApprovalRequested" ? approval.approval.owner : undefined;
         if (approval?._tag === "ApprovalRequested") {
-          yield* orch.resolveApproval(approval.approval.id, "allow");
+          yield* orch.resolveApproval(approval.approval.id, ApprovalAllow.make({}));
         }
 
         const r1 = yield* orch.waitTask(t1);
@@ -895,7 +924,7 @@ describe("Orchestrator", () => {
           const session = yield* orch.createChatSession({
             projectId: mainProject.id,
             title: "Busy check",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
 
@@ -1016,7 +1045,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Slow teardown",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const oneOffTask = yield* orch.sendToChatSession({
@@ -1086,21 +1115,21 @@ describe("Orchestrator", () => {
           id: "bot-master",
           projectId: mainProject.id,
           name: "@master",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         const dev1 = decodeBot({
           id: "bot-dev-1",
           projectId: mainProject.id,
           name: "@dev1",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         const dev2 = decodeBot({
           id: "bot-dev-2",
           projectId: mainProject.id,
           name: "@dev2",
-          target: { _tag: "Gemini", model: "gemini-4-neon" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         yield* orch.registerBot(master);
@@ -1348,14 +1377,14 @@ describe("Orchestrator", () => {
             id: "bot-builder",
             projectId: mainProject.id,
             name: "@builder",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
           });
           const reviewer = decodeBot({
             id: "bot-rev",
             projectId: mainProject.id,
             name: "@reviewer",
-            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
             role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
           });
           yield* orch.registerBot(builder);
@@ -1464,7 +1493,7 @@ describe("Orchestrator", () => {
           id: "bot-reviewer",
           projectId: mainProject.id,
           name: "@reviewer",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Shared", roleId: reviewer.id },
         });
         yield* orch.registerBot(bot);
@@ -1563,7 +1592,7 @@ describe("Orchestrator", () => {
           id: "bot-lead",
           projectId: mainProject.id,
           name: "@lead",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         yield* orch.registerBot(lead);
@@ -1573,14 +1602,14 @@ describe("Orchestrator", () => {
         const renamed = yield* orch.updateBot({
           botId: lead.id,
           name: decodeNonBlank("@boss"),
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Two" }));
         // Another harness starts afresh
         yield* orch.updateBot({
           botId: lead.id,
           name: renamed.name,
-          target: { _tag: "Gemini", model: "gemini-helium" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
         });
         yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Three" }));
 
@@ -1616,7 +1645,7 @@ describe("Orchestrator", () => {
         const chat = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: decodeNonBlank("Scratch"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         yield* orch.waitTask(
@@ -1625,7 +1654,7 @@ describe("Orchestrator", () => {
         const editedChat = yield* orch.updateChatSession({
           chatSessionId: chat.id,
           title: decodeNonBlank("Renamed"),
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         yield* orch.deleteChatSession(chat.id);
         const deletedChat = yield* Effect.exit(orch.getChatSession(chat.id));
@@ -1667,7 +1696,7 @@ describe("Orchestrator", () => {
     // Same harness: the chat keeps its conversation
     expect(outcome.editedChat.target).toEqual({
       _tag: "Claude",
-      model: "claude-opus-5-6",
+      model: ClaudeModel.make("claude-opus-5-6"),
       sessionId: "harness-5",
     });
     expect(reasonOf(outcome.deletedChat)).toBe("ChatSessionNotFound");
@@ -1934,7 +1963,7 @@ describe("bot notes", () => {
         // Another harness starts a new conversation; another model on the same one doesn't
         const moveTo = (target: BotConfig["target"]) =>
           orch.updateBot({ botId: claudeBot.id, name: claudeBot.name, target });
-        yield* moveTo({ _tag: "Claude", model: "claude-opus-5-6" });
+        yield* moveTo({ _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") });
         yield* turn("same harness");
         expect(prompts.at(-1)).toBe("same harness");
         yield* moveTo(geminiBot.target);
@@ -1957,5 +1986,802 @@ describe("bot notes", () => {
         ),
       ),
     );
+  });
+
+  it("records dispatch notes in activity, guards user status changes while a run is active, and supports accept/reopen/send-back", async () => {
+    const holdGate = Deferred.makeUnsafe<void>();
+    const holding = Deferred.makeUnsafe<void>();
+    const prompts: Array<string> = [];
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        prompts.push(req.prompt);
+        const sessionId = req.target.sessionId ?? decodeSessionId("sess-settle");
+        if (req.prompt.includes("Initial brief")) {
+          return Stream.concat(
+            Stream.fromEffect(
+              Deferred.succeed(holding, undefined).pipe(
+                Effect.andThen(Deferred.await(holdGate)),
+                Effect.as(SessionReady.make({ sessionId })),
+              ),
+            ),
+            Stream.fromIterable([
+              TextDelta.make({ text: "First pass done." }),
+              TurnCompleted.make({ sessionId }),
+            ]),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          TextDelta.make({ text: "Fixed after feedback." }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const user = UserActor.make({});
+        const task = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Hold this task" },
+          user,
+        );
+
+        const first = yield* orch.dispatchWorkTask(
+          { workTaskId: task.id, botId: claudeBot.id, note: decodeNonBlank("Initial brief") },
+          user,
+        );
+        yield* Deferred.await(holding);
+        // Dispatch note was recorded before StatusChanged and Dispatched
+        expect(first.workTask.activity.slice(-3).map((a) => a._tag)).toEqual([
+          "Note",
+          "StatusChanged",
+          "Dispatched",
+        ]);
+
+        // While the run is active, a user cannot change the status, but the bot still can via MCP
+        const busyErr = yield* Effect.flip(
+          orch.updateWorkTask({ id: task.id, status: "done" }, user),
+        );
+        expect(busyErr.reason._tag).toBe("WorkTaskBusy");
+        yield* orch.updateWorkTask(
+          { id: task.id, note: decodeNonBlank("Working on it") },
+          BotActor.make({ botId: claudeBot.id }),
+        );
+
+        // Let the first run finish -> settles to in_review
+        yield* Deferred.succeed(holdGate, undefined);
+        yield* orch.waitTask(first.taskId);
+        expect((yield* orch.getWorkTask(task.id)).status).toBe("in_review");
+
+        // Send back resumes the bot's session with the comment in instructions and in activity
+        const sentBack = yield* orch.dispatchWorkTask(
+          {
+            workTaskId: task.id,
+            botId: claudeBot.id,
+            session: "resume",
+            note: decodeNonBlank("Please add edge-case tests"),
+          },
+          user,
+        );
+        yield* orch.waitTask(sentBack.taskId);
+        const afterSendBack = yield* orch.getWorkTask(task.id);
+        expect(afterSendBack.activity).toContainEqual(
+          expect.objectContaining({
+            _tag: "Note",
+            actor: { _tag: "User" },
+            text: "Please add edge-case tests",
+          }),
+        );
+        expect(afterSendBack.status).toBe("in_review");
+        expect(prompts.at(-1)).toContain("Please add edge-case tests");
+
+        // Accept (in_review -> done), reopen (done -> todo), mark blocked, reopen (blocked -> todo)
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "done" }, user)).status).toBe(
+          "done",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "todo" }, user)).status).toBe(
+          "todo",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "blocked" }, user)).status).toBe(
+          "blocked",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "todo" }, user)).status).toBe(
+          "todo",
+        );
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("does not record a send-back comment when dispatch fails with BotBusy", async () => {
+    const busyGate = Deferred.makeUnsafe<void>();
+    const busyStarted = Deferred.makeUnsafe<void>();
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = decodeSessionId("sess-busy");
+        if (req.prompt === "occupy bot") {
+          return Stream.concat(
+            Stream.fromEffect(
+              Deferred.succeed(busyStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(busyGate)),
+                Effect.as(SessionReady.make({ sessionId })),
+              ),
+            ),
+            Stream.make(TurnCompleted.make({ sessionId })),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          TextDelta.make({ text: "done" }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const user = UserActor.make({});
+        const task = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Review me" },
+          user,
+        );
+        const first = yield* orch.dispatchWorkTask(
+          { workTaskId: task.id, botId: claudeBot.id },
+          user,
+        );
+        yield* orch.waitTask(first.taskId);
+        const beforeBusy = yield* orch.getWorkTask(task.id);
+        expect(beforeBusy.status).toBe("in_review");
+
+        const busyRun = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("occupy bot"),
+        });
+        yield* Deferred.await(busyStarted);
+
+        const failed = yield* Effect.flip(
+          orch.dispatchWorkTask(
+            {
+              workTaskId: task.id,
+              botId: claudeBot.id,
+              session: "resume",
+              note: decodeNonBlank("Should not be saved"),
+            },
+            user,
+          ),
+        );
+        expect(failed.reason._tag).toBe("BotBusy");
+        const afterFailed = yield* orch.getWorkTask(task.id);
+        expect(afterFailed.status).toBe("in_review");
+        expect(afterFailed.activity).toEqual(beforeBusy.activity);
+
+        yield* Deferred.succeed(busyGate, undefined);
+        yield* orch.waitTask(busyRun);
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("persists ordered tool traces with clipping, interrupts unfinished tools on cancel, and removes traces on deletion", async () => {
+    const cancelGate = Deferred.makeUnsafe<void>();
+    const toolStarted = Deferred.makeUnsafe<void>();
+    const longInput = "x".repeat(MAX_TOOL_INPUT_CHARS + 20);
+    const longError = "e".repeat(MAX_TOOL_RESULT_CHARS + 20);
+
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = decodeSessionId("sess-tools");
+        if (req.prompt === "cancel mid tool") {
+          return Stream.concat(
+            Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              ToolStarted.make({
+                toolCallId: decodeToolCallId("tc-done"),
+                name: "Read",
+                input: { path: "a.ts" },
+              }),
+              ToolSucceeded.make({
+                toolCallId: decodeToolCallId("tc-done"),
+                detail: "contents",
+              }),
+              ToolStarted.make({
+                toolCallId: decodeToolCallId("tc-hang"),
+                name: "Bash",
+                input: { cmd: "sleep 60" },
+              }),
+              TextDelta.make({ text: "partial before cancel" }),
+            ]),
+            Stream.fromEffect(
+              Deferred.succeed(toolStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(cancelGate)),
+                Effect.as(TurnCompleted.make({ sessionId })),
+              ),
+            ),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            name: "Write",
+            input: longInput,
+          }),
+          ToolFailed.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            error: longError,
+          }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-2"),
+            name: "Read",
+            input: { path: "b.ts" },
+          }),
+          ToolSucceeded.make({
+            toolCallId: decodeToolCallId("tc-2"),
+          }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        // 1. Clipped input & error, plus Succeeded without detail
+        const run1 = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("clip me"),
+        });
+        const done1 = yield* orch.waitTask(run1);
+        expect(done1.toolCount).toBe(2);
+        const trace1 = yield* orch.getTaskTrace(run1);
+        expect(trace1).toEqual([
+          {
+            toolCallId: "tc-1",
+            name: "Write",
+            input: { text: longInput.slice(0, MAX_TOOL_INPUT_CHARS), clipped: true },
+            outcome: {
+              _tag: "Failed",
+              error: { text: longError.slice(0, MAX_TOOL_RESULT_CHARS), clipped: true },
+            },
+          },
+          {
+            toolCallId: "tc-2",
+            name: "Read",
+            input: { text: JSON.stringify({ path: "b.ts" }, null, 2), clipped: false },
+            outcome: { _tag: "Succeeded" },
+          },
+        ]);
+
+        // 2. Unfinished tool call becomes Interrupted on cancel, both persisted and emitted live
+        const eventsFiber = yield* orch.events.pipe(
+          Stream.takeUntil((e) => e._tag === "TaskUpdated" && e.task.state._tag === "Cancelled"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const run2 = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("cancel mid tool"),
+        });
+        yield* Deferred.await(toolStarted);
+        yield* orch.cancelTask(run2);
+        const cancelled = yield* orch.waitTask(run2);
+        const events = yield* Fiber.join(eventsFiber);
+
+        expect(cancelled.state._tag).toBe("Cancelled");
+        expect(cancelled.toolCount).toBe(2);
+        expect(yield* orch.getTaskTrace(run2)).toEqual([
+          {
+            toolCallId: "tc-done",
+            name: "Read",
+            input: { text: JSON.stringify({ path: "a.ts" }, null, 2), clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "contents", clipped: false } },
+          },
+          {
+            toolCallId: "tc-hang",
+            name: "Bash",
+            input: { text: JSON.stringify({ cmd: "sleep 60" }, null, 2), clipped: false },
+            outcome: { _tag: "Interrupted" },
+          },
+        ]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            _tag: "TaskToolFinished",
+            taskId: run2,
+            toolCallId: "tc-hang",
+            outcome: { _tag: "Interrupted" },
+          }),
+        );
+
+        // 3. Removing the bot removes its runs and traces
+        yield* orch.removeBot(claudeBot.id);
+        const missing = yield* Effect.flip(orch.getTaskTrace(run1));
+        expect(missing.reason._tag).toBe("TaskNotFound");
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("applies a bot's updated thinkingLevel from the next turn without losing sessionId, and forwards RateLimitUpdated", async () => {
+    const seenTargets: Array<TurnRequest["target"]> = [];
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        seenTargets.push(request.target);
+        const sid = request.target.sessionId ?? decodeSessionId("sess-think-1");
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: sid }),
+          RateLimitUpdated.make({
+            harness: "claude",
+            window: UsageWindow.make({
+              id: decodeNonBlank("five_hour"),
+              label: decodeNonBlank("5-hour session"),
+              usedPercent: 85,
+              resetsAt: 1800000000000,
+              limitHit: false,
+            }),
+          }),
+          TextDelta.make({ text: "done" }),
+          TurnCompleted.make({ sessionId: sid }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const rateLimitFiber = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "RateLimitObserved"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("first") }),
+        );
+        yield* orch.updateBot({
+          botId: claudeBot.id,
+          name: claudeBot.name,
+          target: {
+            _tag: "Claude",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
+            thinkingLevel: "xhigh",
+          },
+        });
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("second") }),
+        );
+
+        const observed = yield* Fiber.join(rateLimitFiber);
+        expect(observed).toHaveLength(1);
+        expect(seenTargets).toEqual([
+          { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+          {
+            _tag: "Claude",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
+            thinkingLevel: "xhigh",
+            sessionId: "sess-think-1",
+          },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("persists Always allow grants across turns, clears them on reset or harness switch, and rejects invalid AllowAlways", async () => {
+    const seenRequests: Array<TurnRequest> = [];
+    const sessionId = decodeSessionId("sess-grants");
+    const editGrant = ClaudeAcceptEditsGrant.make({});
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        seenRequests.push(request);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "grant edits" && onRequest) {
+              yield* onRequest(
+                ApprovalPrompt.make({
+                  toolName: NonBlankString.make("Edit"),
+                  input: { file_path: "a.ts" },
+                  alwaysAllow: AlwaysAllowOffer.make({
+                    label: NonBlankString.make(
+                      "Allow auto-accept file edits for this conversation",
+                    ),
+                    grants: [editGrant],
+                  }),
+                }),
+              );
+            } else if (request.prompt === "no always allow" && onRequest) {
+              yield* onRequest(
+                ApprovalPrompt.make({
+                  toolName: NonBlankString.make("Bash"),
+                  input: { command: "rm x" },
+                }),
+              );
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: "ok" }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const invalidExit = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const queue = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(queue, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        // Turn 1: Always allow persists grant on ChatSession
+        const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "grant edits" });
+        const ev1 = yield* Queue.take(queue);
+        if (ev1._tag === "ApprovalRequested") {
+          yield* orch.resolveApproval(ev1.approval.id, ApprovalAllowAlways.make({}));
+        }
+        yield* orch.waitTask(t1);
+
+        // Turn 2: receives persisted grant
+        const t2 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "follow up" });
+        yield* orch.waitTask(t2);
+
+        // Turn 3: approval without alwaysAllow rejects AllowAlways without dropping the pending request
+        const t3 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "no always allow" });
+        const ev3 = yield* Queue.take(queue);
+        let badExit: Exit.Exit<void, unknown> | undefined;
+        if (ev3._tag === "ApprovalRequested") {
+          badExit = yield* Effect.exit(
+            orch.resolveApproval(ev3.approval.id, ApprovalAllowAlways.make({})),
+          );
+          // Request is still pending and can still be resolved with Allow
+          yield* orch.resolveApproval(ev3.approval.id, ApprovalAllow.make({}));
+        }
+        yield* orch.waitTask(t3);
+
+        // Reset clears grants on the next conversation
+        yield* orch.resetBotSession(claudeBot.id);
+        const t4 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "after reset" });
+        yield* orch.waitTask(t4);
+
+        yield* Fiber.interrupt(sub);
+        return badExit;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(seenRequests[0]?.grants).toEqual([]);
+    expect(seenRequests[1]?.grants).toEqual([editGrant]);
+    expect(seenRequests[3]?.grants).toEqual([]);
+    expect(invalidExit && Exit.isFailure(invalidExit)).toBe(true);
+  });
+
+  it("switches Own-role bot and one-off chat to default on plan approval, but keeps shared read-only roles in plan mode", async () => {
+    const seenRequests: Array<TurnRequest> = [];
+    const sessionId = decodeSessionId("sess-plan");
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        seenRequests.push(request);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "propose plan" && onRequest) {
+              const res = yield* onRequest(
+                PlanPrompt.make({
+                  plan: NonBlankString.make("1. Update README"),
+                  canApprove: request.allowPlanApproval === true,
+                }),
+              );
+              return Stream.fromIterable([
+                SessionReady.make({ sessionId }),
+                TextDelta.make({ text: `plan:${res._tag}` }),
+                TurnCompleted.make({ sessionId }),
+              ]);
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: `mode:${request.mode}` }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const reviewerBot = decodeBot({
+      id: "bot-reviewer",
+      projectId: mainProject.id,
+      name: "@reviewer",
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      role: { _tag: "Shared", roleId: "reviewer" },
+    });
+
+    const ownPlanBot = decodeBot({
+      id: "bot-own-plan",
+      projectId: mainProject.id,
+      name: "@planner",
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
+    });
+
+    const { reviewerApproveExit, ownAfterResetMode } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(reviewerBot);
+        yield* orch.registerBot(ownPlanBot);
+
+        const queue = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(queue, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        // 1. Shared read-only role cannot approve plan
+        const revTask = yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "propose plan" });
+        const revEv = yield* Queue.take(queue);
+        let reviewerApproveExit: Exit.Exit<void, unknown> | undefined;
+        if (revEv._tag === "ApprovalRequested") {
+          expect(revEv.approval._tag).toBe("Plan");
+          if (revEv.approval._tag === "Plan") expect(revEv.approval.canApprove).toBe(false);
+          reviewerApproveExit = yield* Effect.exit(
+            orch.resolveApproval(revEv.approval.id, PlanApprove.make({})),
+          );
+          yield* orch.resolveApproval(revEv.approval.id, PlanFinishReadOnly.make({}));
+        }
+        yield* orch.waitTask(revTask);
+        // Next turn on reviewer stays in plan mode
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "next turn" }),
+        );
+
+        // 2. Bot with Own plan role can approve -> switches to default for that conversation, survives followBotRole
+        const ownTask = yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "propose plan" });
+        const ownEv = yield* Queue.take(queue);
+        if (ownEv._tag === "ApprovalRequested") {
+          expect(ownEv.approval._tag).toBe("Plan");
+          if (ownEv.approval._tag === "Plan") expect(ownEv.approval.canApprove).toBe(true);
+          yield* orch.resolveApproval(ownEv.approval.id, PlanApprove.make({}));
+        }
+        yield* orch.waitTask(ownTask);
+        // Next turn in the SAME conversation uses default mode (never auto)
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "implement" }),
+        );
+
+        // After reset, a new conversation starts in plan mode again
+        yield* orch.resetBotSession(ownPlanBot.id);
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "fresh chat" }),
+        );
+        const ownAfterResetMode = seenRequests.at(-1)?.mode;
+
+        // 3. One-off chat in plan mode can approve -> switches to default
+        const oneOff = yield* orch.createChatSession({
+          projectId: mainProject.id,
+          title: "Plan chat",
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+          mode: "plan",
+        });
+        const oneOffTask = yield* orch.sendToChatSession({
+          chatSessionId: oneOff.id,
+          prompt: "propose plan",
+        });
+        const oneOffEv = yield* Queue.take(queue);
+        if (oneOffEv._tag === "ApprovalRequested") {
+          yield* orch.resolveApproval(oneOffEv.approval.id, PlanApprove.make({}));
+        }
+        yield* orch.waitTask(oneOffTask);
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "go" }),
+        );
+
+        // Another harness starts a new conversation, which the approval doesn't cover
+        yield* orch.updateChatSession({
+          chatSessionId: oneOff.id,
+          title: decodeNonBlank("Plan chat"),
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
+        });
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "elsewhere" }),
+        );
+
+        yield* Fiber.interrupt(sub);
+        return { reviewerApproveExit, ownAfterResetMode };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(reviewerApproveExit && Exit.isFailure(reviewerApproveExit)).toBe(true);
+    // Requests: [rev plan, rev next, own plan, own implement, own fresh, oneOff plan, oneOff go, oneOff elsewhere]
+    expect(
+      seenRequests.map((r) => ({ mode: r.mode, allowPlanApproval: r.allowPlanApproval })),
+    ).toEqual([
+      { mode: "plan", allowPlanApproval: false },
+      { mode: "plan", allowPlanApproval: false },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "default", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "default", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
+    ]);
+    expect(ownAfterResetMode).toBe("plan");
+  });
+
+  it("supports mixed concurrent pending requests (approval + question) and instructs workers on blocked questions", async () => {
+    const prompts: Array<string> = [];
+    const sessionId = decodeSessionId("sess-mixed");
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        prompts.push(request.prompt);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "both" && onRequest) {
+              const [a, q] = yield* Effect.all(
+                [
+                  onRequest(ApprovalPrompt.make({ toolName: "Edit", input: {} })),
+                  onRequest(
+                    QuestionPrompt.make({
+                      questions: [
+                        QuestionItem.make({
+                          id: NonBlankString.make("q1"),
+                          question: NonBlankString.make("Continue?"),
+                          options: [QuestionOption.make({ label: NonBlankString.make("Yes") })],
+                          multiSelect: false,
+                          allowFreeText: false,
+                        }),
+                      ],
+                    }),
+                  ),
+                ],
+                { concurrency: "unbounded" },
+              );
+              return Stream.fromIterable([
+                SessionReady.make({ sessionId }),
+                TextDelta.make({ text: `${a._tag}+${q._tag}` }),
+                TurnCompleted.make({ sessionId }),
+              ]);
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: "done" }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const done = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const requested = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(requested, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const t = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "both" });
+        const e1 = yield* Queue.take(requested);
+        const e2 = yield* Queue.take(requested);
+
+        const waiting = yield* orch.getTask(t);
+        expect(waiting.state._tag).toBe("WaitingApproval");
+        if (waiting.state._tag === "WaitingApproval") {
+          expect(waiting.state.approvals.map((a) => a._tag).sort()).toEqual([
+            "Approval",
+            "Question",
+          ]);
+        }
+
+        for (const ev of [e1, e2]) {
+          if (ev._tag !== "ApprovalRequested") continue;
+          if (ev.approval._tag === "Approval") {
+            yield* orch.resolveApproval(ev.approval.id, ApprovalAllow.make({}));
+          } else if (ev.approval._tag === "Question") {
+            yield* orch.resolveApproval(
+              ev.approval.id,
+              QuestionAnswered.make({
+                answers: [
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q1"),
+                    selectedLabels: [NonBlankString.make("Yes")],
+                  }),
+                ],
+              }),
+            );
+          }
+        }
+        const finished = yield* orch.waitTask(t);
+        yield* Fiber.interrupt(sub);
+
+        const wt = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Clarify spec" },
+          UserActor.make({}),
+        );
+        const dispatched = yield* orch.dispatchWorkTask(
+          { workTaskId: wt.id, botId: claudeBot.id, session: "new" },
+          UserActor.make({}),
+        );
+        yield* orch.waitTask(dispatched.taskId);
+        return finished;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(done.state._tag).toBe("Done");
+    if (done.state._tag === "Done") {
+      expect(done.state.output).toBe("Allow+Answered");
+    }
+    const workTaskPrompt = prompts.at(-1) ?? "";
+    expect(workTaskPrompt).toContain('"blocked"');
+    expect(workTaskPrompt).toContain("question");
   });
 });

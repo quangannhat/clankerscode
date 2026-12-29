@@ -1,5 +1,7 @@
 import {
+  Duration,
   Effect,
+  Equal,
   Fiber,
   Match,
   Option,
@@ -13,10 +15,19 @@ import {
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type * as PlatformError from "effect/PlatformError";
-import type { ApprovalHandler, HarnessAdapter } from "./HarnessAdapter.ts";
+import {
+  clampThinkingLevel,
+  detectUsageLimitFailure,
+  isThoughtLevelOption,
+  THINKING_LEVEL_ORDER,
+  thinkingLevelsFromVariants,
+} from "./controlsSchema.ts";
+import { parseAcpElicitationForm, type ElicitationResponse } from "./acpElicitation.ts";
+import type { HarnessAdapter, UserRequestHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
+  DEFAULT_THINKING_LEVEL,
   HarnessError,
   InvalidConfig,
   NonBlankString,
@@ -24,18 +35,32 @@ import {
   SessionReady,
   StartupFailed,
   TextDelta,
+  ThinkingLevel,
   ToolCallId,
   ToolFailed,
   ToolStarted,
   ToolSucceeded,
   TurnCompleted,
   TurnFailed,
+  type ForkRequest,
   type HarnessEvent,
   type HarnessTarget,
   type McpServerSpec,
   type PermissionMode,
   type TurnRequest,
 } from "./schema.ts";
+import {
+  AlwaysAllowOffer,
+  ApprovalPrompt,
+  AcpAllowCallGrant,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+  distinctLabels,
+  mergeSessionGrants,
+  trimmedText,
+  type SessionGrant,
+} from "./userRequests.ts";
 
 /** Minimal process seam for an ACP newline-delimited JSON-RPC transport. */
 export interface AcpProcess {
@@ -89,7 +114,7 @@ const JsonRpcFrameSchema = Schema.Union([
   JsonRpcSuccessResponseFrame,
   JsonRpcUnknownFrame,
 ]);
-type JsonRpcFrame = typeof JsonRpcFrameSchema.Type;
+export type JsonRpcFrame = typeof JsonRpcFrameSchema.Type;
 
 const decodeRawJsonRpcLine = Schema.decodeUnknownEffect(
   Schema.fromJsonString(JsonRpcRawFrameSchema),
@@ -130,12 +155,17 @@ const InitializeResultSchema = Schema.Struct({
       sessionCapabilities: Schema.optionalKey(
         Schema.Struct({
           resume: Schema.optionalKey(Schema.Unknown),
+          fork: Schema.optionalKey(Schema.Unknown),
+          delete: Schema.optionalKey(Schema.Unknown),
         }),
       ),
     }),
   ),
 });
 const decodeInitializeResult = Schema.decodeUnknownEffect(InitializeResultSchema);
+
+export const isCapabilityAdvertised = (capability: unknown): boolean =>
+  Predicate.isNotNullish(capability) && capability !== false;
 
 /** How `agy` says it can append a role to its own system prompt. */
 const advertisesSystemPromptAppend = Schema.is(
@@ -153,14 +183,64 @@ const advertisesSystemPromptAppend = Schema.is(
 const ConfigOptionValueSchema = Schema.Struct({
   value: Schema.optionalKey(Schema.String),
   id: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  description: Schema.optionalKey(Schema.String),
+});
+type ConfigOptionValue = typeof ConfigOptionValueSchema.Type;
+
+const ConfigOptionGroupSchema = Schema.Struct({
+  options: Schema.Array(ConfigOptionValueSchema),
 });
 
 const SessionConfigOptionSchema = Schema.Struct({
   id: Schema.String,
   category: Schema.optionalKey(Schema.String),
   currentValue: Schema.optionalKey(Schema.String),
-  options: Schema.optionalKey(Schema.Array(ConfigOptionValueSchema)),
+  options: Schema.optionalKey(
+    Schema.Array(Schema.Union([ConfigOptionGroupSchema, ConfigOptionValueSchema])),
+  ),
 });
+export type SessionConfigOption = typeof SessionConfigOptionSchema.Type;
+
+const SetConfigOptionResultSchema = Schema.Struct({
+  configOptions: Schema.optionalKey(Schema.Array(SessionConfigOptionSchema)),
+});
+const decodeSetConfigOptionResult = Schema.decodeUnknownOption(SetConfigOptionResultSchema);
+
+/** The options a session has after one changed; empty when the agent doesn't say. */
+export const decodeConfigOptions = (response: unknown): ReadonlyArray<SessionConfigOption> =>
+  Option.match(decodeSetConfigOptionResult(response), {
+    onNone: () => [],
+    onSome: (result) => result.configOptions ?? [],
+  });
+
+const decodeThinkingLevel = Schema.decodeUnknownOption(ThinkingLevel);
+
+/** An option's choices, with any groups flattened. */
+export const choicesOf = (option: SessionConfigOption): ReadonlyArray<ConfigOptionValue> =>
+  (option.options ?? []).flatMap((entry) => ("options" in entry ? entry.options : [entry]));
+
+export const findModelConfigOption = (configOptions: ReadonlyArray<SessionConfigOption>) =>
+  configOptions.find((option) => option.category === "model" || option.id === "model");
+
+/** The thinking levels a session offers for `modelId`; empty when it can't be set. */
+export const thinkingLevelsOf = (
+  configOptions: ReadonlyArray<SessionConfigOption>,
+  modelId: string,
+  variantIds: ReadonlyArray<string>,
+): ReadonlyArray<ThinkingLevel> => {
+  const option = configOptions.find(isThoughtLevelOption);
+  if (Predicate.isUndefined(option)) return [];
+  const offered = Predicate.isUndefined(option.options)
+    ? THINKING_LEVEL_ORDER
+    : choicesOf(option).flatMap((choice) =>
+        Option.toArray(decodeThinkingLevel(choice.value ?? choice.id)),
+      );
+  return Option.match(thinkingLevelsFromVariants(modelId, variantIds), {
+    onNone: () => offered,
+    onSome: (levels) => offered.filter((level) => levels.includes(level)),
+  });
+};
 
 const SessionModelsSchema = Schema.Struct({
   currentModelId: Schema.optionalKey(Schema.String),
@@ -168,6 +248,8 @@ const SessionModelsSchema = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         modelId: Schema.String,
+        name: Schema.optionalKey(Schema.String),
+        description: Schema.optionalKey(Schema.String),
       }),
     ),
   ),
@@ -190,8 +272,8 @@ const SessionSetupResultSchema = Schema.Struct({
   modes: Schema.optionalKey(SessionModesSchema),
   configOptions: Schema.optionalKey(Schema.Array(SessionConfigOptionSchema)),
 });
-type SessionSetupResult = typeof SessionSetupResultSchema.Type;
-const decodeSessionSetupResult = Schema.decodeUnknownEffect(SessionSetupResultSchema);
+export type SessionSetupResult = typeof SessionSetupResultSchema.Type;
+export const decodeSessionSetupResult = Schema.decodeUnknownEffect(SessionSetupResultSchema);
 
 const SessionPromptResultSchema = Schema.Struct({
   stopReason: Schema.optionalKey(Schema.String),
@@ -201,6 +283,7 @@ const decodeSessionPromptResult = Schema.decodeUnknownEffect(SessionPromptResult
 const PermissionOptionSchema = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
   kind: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
 });
 type PermissionOption = typeof PermissionOptionSchema.Type;
 
@@ -240,7 +323,7 @@ const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
 const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
 
-type AcpHarness =
+export type AcpHarness =
   | { readonly tag: "Gemini"; readonly id: "gemini"; readonly command: "agy acp" }
   | { readonly tag: "OpenCode"; readonly id: "opencode"; readonly command: "opencode acp" };
 
@@ -316,11 +399,12 @@ const appendStderrDetail = (message: string, proc: AcpProcess): Effect.Effect<st
       )
     : Effect.succeed(message);
 
-const waitForResponse = Effect.fnUntraced(function* (
+export const waitForResponse = Effect.fnUntraced(function* (
   frameQueue: Queue.Dequeue<JsonRpcFrame, HarnessError | Cause.Done>,
   expectedId: number,
   proc: AcpProcess,
   toTurnFailed: FailTurn,
+  onFrame: (frame: JsonRpcFrame) => Effect.Effect<void> = () => Effect.void,
 ): Effect.fn.Return<unknown, HarnessError> {
   while (true) {
     const frame = yield* Queue.take(frameQueue).pipe(
@@ -330,6 +414,7 @@ const waitForResponse = Effect.fnUntraced(function* (
         ),
       ),
     );
+    yield* onFrame(frame);
     const matched = Match.value(frame).pipe(
       Match.tagsExhaustive({
         ErrorResponse: (res) =>
@@ -465,6 +550,71 @@ const sendSelectedPermission = (
     },
   });
 
+const decodeShellInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    command: Schema.optionalKey(Schema.String),
+    CommandLine: Schema.optionalKey(Schema.String),
+    cwd: Schema.optionalKey(Schema.String),
+    workdir: Schema.optionalKey(Schema.String),
+    Cwd: Schema.optionalKey(Schema.String),
+  }),
+);
+const decodeEditInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    path: Schema.optionalKey(Schema.String),
+    filePath: Schema.optionalKey(Schema.String),
+    file_path: Schema.optionalKey(Schema.String),
+    TargetFile: Schema.optionalKey(Schema.String),
+  }),
+);
+
+/**
+ * What "always allow" covers for a permission request; none when the request doesn't say
+ * precisely enough what would run. Titles alone don't: OpenCode calls any two-file patch
+ * "2 files". The agent's own "always" option goes unused because OpenCode remembers it for
+ * the whole project, not just this conversation.
+ */
+const alwaysAllowOf = (params: unknown): Option.Option<AlwaysAllowOffer> => {
+  if (!Predicate.isObject(params)) return Option.none();
+  const toolCall = Predicate.isObject(params.toolCall) ? params.toolCall : params;
+  const { kind, title, rawInput } = toolCall;
+  const offer = (label: string, subject: string) =>
+    Option.all({
+      label: trimmedText(`${label} for this conversation`),
+      kind: trimmedText(Predicate.isString(kind) ? kind : "other"),
+      subject: trimmedText(subject),
+    }).pipe(
+      Option.map((fields) =>
+        AlwaysAllowOffer.make({
+          label: fields.label,
+          grants: [AcpAllowCallGrant.make({ kind: fields.kind, subject: fields.subject })],
+        }),
+      ),
+    );
+
+  if (kind === "execute") {
+    return Option.flatMap(decodeShellInput(rawInput), (input) => {
+      const command = input.command ?? input.CommandLine;
+      const folder = input.cwd ?? input.workdir ?? input.Cwd ?? "";
+      return Predicate.isUndefined(command)
+        ? Option.none()
+        : offer("Allow this exact command", JSON.stringify([command, folder]));
+    });
+  }
+  if (kind === "edit") {
+    return Option.flatMap(decodeEditInput(rawInput), (input) => {
+      const path = input.path ?? input.filePath ?? input.file_path ?? input.TargetFile;
+      return Predicate.isUndefined(path) ? Option.none() : offer(`Allow edits to "${path}"`, path);
+    });
+  }
+  return Predicate.isString(title) && Predicate.isObject(rawInput)
+    ? offer(`Allow "${title}" with this exact input`, JSON.stringify([title, rawInput]))
+    : Option.none();
+};
+
+const sendCancelledPermission = (proc: AcpProcess, id: number | string): Effect.Effect<void> =>
+  proc.send({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
+
 const sendDenyPermission = (
   proc: AcpProcess,
   id: number | string,
@@ -474,11 +624,96 @@ const sendDenyPermission = (
   if (Option.isSome(rejectOptionId)) {
     return sendSelectedPermission(proc, id, rejectOptionId.value);
   }
-  return proc.send({
-    jsonrpc: "2.0",
-    id,
-    result: { outcome: { outcome: "cancelled" } },
+  return sendCancelledPermission(proc, id);
+};
+
+/** Handles `session/request_permission` whose `toolCallId` starts with `interaction_`. */
+const replyInteractionQuestion = Effect.fnUntraced(function* (
+  proc: AcpProcess,
+  id: number | string,
+  toolCallId: string,
+  title: string | undefined,
+  options: ReadonlyArray<PermissionOption>,
+  onRequest?: UserRequestHandler,
+): Effect.fn.Return<void> {
+  if (Predicate.isUndefined(onRequest) || options.length === 0) {
+    yield* sendCancelledPermission(proc, id);
+    return;
+  }
+
+  const optionIds: Array<string> = [];
+  const names: Array<NonBlankString> = [];
+  for (const { optionId = "", name = "" } of options) {
+    const label = Option.orElse(trimmedText(name), () => trimmedText(optionId));
+    if (Option.isNone(label) || optionId.length === 0 || optionIds.includes(optionId)) {
+      yield* sendCancelledPermission(proc, id);
+      return;
+    }
+    optionIds.push(optionId);
+    names.push(label.value);
+  }
+  const labels = distinctLabels(names);
+
+  const questionId = yield* decodeNonBlank(toolCallId).pipe(Effect.orDie);
+  const questionText = Option.getOrElse(trimmedText(title ?? ""), () =>
+    NonBlankString.make("Choose an option."),
+  );
+  const item = QuestionItem.make({
+    id: questionId,
+    header: NonBlankString.make("Question"),
+    question: questionText,
+    options: labels.map((label) => QuestionOption.make({ label })),
+    multiSelect: false,
+    allowFreeText: false,
   });
+
+  const response = yield* onRequest(QuestionPrompt.make({ questions: [item] }));
+  if (response._tag !== "Answered") {
+    yield* sendCancelledPermission(proc, id);
+    return;
+  }
+  const answer = response.answers.find((a) => a.questionId === questionId);
+  const chosen = answer?.selectedLabels[0];
+  const optionId = optionIds[labels.findIndex((label) => label === chosen)];
+  if (Predicate.isNotUndefined(optionId)) {
+    yield* sendSelectedPermission(proc, id, optionId);
+  } else {
+    yield* sendCancelledPermission(proc, id);
+  }
+});
+
+const replyElicitation = Effect.fnUntraced(function* (
+  proc: AcpProcess,
+  id: number | string,
+  params: unknown,
+  harnessId: AcpHarness["id"],
+  onRequest?: UserRequestHandler,
+): Effect.fn.Return<void> {
+  // Declining cancels OpenCode's whole turn; an empty form tells it the question went unanswered.
+  const unanswered: ElicitationResponse =
+    harnessId === "opencode" ? { action: "accept", content: {} } : { action: "decline" };
+  const parsed = parseAcpElicitationForm(params);
+  if (Option.isNone(parsed) || Predicate.isUndefined(onRequest)) {
+    yield* proc.send({ jsonrpc: "2.0", id, result: unanswered });
+    return;
+  }
+  const response = yield* onRequest(QuestionPrompt.make({ questions: parsed.value.questions }));
+  const answered =
+    response._tag === "Answered" ? parsed.value.buildResponse(response.answers) : unanswered;
+  // Cancelling would end the turn just like declining.
+  const result = answered.action === "accept" ? answered : unanswered;
+  yield* proc.send({ jsonrpc: "2.0", id, result });
+});
+
+/** The question in a permission request whose `toolCallId` starts with `interaction_`. */
+const interactionQuestionOf = (
+  params: unknown,
+): Option.Option<{ readonly toolCallId: string; readonly title: string | undefined }> => {
+  if (!Predicate.isObject(params) || !Predicate.isObject(params.toolCall)) return Option.none();
+  const { toolCallId, title } = params.toolCall;
+  return Predicate.isString(toolCallId) && toolCallId.startsWith("interaction_")
+    ? Option.some({ toolCallId, title: Predicate.isString(title) ? title : undefined })
+    : Option.none();
 };
 
 const replyPermission = Effect.fnUntraced(function* (
@@ -488,10 +723,19 @@ const replyPermission = Effect.fnUntraced(function* (
   mode: PermissionMode,
   mcpServers: ReadonlyArray<McpServerSpec>,
   harnessId: AcpHarness["id"],
-  onApproval?: ApprovalHandler,
+  grantsRef: Ref.Ref<ReadonlyArray<SessionGrant>>,
+  onRequest?: UserRequestHandler,
 ): Effect.fn.Return<void> {
   const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
   const options = Option.isSome(parsed) ? (parsed.value.options ?? []) : [];
+
+  // `agy` asks some questions this way. They always reach the user, even in auto and plan modes.
+  const question = interactionQuestionOf(params);
+  if (Option.isSome(question)) {
+    const { toolCallId, title } = question.value;
+    yield* replyInteractionQuestion(proc, id, toolCallId, title, options, onRequest);
+    return;
+  }
 
   const prompt = extractPermissionPrompt(params);
   // OpenCode namespaces imported tools as server_tool. Use its tool name when
@@ -521,12 +765,29 @@ const replyPermission = Effect.fnUntraced(function* (
     return;
   }
 
-  if (Predicate.isNotUndefined(onApproval)) {
+  const alwaysAllow = alwaysAllowOf(params);
+  const grants = yield* Ref.get(grantsRef);
+  // Merging adds nothing when the conversation already has the grant.
+  const alreadyAllowed = Option.exists(
+    alwaysAllow,
+    (offer) => mergeSessionGrants(grants, offer.grants).length === grants.length,
+  );
+
+  if (!alreadyAllowed && Predicate.isNotUndefined(onRequest)) {
     const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);
-    const decision = yield* onApproval({ toolName, input: prompt.input });
-    if (decision === "deny") {
+    const response = yield* onRequest(
+      Option.match(alwaysAllow, {
+        onNone: () => ApprovalPrompt.make({ toolName, input: prompt.input }),
+        onSome: (offer) =>
+          ApprovalPrompt.make({ toolName, input: prompt.input, alwaysAllow: offer }),
+      }),
+    );
+    if (response._tag !== "Allow" && response._tag !== "AllowAlways") {
       yield* sendDenyPermission(proc, id, options);
       return;
+    }
+    if (response._tag === "AllowAlways" && Option.isSome(alwaysAllow)) {
+      yield* Ref.set(grantsRef, mergeSessionGrants(grants, alwaysAllow.value.grants));
     }
   }
 
@@ -562,9 +823,12 @@ const resolveToolName = (
     Effect.mapError((err) => toTurnFailed(`Invalid ACP tool name: ${String(err)}`)),
   );
 
+type ToolStartedEvent = typeof ToolStarted.Type;
+
 const mapSessionUpdate = Effect.fnUntraced(function* (
   params: Record<string, unknown>,
   toTurnFailed: FailTurn,
+  toolCallsRef: Ref.Ref<ReadonlyMap<string, ToolStartedEvent>>,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   const update = Predicate.isObject(params.update) ? params.update : params;
   const kind = update.sessionUpdate ?? update.type;
@@ -582,16 +846,29 @@ const mapSessionUpdate = Effect.fnUntraced(function* (
       Effect.mapError((err) => toTurnFailed(`Invalid ACP toolCallId: ${String(err)}`)),
     );
     const name = yield* resolveToolName(update, toTurnFailed);
-    return [ToolStarted.make({ toolCallId, name, input: update.rawInput ?? {} })];
+    const started = ToolStarted.make({ toolCallId, name, input: update.rawInput ?? {} });
+    yield* Ref.update(toolCallsRef, (calls) => new Map(calls).set(toolCallId, started));
+    return [started];
   }
 
   if (kind === "tool_call_update") {
-    if (update.status !== "completed" && update.status !== "failed") {
-      return [];
-    }
     const toolCallId = yield* decodeToolCallId(update.toolCallId).pipe(
       Effect.mapError((err) => toTurnFailed(`Invalid ACP toolCallId: ${String(err)}`)),
     );
+    if (update.status !== "completed" && update.status !== "failed") {
+      // OpenCode announces a call before its input is known, then repeats the input on progress.
+      const started = (yield* Ref.get(toolCallsRef)).get(toolCallId);
+      if (
+        Predicate.isUndefined(started) ||
+        !Predicate.isObject(update.rawInput) ||
+        Equal.equals(started.input, update.rawInput)
+      ) {
+        return [];
+      }
+      const updated = ToolStarted.make({ toolCallId, name: started.name, input: update.rawInput });
+      yield* Ref.update(toolCallsRef, (calls) => new Map(calls).set(toolCallId, updated));
+      return [updated];
+    }
     const contentText = extractAcpContentText(update.content).trim();
     if (update.status === "failed") {
       const error =
@@ -665,7 +942,9 @@ const mapFrame = Effect.fnUntraced(function* (
   activeSessionRef: Ref.Ref<Option.Option<SessionId>>,
   harnessId: AcpHarness["id"],
   toTurnFailed: FailTurn,
-  onApproval?: ApprovalHandler,
+  grantsRef: Ref.Ref<ReadonlyArray<SessionGrant>>,
+  toolCallsRef: Ref.Ref<ReadonlyMap<string, ToolStartedEvent>>,
+  onRequest?: UserRequestHandler,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   return yield* Match.value(frame).pipe(
     Match.tagsExhaustive({
@@ -679,8 +958,11 @@ const mapFrame = Effect.fnUntraced(function* (
               mode,
               mcpServers,
               harnessId,
-              onApproval,
+              grantsRef,
+              onRequest,
             );
+          } else if (req.method === "elicitation/create") {
+            yield* replyElicitation(proc, req.id, req.params, harnessId, onRequest);
           } else {
             yield* proc.send({
               jsonrpc: "2.0",
@@ -695,13 +977,15 @@ const mapFrame = Effect.fnUntraced(function* (
         }),
       Notification: (notif) =>
         notif.method === "session/update" && Predicate.isNotUndefined(notif.params)
-          ? mapSessionUpdate(notif.params, toTurnFailed)
+          ? mapSessionUpdate(notif.params, toTurnFailed, toolCallsRef)
           : noEvents,
       ErrorResponse: (res) =>
         res.id === promptRequestId
-          ? Ref.set(activeSessionRef, Option.none()).pipe(
-              Effect.andThen(Effect.fail(toTurnFailed(res.error.message ?? "ACP prompt failed"))),
-            )
+          ? Effect.gen(function* () {
+              yield* Ref.set(activeSessionRef, Option.none());
+              const raw = res.error.message ?? "ACP prompt failed";
+              return yield* toTurnFailed(detectUsageLimitFailure(harnessId, raw) ?? raw);
+            })
           : noEvents,
       SuccessResponse: (res) =>
         res.id === promptRequestId
@@ -736,12 +1020,10 @@ const configureSessionModelAndMode = Effect.fnUntraced(function* (
   nextId: Effect.Effect<number>,
   toTurnFailed: FailTurn,
 ): Effect.fn.Return<void, HarnessError> {
-  const configOptions = setupResult.configOptions ?? [];
+  let configOptions = setupResult.configOptions ?? [];
   const requestedModel = target.model;
 
-  const modelConfigOption = configOptions.find(
-    (opt) => opt.category === "model" || opt.id === "model",
-  );
+  const modelConfigOption = findModelConfigOption(configOptions);
   if (requestedModel !== "default" && Predicate.isNotUndefined(modelConfigOption)) {
     if (modelConfigOption.currentValue !== requestedModel) {
       const id = yield* nextId;
@@ -751,7 +1033,10 @@ const configureSessionModelAndMode = Effect.fnUntraced(function* (
         method: "session/set_config_option",
         params: { sessionId, configId: modelConfigOption.id, value: requestedModel },
       });
-      yield* waitForResponse(frameQueue, id, proc, toTurnFailed);
+      const response = yield* waitForResponse(frameQueue, id, proc, toTurnFailed);
+      // The other options can depend on the model, such as which thinking levels it has.
+      const updated = decodeConfigOptions(response);
+      if (updated.length > 0) configOptions = updated;
     }
   } else if (
     requestedModel !== "default" &&
@@ -772,6 +1057,30 @@ const configureSessionModelAndMode = Effect.fnUntraced(function* (
     Predicate.isUndefined(setupResult.models)
   ) {
     return yield* toTurnFailed("OpenCode did not advertise model selection");
+  }
+
+  const thinkingOption = configOptions.find(isThoughtLevelOption);
+  const thinkingLevel = clampThinkingLevel(
+    target.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
+    thinkingLevelsOf(
+      configOptions,
+      requestedModel,
+      (setupResult.models?.availableModels ?? []).map((model) => model.modelId),
+    ),
+  );
+  if (
+    Predicate.isNotUndefined(thinkingOption) &&
+    Predicate.isNotUndefined(thinkingLevel) &&
+    thinkingOption.currentValue !== thinkingLevel
+  ) {
+    const id = yield* nextId;
+    yield* proc.send({
+      jsonrpc: "2.0",
+      id,
+      method: "session/set_config_option",
+      params: { sessionId, configId: thinkingOption.id, value: thinkingLevel },
+    });
+    yield* waitForResponse(frameQueue, id, proc, toTurnFailed);
   }
 
   if (target._tag === "OpenCode") {
@@ -808,9 +1117,8 @@ const configureSessionModelAndMode = Effect.fnUntraced(function* (
       (opt) => opt.category === "mode" || opt.id === "mode",
     );
     if (Predicate.isNotUndefined(modeConfigOption)) {
-      const advertisedValues = modeConfigOption.options;
-      const planValue = Predicate.isNotUndefined(advertisedValues)
-        ? pickPlanModeId(advertisedValues.map((v) => v.value ?? v.id))
+      const planValue = Predicate.isNotUndefined(modeConfigOption.options)
+        ? pickPlanModeId(choicesOf(modeConfigOption).map((choice) => choice.value ?? choice.id))
         : "plan";
       if (Predicate.isString(planValue) && modeConfigOption.currentValue !== planValue) {
         const id = yield* nextId;
@@ -853,9 +1161,7 @@ const establishSession = Effect.fnUntraced(function* (
   HarnessError
 > {
   if (Predicate.isNotUndefined(existingSessionId)) {
-    const resumeCap = agentCapabilities?.sessionCapabilities?.resume;
-    const supportsResume =
-      Predicate.isNotUndefined(resumeCap) && Predicate.isNotNull(resumeCap) && resumeCap !== false;
+    const supportsResume = isCapabilityAdvertised(agentCapabilities?.sessionCapabilities?.resume);
     const supportsLoad = agentCapabilities?.loadSession === true;
     const method = supportsResume
       ? "session/resume"
@@ -892,14 +1198,143 @@ const establishSession = Effect.fnUntraced(function* (
   return { sessionId: setupResult.sessionId, setupResult };
 });
 
+const ACP_FORK_TIMEOUT = Duration.seconds(30);
+
+export const failTurnOf =
+  (harness: AcpHarness): FailTurn =>
+  (message) =>
+    new HarnessError({ reason: new TurnFailed({ harness: harness.id, message }) });
+
+const appendSystemPromptMeta = (systemPrompt: string) => ({
+  antigravity: { systemPrompt: { append: systemPrompt } },
+});
+
+/** Starts the agent for the surrounding scope and completes the ACP `initialize` handshake. */
+export const startAcp = Effect.fnUntraced(function* (
+  harness: AcpHarness,
+  spawnFn: AcpSpawnFn,
+  cwd: string,
+  toTurnFailed: FailTurn,
+) {
+  const toStartupFailed = (cause: unknown) =>
+    new HarnessError({
+      reason: new StartupFailed({
+        harness: harness.id,
+        message: `Failed to start ${harness.command}: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+      }),
+    });
+  const proc = yield* Effect.try({
+    try: () => spawnFn(cwd),
+    catch: toStartupFailed,
+  }).pipe(Effect.flatMap(Effect.mapError(toStartupFailed)));
+
+  const frameQueue = yield* proc.lines.pipe(
+    Stream.mapError((cause) =>
+      toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
+    ),
+    Stream.map((line) => line.trim()),
+    Stream.filter((line) => line.length > 0),
+    Stream.mapEffect((line) =>
+      decodeJsonRpcLine(line).pipe(
+        Effect.mapError((err) => toTurnFailed(`Invalid ACP JSON-RPC frame: ${String(err)}`)),
+      ),
+    ),
+    Stream.toQueue({ capacity: "unbounded" }),
+  );
+
+  const requestSeqRef = yield* Ref.make(0);
+  const nextId = Ref.updateAndGet(requestSeqRef, (n) => n + 1);
+
+  const initId = yield* nextId;
+  yield* proc.send({
+    jsonrpc: "2.0",
+    id: initId,
+    method: "initialize",
+    params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
+  });
+  const initRes = yield* waitForResponse(frameQueue, initId, proc, toTurnFailed);
+  const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
+  const agentCapabilities = Option.isSome(initParsed)
+    ? initParsed.value.agentCapabilities
+    : undefined;
+  return { proc, frameQueue, nextId, initRes, agentCapabilities };
+});
+
 /** Build a harness backed by a newline-delimited ACP subprocess. */
 export const makeAcpAdapter = (
   harness: AcpHarness,
   spawnFn: AcpSpawnFn,
 ): HarnessAdapter["Service"] => ({
-  runTurn: (request, onApproval) => {
-    const toTurnFailed: FailTurn = (message) =>
-      new HarnessError({ reason: new TurnFailed({ harness: harness.id, message }) });
+  forkSession: Effect.fn("AcpAdapter.forkSession")(function* (request: ForkRequest) {
+    const toTurnFailed = failTurnOf(harness);
+    if (request._tag !== harness.tag) {
+      return yield* new HarnessError({
+        reason: new InvalidConfig({
+          harness: harness.id,
+          message: `${harness.tag}Adapter cannot fork target "${request._tag}"`,
+        }),
+      });
+    }
+
+    return yield* Effect.gen(function* () {
+      const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
+        harness,
+        spawnFn,
+        request.cwd,
+        toTurnFailed,
+      );
+      if (!isCapabilityAdvertised(agentCapabilities?.sessionCapabilities?.fork)) {
+        return yield* new HarnessError({
+          reason: new InvalidConfig({
+            harness: harness.id,
+            message: `This version of ${harness.command} cannot fork conversations`,
+          }),
+        });
+      }
+
+      const params: Record<string, unknown> = {
+        sessionId: request.sessionId,
+        cwd: request.cwd,
+        mcpServers: [],
+      };
+      if (
+        request._tag === "Gemini" &&
+        advertisesSystemPromptAppend(initRes) &&
+        Predicate.isNotUndefined(request.systemPrompt)
+      ) {
+        params._meta = appendSystemPromptMeta(request.systemPrompt);
+      }
+
+      const id = yield* nextId;
+      yield* proc.send({ jsonrpc: "2.0", id, method: "session/fork", params });
+      const response = yield* waitForResponse(frameQueue, id, proc, toTurnFailed);
+      const { sessionId } = yield* decodeSessionSetupResult(response).pipe(
+        Effect.mapError((err) =>
+          toTurnFailed(`Invalid session/fork response from ${harness.command}: ${String(err)}`),
+        ),
+      );
+      if (Predicate.isUndefined(sessionId)) {
+        return yield* toTurnFailed(
+          `Missing sessionId in session/fork response from ${harness.command}`,
+        );
+      }
+      if (sessionId === request.sessionId) {
+        return yield* toTurnFailed(
+          `${harness.command} returned the original conversation instead of a fork`,
+        );
+      }
+      return sessionId;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOrElse({
+        duration: ACP_FORK_TIMEOUT,
+        orElse: () =>
+          Effect.fail(toTurnFailed(`${harness.command} took too long to fork the conversation`)),
+      }),
+    );
+  }),
+  runTurn: (request, onRequest) => {
+    const toTurnFailed = failTurnOf(harness);
     const target = request.target;
     if (target._tag !== harness.tag) {
       return Stream.fail(
@@ -915,18 +1350,15 @@ export const makeAcpAdapter = (
     return Stream.unwrap(
       Effect.gen(function* () {
         const activeSessionRef = yield* Ref.make(Option.none<SessionId>());
+        const grantsRef = yield* Ref.make<ReadonlyArray<SessionGrant>>(request.grants ?? []);
+        const toolCallsRef = yield* Ref.make<ReadonlyMap<string, ToolStartedEvent>>(new Map());
 
-        const toStartupFailed = (cause: unknown) =>
-          new HarnessError({
-            reason: new StartupFailed({
-              harness: harness.id,
-              message: `Failed to start ${harness.command}: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
-            }),
-          });
-        const proc = yield* Effect.try({
-          try: () => spawnFn(request.cwd),
-          catch: toStartupFailed,
-        }).pipe(Effect.flatMap(Effect.mapError(toStartupFailed)));
+        const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
+          harness,
+          spawnFn,
+          request.cwd,
+          toTurnFailed,
+        );
 
         // Finalizers run LIFO, so session/cancel is written before the process scope closes.
         yield* Effect.addFinalizer(() =>
@@ -945,36 +1377,6 @@ export const makeAcpAdapter = (
           ),
         );
 
-        const frameQueue = yield* proc.lines.pipe(
-          Stream.mapError((cause) =>
-            toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
-          ),
-          Stream.map((line) => line.trim()),
-          Stream.filter((line) => line.length > 0),
-          Stream.mapEffect((line) =>
-            decodeJsonRpcLine(line).pipe(
-              Effect.mapError((err) => toTurnFailed(`Invalid ACP JSON-RPC frame: ${String(err)}`)),
-            ),
-          ),
-          Stream.toQueue({ capacity: "unbounded" }),
-        );
-
-        const requestSeqRef = yield* Ref.make(0);
-        const nextId = Ref.updateAndGet(requestSeqRef, (n) => n + 1);
-
-        const initId = yield* nextId;
-        yield* proc.send({
-          jsonrpc: "2.0",
-          id: initId,
-          method: "initialize",
-          params: { protocolVersion: 1, clientCapabilities: {} },
-        });
-        const initRes = yield* waitForResponse(frameQueue, initId, proc, toTurnFailed);
-        const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
-        const agentCapabilities = Option.isSome(initParsed)
-          ? initParsed.value.agentCapabilities
-          : undefined;
-
         const systemPrompt = request.systemPrompt;
         const appendsSystemPrompt = advertisesSystemPromptAppend(initRes);
         const sessionParams: Record<string, unknown> = {
@@ -983,7 +1385,7 @@ export const makeAcpAdapter = (
         };
         // Sent on resume too: an unchanged role keeps the prompt cache, an edited one takes effect.
         if (appendsSystemPrompt && Predicate.isNotUndefined(systemPrompt)) {
-          sessionParams._meta = { antigravity: { systemPrompt: { append: systemPrompt } } };
+          sessionParams._meta = appendSystemPromptMeta(systemPrompt);
         }
 
         const sessionReqId = yield* nextId;
@@ -1044,7 +1446,9 @@ export const makeAcpAdapter = (
               activeSessionRef,
               harness.id,
               toTurnFailed,
-              onApproval,
+              grantsRef,
+              toolCallsRef,
+              onRequest,
             ),
           ),
           Stream.flatMap((events) => Stream.fromIterable(events)),

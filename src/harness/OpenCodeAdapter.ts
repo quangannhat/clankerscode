@@ -1,5 +1,5 @@
 import type { ChildProcessSpawner } from "effect/process";
-import { makeAcpAdapter, spawnAcpCommand, type AcpSpawnFn } from "./AcpAdapter.ts";
+import { makeAcpAdapter, spawnAcpCommand, type AcpHarness, type AcpSpawnFn } from "./AcpAdapter.ts";
 import type { HarnessAdapter } from "./HarnessAdapter.ts";
 
 export const spawnOpenCode = (
@@ -7,5 +7,11 @@ export const spawnOpenCode = (
   cwd: string,
 ) => spawnAcpCommand(spawner, "opencode", ["acp"], cwd);
 
+export const OPENCODE_ACP: AcpHarness = {
+  tag: "OpenCode",
+  id: "opencode",
+  command: "opencode acp",
+};
+
 export const makeOpenCodeAdapter = (spawnFn: AcpSpawnFn): HarnessAdapter["Service"] =>
-  makeAcpAdapter({ tag: "OpenCode", id: "opencode", command: "opencode acp" }, spawnFn);
+  makeAcpAdapter(OPENCODE_ACP, spawnFn);

@@ -1,7 +1,18 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-node";
-import { Clock, Context, Effect, FileSystem, Layer, Option, Path, Predicate, Schema } from "effect";
+import {
+  Clock,
+  Context,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Predicate,
+  Ref,
+  Schema,
+} from "effect";
 import { SqlClient, type SqlError } from "effect/sql";
-import { NonBlankString, PermissionMode } from "../harness/schema.ts";
+import { NonBlankString, PermissionMode, type ToolCallId } from "../harness/schema.ts";
 import { STARTER_ROLES } from "./roles.ts";
 import {
   BotConfig,
@@ -14,7 +25,10 @@ import {
   ProjectConfig,
   Role,
   type RoleId,
+  type TaskId,
   TaskRecord,
+  ToolCallInterrupted,
+  ToolCallTrace,
   WorkTask,
 } from "./schema.ts";
 
@@ -36,6 +50,7 @@ const ProjectJson = Schema.fromJsonString(ProjectConfig);
 const BotJson = Schema.fromJsonString(BotConfig);
 const ChatSessionJson = Schema.fromJsonString(ChatSession);
 const TaskJson = Schema.fromJsonString(TaskRecord);
+const ToolCallTraceJson = Schema.fromJsonString(ToolCallTrace);
 const WorkTaskJson = Schema.fromJsonString(WorkTask);
 const RoleJson = Schema.fromJsonString(Role);
 
@@ -47,6 +62,8 @@ const encodeChatSession = Schema.encodeUnknownEffect(ChatSessionJson);
 const decodeChatSession = Schema.decodeUnknownEffect(ChatSessionJson);
 const encodeTask = Schema.encodeUnknownEffect(TaskJson);
 const decodeTask = Schema.decodeUnknownEffect(TaskJson);
+const encodeToolCallTrace = Schema.encodeUnknownEffect(ToolCallTraceJson);
+const decodeToolCallTrace = Schema.decodeUnknownEffect(ToolCallTraceJson);
 const encodeWorkTask = Schema.encodeUnknownEffect(WorkTaskJson);
 const decodeWorkTask = Schema.decodeUnknownEffect(WorkTaskJson);
 const encodeRole = Schema.encodeUnknownEffect(RoleJson);
@@ -69,6 +86,12 @@ const RowSchema = Schema.Struct({
   data: Schema.String,
 });
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(RowSchema));
+const decodeTaskDataRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ task_id: Schema.String, data: Schema.String })),
+);
+const decodeCountRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ count: Schema.Int })),
+);
 const decodeCounterRows = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ prefix: Schema.String, value: Schema.Finite })),
 );
@@ -354,6 +377,18 @@ const Migrations = SqliteMigrator.layer({
         value INTEGER NOT NULL
       )`;
     }),
+    // Per-run tool call trace stored apart from tasks so ListTasks stays light.
+    "0009_task_tool_calls": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE task_tool_calls (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (task_id, tool_call_id)
+      )`;
+      yield* sql`CREATE INDEX task_tool_calls_by_task ON task_tool_calls (task_id, seq ASC)`;
+    }),
   }),
 });
 
@@ -411,6 +446,14 @@ export class OrchestratorStore extends Context.Service<
     readonly saveRole: (role: Role) => Effect.Effect<void>;
     readonly deleteRole: (roleId: RoleId) => Effect.Effect<void>;
     readonly saveChatSession: (session: ChatSession) => Effect.Effect<void>;
+    /** Atomically persists a forked chat session along with its copied turns and tool traces. */
+    readonly saveForkedChatSession: (
+      session: ChatSession,
+      copiedTasks: ReadonlyArray<{
+        readonly task: TaskRecord;
+        readonly traces: ReadonlyArray<ToolCallTrace>;
+      }>,
+    ) => Effect.Effect<void>;
     /** Removes a bot with its sessions and their runs. */
     readonly deleteBot: (
       botId: BotId,
@@ -419,34 +462,185 @@ export class OrchestratorStore extends Context.Service<
     /** Removes a session with its runs. */
     readonly deleteChatSession: (chatSessionId: ChatSessionId) => Effect.Effect<void>;
     readonly saveTask: (task: TaskRecord) => Effect.Effect<void>;
+    readonly saveToolCall: (
+      taskId: TaskId,
+      seq: number,
+      trace: ToolCallTrace,
+    ) => Effect.Effect<void>;
+    readonly loadTaskTrace: (taskId: TaskId) => Effect.Effect<ReadonlyArray<ToolCallTrace>>;
+    readonly countTaskTrace: (taskId: TaskId) => Effect.Effect<number>;
+    /** Marks every `Running` tool call on `taskId` as `Interrupted` and returns their ids. */
+    readonly interruptRunningToolCalls: (
+      taskId: TaskId,
+    ) => Effect.Effect<ReadonlyArray<ToolCallId>>;
+    /** On startup: marks every `Running` tool call across the store as `Interrupted`. */
+    readonly interruptAllRunningToolCalls: () => Effect.Effect<void>;
     readonly saveWorkTask: (workTask: WorkTask) => Effect.Effect<void>;
   }
 >()("clankerscode/orchestrator/OrchestratorStore") {
-  static readonly layerMemory: Layer.Layer<OrchestratorStore> = Layer.succeed(
+  static readonly layerMemory: Layer.Layer<OrchestratorStore> = Layer.effect(
     OrchestratorStore,
-    OrchestratorStore.of({
-      loadSnapshot: () =>
-        Effect.succeed({
-          projects: [],
-          roles: STARTER_ROLES,
-          bots: [],
-          chatSessions: [],
-          tasks: [],
-          workTasks: [],
-          nextCounter: 0,
-          nextWorkTaskCounter: 0,
-          nextChatSessionCounter: 0,
-          nextRoleCounter: 0,
-        }),
-      saveProject: () => Effect.void,
-      saveBot: () => Effect.void,
-      saveRole: () => Effect.void,
-      deleteRole: () => Effect.void,
-      saveChatSession: () => Effect.void,
-      deleteBot: () => Effect.void,
-      deleteChatSession: () => Effect.void,
-      saveTask: () => Effect.void,
-      saveWorkTask: () => Effect.void,
+    Effect.gen(function* () {
+      const tasksRef = yield* Ref.make<ReadonlyMap<TaskId, TaskRecord>>(new Map());
+      const tracesRef = yield* Ref.make<
+        ReadonlyMap<TaskId, ReadonlyArray<{ readonly seq: number; readonly trace: ToolCallTrace }>>
+      >(new Map());
+
+      return OrchestratorStore.of({
+        loadSnapshot: () =>
+          Effect.succeed({
+            projects: [],
+            roles: STARTER_ROLES,
+            bots: [],
+            chatSessions: [],
+            tasks: [],
+            workTasks: [],
+            nextCounter: 0,
+            nextWorkTaskCounter: 0,
+            nextChatSessionCounter: 0,
+            nextRoleCounter: 0,
+          }),
+        saveProject: () => Effect.void,
+        saveBot: () => Effect.void,
+        saveRole: () => Effect.void,
+        deleteRole: () => Effect.void,
+        saveChatSession: () => Effect.void,
+        saveForkedChatSession: (_session, copiedTasks) =>
+          Effect.gen(function* () {
+            yield* Ref.update(tasksRef, (m) => {
+              const next = new Map(m);
+              for (const { task } of copiedTasks) {
+                next.set(task.id, task);
+              }
+              return next;
+            });
+            yield* Ref.update(tracesRef, (m) => {
+              const next = new Map(m);
+              for (const { task, traces } of copiedTasks) {
+                if (traces.length > 0) {
+                  next.set(
+                    task.id,
+                    traces.map((trace, seq) => ({ seq, trace })),
+                  );
+                }
+              }
+              return next;
+            });
+          }),
+        deleteBot: (botId, chatSessionIds) =>
+          Effect.gen(function* () {
+            const sessions = new Set(chatSessionIds);
+            const removed = yield* Ref.modify(tasksRef, (m) => {
+              const dropped: Array<TaskId> = [];
+              const next = new Map(m);
+              for (const [id, task] of m) {
+                const matchesBot = task.owner._tag === "Bot" && task.owner.botId === botId;
+                const matchesSession =
+                  Predicate.isNotUndefined(task.owner.chatSessionId) &&
+                  sessions.has(task.owner.chatSessionId);
+                if (matchesBot || matchesSession) {
+                  dropped.push(id);
+                  next.delete(id);
+                }
+              }
+              return [dropped, next] as const;
+            });
+            yield* Ref.update(tracesRef, (m) => {
+              const next = new Map(m);
+              for (const id of removed) next.delete(id);
+              return next;
+            });
+          }),
+        deleteChatSession: (chatSessionId) =>
+          Effect.gen(function* () {
+            const removed = yield* Ref.modify(tasksRef, (m) => {
+              const dropped: Array<TaskId> = [];
+              const next = new Map(m);
+              for (const [id, task] of m) {
+                if (task.owner.chatSessionId === chatSessionId) {
+                  dropped.push(id);
+                  next.delete(id);
+                }
+              }
+              return [dropped, next] as const;
+            });
+            yield* Ref.update(tracesRef, (m) => {
+              const next = new Map(m);
+              for (const id of removed) next.delete(id);
+              return next;
+            });
+          }),
+        saveTask: (task) =>
+          Ref.update(tasksRef, (m) => {
+            const next = new Map(m);
+            next.set(task.id, task);
+            return next;
+          }),
+        saveToolCall: (taskId, seq, trace) =>
+          Ref.update(tracesRef, (m) => {
+            const existing = m.get(taskId) ?? [];
+            const idx = existing.findIndex((item) => item.trace.toolCallId === trace.toolCallId);
+            const updated =
+              idx === -1
+                ? [...existing, { seq, trace }].sort((a, b) => a.seq - b.seq)
+                : existing.map((item, i) => (i === idx ? { seq: item.seq, trace } : item));
+            const next = new Map(m);
+            next.set(taskId, updated);
+            return next;
+          }),
+        loadTaskTrace: (taskId) =>
+          Ref.get(tracesRef).pipe(
+            Effect.map((m) => (m.get(taskId) ?? []).map((item) => item.trace)),
+          ),
+        countTaskTrace: (taskId) =>
+          Ref.get(tracesRef).pipe(Effect.map((m) => (m.get(taskId) ?? []).length)),
+        interruptRunningToolCalls: (taskId) =>
+          Ref.modify(tracesRef, (m) => {
+            const interruptedIds: Array<ToolCallId> = [];
+            const existing = m.get(taskId);
+            if (Predicate.isUndefined(existing)) return [interruptedIds, m] as const;
+            const updated = existing.map((item) => {
+              if (item.trace.outcome._tag !== "Running") return item;
+              interruptedIds.push(item.trace.toolCallId);
+              return {
+                seq: item.seq,
+                trace: ToolCallTrace.make({
+                  ...item.trace,
+                  outcome: ToolCallInterrupted.make({}),
+                }),
+              };
+            });
+            if (interruptedIds.length === 0) return [interruptedIds, m] as const;
+            const next = new Map(m);
+            next.set(taskId, updated);
+            return [interruptedIds, next] as const;
+          }),
+        interruptAllRunningToolCalls: () =>
+          Ref.update(tracesRef, (m) => {
+            const next = new Map<
+              TaskId,
+              ReadonlyArray<{ readonly seq: number; readonly trace: ToolCallTrace }>
+            >();
+            for (const [taskId, items] of m) {
+              next.set(
+                taskId,
+                items.map((item) =>
+                  item.trace.outcome._tag === "Running"
+                    ? {
+                        seq: item.seq,
+                        trace: ToolCallTrace.make({
+                          ...item.trace,
+                          outcome: ToolCallInterrupted.make({}),
+                        }),
+                      }
+                    : item,
+                ),
+              );
+            }
+            return next;
+          }),
+        saveWorkTask: () => Effect.void,
+      });
     }),
   );
 
@@ -575,6 +769,39 @@ export class OrchestratorStore extends Context.Service<
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
+        const saveForkedChatSession = Effect.fn("OrchestratorStore.sql.saveForkedChatSession")(
+          function* (
+            session: ChatSession,
+            copiedTasks: ReadonlyArray<{
+              readonly task: TaskRecord;
+              readonly traces: ReadonlyArray<ToolCallTrace>;
+            }>,
+          ) {
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const sessionJson = yield* encodeChatSession(session);
+                  yield* sql`INSERT INTO chat_sessions (id, project_id, data, updated_at)
+                    VALUES (${session.id}, ${session.projectId}, ${sessionJson}, ${session.updatedAt})`;
+                  const now = yield* Clock.currentTimeMillis;
+                  for (const { task, traces } of copiedTasks) {
+                    const taskJson = yield* encodeTask(task);
+                    const botId = task.owner._tag === "Bot" ? task.owner.botId : null;
+                    const chatSessionId = task.owner.chatSessionId ?? null;
+                    yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
+                      VALUES (${task.id}, ${botId}, ${chatSessionId}, ${taskJson}, ${now})`;
+                    for (const [seq, trace] of traces.entries()) {
+                      const traceJson = yield* encodeToolCallTrace(trace);
+                      yield* sql`INSERT INTO task_tool_calls (task_id, seq, tool_call_id, data)
+                        VALUES (${task.id}, ${seq}, ${trace.toolCallId}, ${traceJson})`;
+                    }
+                  }
+                }),
+              )
+              .pipe(Effect.orDie);
+          },
+        );
+
         /** Notes the highest run and session numbers so far, before rows go. */
         const keepIdCounters = Effect.gen(function* () {
           yield* sql`INSERT INTO id_counters (prefix, value)
@@ -587,7 +814,7 @@ export class OrchestratorStore extends Context.Service<
             ON CONFLICT(prefix) DO UPDATE SET value = max(value, excluded.value)`;
         });
 
-        // Runs first: they point at the sessions and the bot.
+        // Traces and runs first: they point at the sessions and the bot.
         const deleteBot = Effect.fn("OrchestratorStore.sql.deleteBot")(function* (
           botId: BotId,
           chatSessionIds: ReadonlyArray<ChatSessionId>,
@@ -596,9 +823,11 @@ export class OrchestratorStore extends Context.Service<
             .withTransaction(
               Effect.gen(function* () {
                 yield* keepIdCounters;
+                yield* sql`DELETE FROM task_tool_calls WHERE task_id IN (SELECT id FROM tasks WHERE bot_id = ${botId})`;
                 yield* sql`DELETE FROM tasks WHERE bot_id = ${botId}`;
                 yield* Effect.forEach(chatSessionIds, (id) =>
                   Effect.gen(function* () {
+                    yield* sql`DELETE FROM task_tool_calls WHERE task_id IN (SELECT id FROM tasks WHERE chat_session_id = ${id})`;
                     yield* sql`DELETE FROM tasks WHERE chat_session_id = ${id}`;
                     yield* sql`DELETE FROM chat_sessions WHERE id = ${id}`;
                   }),
@@ -616,6 +845,7 @@ export class OrchestratorStore extends Context.Service<
             .withTransaction(
               Effect.gen(function* () {
                 yield* keepIdCounters;
+                yield* sql`DELETE FROM task_tool_calls WHERE task_id IN (SELECT id FROM tasks WHERE chat_session_id = ${chatSessionId})`;
                 yield* sql`DELETE FROM tasks WHERE chat_session_id = ${chatSessionId}`;
                 yield* sql`DELETE FROM chat_sessions WHERE id = ${chatSessionId}`;
               }),
@@ -634,6 +864,91 @@ export class OrchestratorStore extends Context.Service<
               chat_session_id = excluded.chat_session_id,
               data = excluded.data,
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
+        });
+
+        const saveToolCall = Effect.fn("OrchestratorStore.sql.saveToolCall")(function* (
+          taskId: TaskId,
+          seq: number,
+          trace: ToolCallTrace,
+        ) {
+          const json = yield* encodeToolCallTrace(trace).pipe(Effect.orDie);
+          yield* sql`INSERT INTO task_tool_calls (task_id, seq, tool_call_id, data)
+            VALUES (${taskId}, ${seq}, ${trace.toolCallId}, ${json})
+            ON CONFLICT(task_id, tool_call_id) DO UPDATE SET data = excluded.data`.pipe(
+            Effect.orDie,
+          );
+        });
+
+        const loadTaskTrace = Effect.fn("OrchestratorStore.sql.loadTaskTrace")(function* (
+          taskId: TaskId,
+        ) {
+          const rows = yield* selectData(
+            sql`SELECT data FROM task_tool_calls WHERE task_id = ${taskId} ORDER BY seq ASC`,
+          );
+          return yield* Effect.forEach(rows, (r) => decodeToolCallTrace(r.data).pipe(Effect.orDie));
+        });
+
+        const countTaskTrace = Effect.fn("OrchestratorStore.sql.countTaskTrace")(function* (
+          taskId: TaskId,
+        ) {
+          const rows = yield* sql`SELECT COUNT(*) AS count FROM task_tool_calls
+            WHERE task_id = ${taskId}`.pipe(Effect.flatMap(decodeCountRows), Effect.orDie);
+          return rows[0]?.count ?? 0;
+        });
+
+        const interruptRunningToolCalls = Effect.fn(
+          "OrchestratorStore.sql.interruptRunningToolCalls",
+        )(function* (taskId: TaskId) {
+          return yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const rows = yield* selectData(
+                  sql`SELECT data FROM task_tool_calls
+                    WHERE task_id = ${taskId}
+                      AND json_extract(data, '$.outcome._tag') = 'Running'
+                    ORDER BY seq ASC`,
+                );
+                const interruptedIds: Array<ToolCallId> = [];
+                for (const row of rows) {
+                  const trace = yield* decodeToolCallTrace(row.data);
+                  const updated = ToolCallTrace.make({
+                    ...trace,
+                    outcome: ToolCallInterrupted.make({}),
+                  });
+                  const json = yield* encodeToolCallTrace(updated);
+                  yield* sql`UPDATE task_tool_calls SET data = ${json}
+                    WHERE task_id = ${taskId} AND tool_call_id = ${trace.toolCallId}`;
+                  interruptedIds.push(trace.toolCallId);
+                }
+                return interruptedIds;
+              }),
+            )
+            .pipe(Effect.orDie);
+        });
+
+        const interruptAllRunningToolCalls = Effect.fn(
+          "OrchestratorStore.sql.interruptAllRunningToolCalls",
+        )(function* () {
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const rows = yield* sql`SELECT task_id, data FROM task_tool_calls
+                  WHERE json_extract(data, '$.outcome._tag') = 'Running'`.pipe(
+                  Effect.flatMap(decodeTaskDataRows),
+                );
+                for (const row of rows) {
+                  const trace = yield* decodeToolCallTrace(row.data);
+                  const updated = ToolCallTrace.make({
+                    ...trace,
+                    outcome: ToolCallInterrupted.make({}),
+                  });
+                  const json = yield* encodeToolCallTrace(updated);
+                  yield* sql`UPDATE task_tool_calls SET data = ${json}
+                    WHERE task_id = ${row.task_id} AND tool_call_id = ${trace.toolCallId}`;
+                }
+              }),
+            )
+            .pipe(Effect.orDie);
         });
 
         const saveWorkTask = Effect.fn("OrchestratorStore.sql.saveWorkTask")(function* (
@@ -655,7 +970,13 @@ export class OrchestratorStore extends Context.Service<
           deleteBot,
           deleteChatSession,
           saveChatSession,
+          saveForkedChatSession,
           saveTask,
+          saveToolCall,
+          loadTaskTrace,
+          countTaskTrace,
+          interruptRunningToolCalls,
+          interruptAllRunningToolCalls,
           saveWorkTask,
         });
       }),

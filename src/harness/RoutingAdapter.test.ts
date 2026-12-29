@@ -1,12 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Predicate, Schema, Stream } from "effect";
-import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
+import { HarnessAdapter, type UserRequestHandler } from "./HarnessAdapter.ts";
 import { makeRoutingAdapterLayer } from "./RoutingAdapter.ts";
-import { SessionId, SessionReady, TurnCompleted, type TurnRequest } from "./schema.ts";
+import {
+  ClaudeForkRequest,
+  GeminiForkRequest,
+  NonBlankString,
+  OpenCodeForkRequest,
+  ClaudeModel,
+  GeminiModel,
+  SessionId,
+  SessionReady,
+  TurnCompleted,
+  type TurnRequest,
+} from "./schema.ts";
+import { ApprovalAllow } from "./userRequests.ts";
 
 describe("RoutingAdapter", () => {
   it("routes all supported targets and forwards onApproval", async () => {
     const calls: Array<{ readonly adapter: string; readonly hasApproval: boolean }> = [];
+    const forkCalls: Array<string> = [];
 
     const makeStub = (name: string): HarnessAdapter["Service"] => ({
       runTurn: (_request, onApproval) => {
@@ -17,6 +30,10 @@ describe("RoutingAdapter", () => {
           TurnCompleted.make({ sessionId }),
         ]);
       },
+      forkSession: (request) => {
+        forkCalls.push(`${name}:${request.sessionId}`);
+        return Effect.succeed(SessionId.make(`${name}-fork`));
+      },
     });
 
     const layer = makeRoutingAdapterLayer({
@@ -25,10 +42,10 @@ describe("RoutingAdapter", () => {
       opencode: makeStub("opencode"),
     });
 
-    const onApproval: ApprovalHandler = () => Effect.succeed("allow");
+    const onApproval: UserRequestHandler = () => Effect.succeed(ApprovalAllow.make({}));
 
     const claudeReq: TurnRequest = {
-      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "default",
@@ -37,7 +54,7 @@ describe("RoutingAdapter", () => {
     };
 
     const geminiReq: TurnRequest = {
-      target: { _tag: "Gemini", model: "gemini-4-neon" },
+      target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "plan",
@@ -56,7 +73,25 @@ describe("RoutingAdapter", () => {
         const c = yield* Stream.runCollect(adapter.runTurn(claudeReq, onApproval));
         const g = yield* Stream.runCollect(adapter.runTurn(geminiReq));
         const o = yield* Stream.runCollect(adapter.runTurn(openCodeReq, onApproval));
-        return { c, g, o };
+        const cf = yield* adapter.forkSession!(
+          ClaudeForkRequest.make({
+            sessionId: SessionId.make("c-1"),
+            cwd: NonBlankString.make("/tmp/p"),
+          }),
+        );
+        const gf = yield* adapter.forkSession!(
+          GeminiForkRequest.make({
+            sessionId: SessionId.make("g-1"),
+            cwd: NonBlankString.make("/tmp/p"),
+          }),
+        );
+        const of = yield* adapter.forkSession!(
+          OpenCodeForkRequest.make({
+            sessionId: SessionId.make("o-1"),
+            cwd: NonBlankString.make("/tmp/p"),
+          }),
+        );
+        return { c, g, o, cf, gf, of };
       }).pipe(Effect.provide(layer)),
     );
 
@@ -65,6 +100,10 @@ describe("RoutingAdapter", () => {
       { adapter: "gemini", hasApproval: false },
       { adapter: "opencode", hasApproval: true },
     ]);
+    expect(forkCalls).toEqual(["claude:c-1", "gemini:g-1", "opencode:o-1"]);
+    expect(results.cf).toBe("claude-fork");
+    expect(results.gf).toBe("gemini-fork");
+    expect(results.of).toBe("opencode-fork");
     expect(results.c.at(-1)).toEqual(
       TurnCompleted.make({ sessionId: Schema.decodeUnknownSync(SessionId)("claude-sess") }),
     );

@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { UserActor } from "../orchestrator/schema.ts";
 import { Routines } from "../routines/Routines.ts";
@@ -10,6 +11,7 @@ import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
 export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
   Effect.gen(function* () {
     const orch = yield* Orchestrator;
+    const harnessInfo = yield* HarnessInfo;
     const directories = yield* DirectoryBrowser;
     const jira = yield* JiraMirror;
     const routines = yield* Routines;
@@ -27,6 +29,7 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       RemoveRole: ({ roleId }) => orch.removeRole(roleId),
       ListChatSessions: () => orch.listChatSessions(),
       CreateChatSession: (input) => orch.createChatSession(input),
+      ForkChatSession: (input) => orch.forkChatSession(input),
       SendToChatSession: (input) => orch.sendToChatSession(input),
       ArchiveChatSession: ({ chatSessionId }) => orch.archiveChatSession(chatSessionId),
       ResetBotSession: ({ botId }) => orch.resetBotSession(botId),
@@ -36,12 +39,14 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       DeleteChatSession: ({ chatSessionId }) => orch.deleteChatSession(chatSessionId),
       ListWorkTasks: () => orch.listWorkTasks(),
       CreateWorkTask: (input) => orch.createWorkTask(input, user),
+      UpdateWorkTask: (input) => orch.updateWorkTask(input, user),
       DispatchWorkTask: (input) => orch.dispatchWorkTask(input, user),
       ListTasks: () => orch.listTasks(),
       GetTask: ({ taskId }) => orch.getTask(taskId),
+      GetTaskTrace: ({ taskId }) => orch.getTaskTrace(taskId),
       DelegateTask: (input) => orch.delegateTask(input),
       CancelTask: ({ taskId }) => orch.cancelTask(taskId),
-      ResolveApproval: ({ approvalId, decision }) => orch.resolveApproval(approvalId, decision),
+      ResolveApproval: ({ approvalId, response }) => orch.resolveApproval(approvalId, response),
       BrowseDirectory: ({ path }) => directories.list(path),
       SearchJira: ({ filter }) => jira.find(filter),
       ListJiraProjects: () => jira.projects(),
@@ -58,6 +63,9 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       RunRoutine: ({ routineId }) => routines.runNow(routineId, "manual"),
       SetRoutinePaused: ({ routineId, paused }) => routines.setPaused(routineId, paused),
       RoutinesChanged: () => routines.changes,
+      GetHarnessModels: ({ refresh }) => harnessInfo.getModels({ refresh }),
+      GetSlashCommands: (input) => harnessInfo.getCommands(input),
+      GetHarnessUsage: ({ refresh }) => harnessInfo.getUsage({ refresh }),
       Events: () => orch.events,
     });
   }),

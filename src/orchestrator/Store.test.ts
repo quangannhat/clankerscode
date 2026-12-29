@@ -5,26 +5,41 @@ import { Effect, FileSystem, Layer, Path, Schema, Scope, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ClaudeModel,
+  GeminiModel,
   NonBlankString,
   SessionId,
   SessionReady,
   TextDelta,
+  ToolCallId,
+  ToolFailed,
+  ToolStarted,
+  ToolSucceeded,
   TurnCompleted,
 } from "../harness/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
 import { STARTER_ROLES } from "./roles.ts";
 import {
+  ApprovalId,
   BotConfig,
   BotId,
+  ChatSession,
+  ChatSessionId,
   ExternalTaskSource,
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
+  PendingQuestionRequest,
   ProjectConfig,
   TaskId,
   TaskRecord,
+  ToolCallRunning,
+  ToolCallTrace,
   UserActor,
   WorkTask,
   WorkTaskDispatchedActivity,
   WorkTaskId,
 } from "./schema.ts";
+import { ClaudeAcceptEditsGrant, QuestionItem, QuestionOption } from "../harness/userRequests.ts";
 import { OrchestratorStore } from "./Store.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
@@ -32,6 +47,7 @@ const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
+const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
 const decodeNonBlank = Schema.decodeUnknownSync(NonBlankString);
 
 const project = decodeProject({
@@ -136,7 +152,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const oneOff = yield* orch.createChatSession({
             projectId: project.id,
             title: "Ad-hoc debug",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           const oneOffTaskId = yield* orch.sendToChatSession({
@@ -325,7 +341,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const chat = yield* orch.createChatSession({
             projectId: project.id,
             title: decodeNonBlank("Scratch"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           yield* orch.waitTask(
@@ -337,18 +353,18 @@ describe("OrchestratorStore (SQLite)", () => {
           const kept = yield* orch.createChatSession({
             projectId: project.id,
             title: decodeNonBlank("Kept"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           yield* orch.updateChatSession({
             chatSessionId: kept.id,
             title: decodeNonBlank("Kept, renamed"),
-            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
           });
           yield* orch.updateBot({
             botId: keeper.id,
             name: decodeNonBlank("@keeper2"),
-            target: { _tag: "Claude", model: "claude-opus-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
           });
           yield* orch.removeBot(bot.id);
           yield* orch.deleteChatSession(chat.id);
@@ -675,5 +691,387 @@ describe("OrchestratorStore (SQLite)", () => {
     expect(snapshot.chatSessions.map((s) => [s.id, s.target])).toEqual([
       ["cs-legacy", { _tag: "Claude", model: "claude-sonnet-5-6", sessionId: "sess-sonnet" }],
     ]);
+  });
+
+  it("migrates an existing 0008 database cleanly through 0009_task_tool_calls", async () => {
+    const result = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TABLE effect_sql_migrations (
+              migration_id INTEGER PRIMARY KEY NOT NULL,
+              created_at DATETIME NOT NULL DEFAULT current_timestamp,
+              name VARCHAR(255) NOT NULL
+            )`;
+            yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+              (1, 'create_tables'),
+              (2, 'jira_copy'),
+              (3, 'chat_sessions'),
+              (4, 'routines'),
+              (5, 'rewrite_legacy_tasks'),
+              (6, 'roles'),
+              (7, 'model_catalog'),
+              (8, 'id_counters')`;
+            yield* sql`CREATE TABLE projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE roles (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE bots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE tasks (id TEXT PRIMARY KEY, bot_id TEXT REFERENCES bots(id), chat_session_id TEXT REFERENCES chat_sessions(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE work_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL, updated_at INTEGER NOT NULL)`;
+            yield* sql`CREATE TABLE id_counters (prefix TEXT PRIMARY KEY, value INTEGER NOT NULL)`;
+            yield* sql`INSERT INTO projects ${sql.insert({
+              id: project.id,
+              data: JSON.stringify(project),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO bots ${sql.insert({
+              id: bot.id,
+              project_id: project.id,
+              data: JSON.stringify(bot),
+              created_at: 1,
+            })}`;
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-1",
+              bot_id: bot.id,
+              chat_session_id: null,
+              data: JSON.stringify({
+                id: "task-1",
+                owner: { _tag: "Bot", botId: bot.id },
+                state: {
+                  _tag: "Done",
+                  prompt: "pre-0009 run",
+                  output: "done",
+                  answerStart: 0,
+                  sessionId: "s-1",
+                },
+              }),
+              updated_at: 1,
+            })}`;
+          }),
+        );
+        return yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          const snapshot = yield* store.loadSnapshot();
+          const legacyTrace = yield* store.loadTaskTrace(decodeTaskId("task-1"));
+          const saved = ToolCallTrace.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            name: "Read",
+            input: { text: '{"file":"a.ts"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "ok", clipped: false } },
+          });
+          yield* store.saveToolCall(decodeTaskId("task-1"), 0, saved);
+          const afterSave = yield* store.loadTaskTrace(decodeTaskId("task-1"));
+          return { snapshot, legacyTrace, afterSave };
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+      }),
+    );
+
+    expect(result.snapshot.tasks).toHaveLength(1);
+    expect(result.legacyTrace).toEqual([]);
+    expect(result.afterSave).toHaveLength(1);
+    expect(result.afterSave[0]?.name).toBe("Read");
+  });
+
+  it("persists tool traces across restarts, interrupts unfinished tools on restart, and deletes traces with bots and chats", async () => {
+    const longInput = "i".repeat(MAX_TOOL_INPUT_CHARS + 50);
+    const longResult = "r".repeat(MAX_TOOL_RESULT_CHARS + 50);
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = decodeSessionId("sess-trace");
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            name: "Read",
+            input: longInput,
+          }),
+          ToolSucceeded.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            detail: longResult,
+          }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-2"),
+            name: "Bash",
+            input: { cmd: req.prompt },
+          }),
+          ToolFailed.make({
+            toolCallId: decodeToolCallId("tc-2"),
+            error: "exit 1",
+          }),
+          TextDelta.make({ text: "done" }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    const outcome = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const layer = () =>
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+            Layer.provide(fakeAdapter),
+          );
+
+        const { botRunId, chatRunId, chatId } = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          yield* orch.registerBot(bot);
+          const botRunId = yield* orch.delegateTask({
+            botId: bot.id,
+            prompt: decodeNonBlank("bot work"),
+          });
+          yield* orch.waitTask(botRunId);
+
+          const chat = yield* orch.createChatSession({
+            projectId: project.id,
+            title: decodeNonBlank("Trace chat"),
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+            mode: "default",
+          });
+          const chatRunId = yield* orch.sendToChatSession({
+            chatSessionId: chat.id,
+            prompt: decodeNonBlank("chat work"),
+          });
+          yield* orch.waitTask(chatRunId);
+          return { botRunId, chatRunId, chatId: chat.id };
+        }).pipe(Effect.provide(layer()));
+
+        // Simulate a server crash mid-tool-call by seeding a Running task + Running tool call.
+        const crashedRunId = decodeTaskId("task-99");
+        yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          yield* store.saveTask(
+            TaskRecord.make({
+              id: crashedRunId,
+              owner: { _tag: "Bot", botId: bot.id },
+              state: { _tag: "Running", prompt: "crashed" },
+            }),
+          );
+          yield* store.saveToolCall(
+            crashedRunId,
+            0,
+            ToolCallTrace.make({
+              toolCallId: decodeToolCallId("tc-crashed"),
+              name: "Bash",
+              input: { text: "sleep 999", clipped: false },
+              outcome: ToolCallRunning.make({}),
+            }),
+          );
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+
+        // Restart Orchestrator: trace survives, unfinished tool call is Interrupted.
+        const afterRestart = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          const botTrace = yield* orch.getTaskTrace(botRunId);
+          const crashedTrace = yield* orch.getTaskTrace(crashedRunId);
+          const crashedTask = yield* orch.getTask(crashedRunId);
+          yield* orch.deleteChatSession(chatId);
+          yield* orch.removeBot(bot.id);
+          return { botTrace, crashedTrace, crashedTask };
+        }).pipe(Effect.provide(layer()));
+
+        const remainingRows = yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ readonly cnt: number }>`
+              SELECT COUNT(*) AS cnt FROM task_tool_calls`;
+            return rows[0]?.cnt ?? -1;
+          }),
+        );
+
+        return { ...afterRestart, remainingRows, chatRunId };
+      }),
+    );
+
+    expect(outcome.botTrace).toEqual([
+      {
+        toolCallId: "tc-1",
+        name: "Read",
+        input: { text: longInput.slice(0, MAX_TOOL_INPUT_CHARS), clipped: true },
+        outcome: {
+          _tag: "Succeeded",
+          detail: { text: longResult.slice(0, MAX_TOOL_RESULT_CHARS), clipped: true },
+        },
+      },
+      {
+        toolCallId: "tc-2",
+        name: "Bash",
+        input: { text: JSON.stringify({ cmd: "bot work" }, null, 2), clipped: false },
+        outcome: { _tag: "Failed", error: { text: "exit 1", clipped: false } },
+      },
+    ]);
+    expect(outcome.crashedTrace).toEqual([
+      {
+        toolCallId: "tc-crashed",
+        name: "Bash",
+        input: { text: "sleep 999", clipped: false },
+        outcome: { _tag: "Interrupted" },
+      },
+    ]);
+    expect(outcome.crashedTask.toolCount).toBe(1);
+    expect(outcome.remainingRows).toBe(0);
+  });
+
+  it("decodes legacy untagged WaitingApproval + ChatSession rows and fails pending questions on restart", async () => {
+    const result = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const firstLayer = Orchestrator.layer.pipe(
+          Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+          Layer.provide(noopAdapter),
+        );
+
+        yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          yield* orch.registerBot(bot);
+        }).pipe(Effect.provide(firstLayer));
+
+        // Seed a legacy ChatSession row (no grants / planApproved), a legacy untagged WaitingApproval row,
+        // and a WaitingApproval row holding a Question request.
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO chat_sessions ${sql.insert({
+              id: "sess-legacy",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "sess-legacy",
+                projectId: project.id,
+                owner: { _tag: "OneOff", title: "Legacy chat" },
+                target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+                cwd: project.cwd,
+                mode: "default",
+                archived: false,
+                createdAt: 1,
+                updatedAt: 1,
+              }),
+              updated_at: 1,
+            })}`;
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-legacy-appr",
+              bot_id: bot.id,
+              chat_session_id: null,
+              data: JSON.stringify({
+                id: "task-legacy-appr",
+                owner: { _tag: "Bot", botId: bot.id },
+                state: {
+                  _tag: "WaitingApproval",
+                  prompt: "Legacy approval",
+                  approvals: [
+                    {
+                      id: "approval-legacy",
+                      taskId: "task-legacy-appr",
+                      owner: { _tag: "Bot", botId: bot.id },
+                      toolName: "Bash",
+                      input: { command: "ls" },
+                    },
+                  ],
+                },
+              }),
+              updated_at: 1,
+            })}`;
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          const qTaskId = decodeTaskId("task-q-wait");
+          yield* store.saveTask(
+            TaskRecord.make({
+              id: qTaskId,
+              owner: { _tag: "Bot", botId: bot.id },
+              state: {
+                _tag: "WaitingApproval",
+                prompt: "Ask user",
+                approvals: [
+                  PendingQuestionRequest.make({
+                    id: ApprovalId.make("approval-q"),
+                    taskId: qTaskId,
+                    owner: { _tag: "Bot", botId: bot.id },
+                    questions: [
+                      QuestionItem.make({
+                        id: decodeNonBlank("q1"),
+                        question: decodeNonBlank("Pick one?"),
+                        options: [QuestionOption.make({ label: decodeNonBlank("A") })],
+                        multiSelect: false,
+                        allowFreeText: false,
+                      }),
+                    ],
+                  }),
+                ],
+              },
+            }),
+          );
+          yield* store.saveChatSession(
+            ChatSession.make({
+              id: ChatSessionId.make("sess-with-grants"),
+              projectId: project.id,
+              owner: { _tag: "OneOff", title: "Granted" },
+              target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+              cwd: project.cwd,
+              mode: "default",
+              setup: "full",
+              grants: [ClaudeAcceptEditsGrant.make({})],
+              planApproved: true,
+              archived: false,
+              createdAt: 2,
+              updatedAt: 2,
+            }),
+          );
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+
+        // Direct store snapshot verifies legacy decoding before Orchestrator marks WaitingApproval failed
+        const rawSnapshot = yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          return yield* store.loadSnapshot();
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+
+        // Restarting Orchestrator marks both pending tasks as Failed
+        const restarted = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          return {
+            sessions: yield* orch.listChatSessions(),
+            legacyTask: yield* orch.getTask(decodeTaskId("task-legacy-appr")),
+            questionTask: yield* orch.getTask(decodeTaskId("task-q-wait")),
+          };
+        }).pipe(
+          Effect.provide(
+            Orchestrator.layer.pipe(
+              Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+              Layer.provide(noopAdapter),
+            ),
+          ),
+        );
+
+        return { rawSnapshot, restarted };
+      }),
+    );
+
+    const legacyRawTask = result.rawSnapshot.tasks.find((t) => t.id === "task-legacy-appr");
+    expect(legacyRawTask?.state._tag).toBe("WaitingApproval");
+    if (legacyRawTask?.state._tag === "WaitingApproval") {
+      expect(legacyRawTask.state.approvals[0]?._tag).toBe("Approval");
+    }
+
+    const legacySession = result.restarted.sessions.find((s) => s.id === "sess-legacy");
+    expect(legacySession?.grants).toEqual([]);
+    expect(legacySession?.planApproved).toBe(false);
+
+    const grantedSession = result.restarted.sessions.find((s) => s.id === "sess-with-grants");
+    expect(grantedSession?.grants).toEqual([ClaudeAcceptEditsGrant.make({})]);
+    expect(grantedSession?.planApproved).toBe(true);
+
+    expect(result.restarted.legacyTask.state._tag).toBe("Failed");
+    expect(result.restarted.questionTask.state._tag).toBe("Failed");
   });
 });

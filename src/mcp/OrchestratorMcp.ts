@@ -57,11 +57,17 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       WorkTaskBusy: (r) =>
         `Work task ${r.workTaskId} is still being worked on by run ${r.activeRunId}; wait for it to finish.`,
       ApprovalNotFound: (r) => `Approval not found: ${r.approvalId}`,
+      InvalidApprovalResponse: (r) => `Invalid response for ${r.approvalId}: ${r.message}`,
       ChatSessionNotFound: (r) => `Session not found: ${r.chatSessionId}`,
       ChatSessionBusy: (r) => `Session ${r.chatSessionId} is busy with run ${r.activeTaskId}.`,
       ChatSessionArchived: (r) => `Session ${r.chatSessionId} is archived.`,
       ChatSessionNotOneOff: (r) =>
         `Session ${r.chatSessionId} belongs to a bot; change or delete the bot instead.`,
+      ChatSessionNotForkable: (r) =>
+        r.reason === "worker_session"
+          ? `Session ${r.chatSessionId} is a worker session and cannot be forked.`
+          : `Session ${r.chatSessionId} has no harness session yet and cannot be forked.`,
+      ForkFailed: (r) => `Failed to fork session ${r.chatSessionId}: ${r.message}`,
       AutoTurnLimitReached: (r) =>
         `Bot ${r.botId} reached its automated turn limit (${r.limit}) without human input.`,
     }),

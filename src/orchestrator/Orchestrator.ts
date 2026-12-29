@@ -20,7 +20,16 @@ import {
   Stream,
   Struct,
 } from "effect";
-import { HarnessAdapter, type ApprovalHandler } from "../harness/HarnessAdapter.ts";
+import { HarnessAdapter, type UserRequestHandler } from "../harness/HarnessAdapter.ts";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
+import {
+  buildForkedChatSession,
+  buildForkRequest,
+  copyTaskForFork,
+  defaultForkTitle,
+  withTargetSessionId,
+  type ForkableSessionOwner,
+} from "./forking.ts";
 import { settingsOfRole } from "./roles.ts";
 import {
   ORCHESTRATOR_MCP_SERVER_NAME,
@@ -29,18 +38,24 @@ import {
 } from "../mcp/names.ts";
 import {
   ClaudeTarget,
+  DEFAULT_THINKING_LEVEL,
   GeminiTarget,
   OpenCodeTarget,
   NonBlankString,
-  type ApprovalDecision,
   type HarnessError,
   type HarnessEvent,
   type HarnessTarget,
   type McpServerSpec,
   type SessionId,
   type SessionSetup,
+  type ToolCallId,
   type TurnRequest,
 } from "../harness/schema.ts";
+import {
+  mergeSessionGrants,
+  type HarnessPrompt,
+  type UserResponse,
+} from "../harness/userRequests.ts";
 import {
   ApprovalId,
   ApprovalNotFound,
@@ -52,6 +67,7 @@ import {
   BotNotesChanged,
   BotSaved,
   MAX_BOT_NOTES,
+  MAX_TOOL_RESULT_CHARS,
   BotMessageDelivered,
   BotMessageQueued,
   BotNotFound,
@@ -61,11 +77,15 @@ import {
   ChatSessionBusy,
   ChatSessionId,
   ChatSessionNotFound,
+  ChatSessionNotForkable,
   ChatSessionNotOneOff,
   ChatSessionUpdated,
   BotConfig,
   DuplicateBot,
   DuplicateProject,
+  ForkFailed,
+  ForkChatSessionResult,
+  InvalidApprovalResponse,
   Role,
   RoleId,
   RoleInput,
@@ -76,8 +96,11 @@ import {
   LocalTaskSource,
   OneOffSessionOwner,
   OrchestratorError,
-  PendingApproval,
+  PendingApprovalRequest,
+  PendingPlanRequest,
+  PendingQuestionRequest,
   ProjectNotFound,
+  RateLimitObserved,
   TaskBotOwner,
   TaskCancelled,
   TaskDone,
@@ -93,6 +116,11 @@ import {
   TaskToolStarted,
   TaskUpdated,
   TaskWaitingApproval,
+  ToolCallFailed,
+  ToolCallInterrupted,
+  ToolCallRunning,
+  ToolCallSucceeded,
+  ToolCallTrace,
   SystemActor,
   WorkTask,
   WorkTaskBusy,
@@ -105,10 +133,15 @@ import {
   WorkTaskStatusChangedActivity,
   WorkTaskUpdated,
   BotActor,
+  clipText,
+  formatToolInput,
   type BotMessageDelivery,
   type BotSettings,
   type ChatSessionOwner,
   type CreateChatSessionInput,
+  type ForkChatSessionInput,
+  type PendingRequest,
+  type ToolCallFinishedOutcome,
   type WorkTaskActivity,
   type WorkTaskActor,
   type BotId,
@@ -154,6 +187,7 @@ const buildWorkTaskPrompt = (workTask: WorkTask, note: string | undefined): stri
       `Instructions:`,
       `- Your final reply is saved as the report on "${workTask.id}" and returned to whoever assigned it, so make it complete and self-contained. If you hand this task to another bot, its answer becomes the report instead; to replace that, write \`details\` with \`update_work_task\`.`,
       `- The task moves to "in_review" when you finish. Only if another status fits better ("done", or "blocked" with a note saying why), set it with \`update_work_task\` (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"). That tool never changes the project, so it is fine in plan (read-only) mode.`,
+      `- If you need an answer from the user or the delegating bot to proceed, set the task to "blocked" with \`update_work_task\` and end your reply with the question.`,
     ].join("\n"),
   );
   return sections.join("\n\n");
@@ -202,13 +236,14 @@ const applyWorkTaskUpdate = (
   });
 };
 
-/** Assigns `botId`, moves the task to `in_progress` and logs the `Dispatched` run, atomically. */
+/** Assigns `botId`, moves the task to `in_progress`, logs any note, and logs the `Dispatched` run, atomically. */
 const applyDispatch = (
   existing: WorkTask,
   botId: BotId,
   runId: TaskId,
   actor: WorkTaskActor,
   now: number,
+  note?: NonBlankString,
 ): WorkTask => {
   const dispatched = WorkTaskDispatchedActivity.make({ at: now, actor, botId, runId });
   const statusChange =
@@ -222,11 +257,14 @@ const applyDispatch = (
             to: "in_progress",
           }),
         ];
+  const noteEntry = Predicate.isNotUndefined(note)
+    ? [WorkTaskNoteActivity.make({ at: now, actor, text: note })]
+    : [];
   return WorkTask.make({
     ...existing,
     status: "in_progress",
     assignedBotId: botId,
-    activity: [...existing.activity, ...statusChange, dispatched],
+    activity: [...existing.activity, ...noteEntry, ...statusChange, dispatched],
     updatedAt: now,
   });
 };
@@ -288,34 +326,38 @@ const settleAfterRun = (
   )(outcome);
 };
 
-const withSessionId = (target: HarnessTarget, sessionId: SessionId): HarnessTarget =>
-  Match.type<HarnessTarget>().pipe(
-    Match.tagsExhaustive({
-      Claude: (t) => ClaudeTarget.make({ model: t.model, sessionId }),
-      Gemini: (t) => GeminiTarget.make({ model: t.model, sessionId }),
-      OpenCode: (t) => OpenCodeTarget.make({ model: t.model, sessionId }),
-    }),
-  )(target);
-
 const withoutSessionId = (target: HarnessTarget): HarnessTarget =>
   Match.type<HarnessTarget>().pipe(
     Match.tagsExhaustive({
-      Claude: (t) => ClaudeTarget.make({ model: t.model }),
-      Gemini: (t) => GeminiTarget.make({ model: t.model }),
-      OpenCode: (t) => OpenCodeTarget.make({ model: t.model }),
+      Claude: (t) => ClaudeTarget.make(Struct.omit(t, ["sessionId"])),
+      Gemini: (t) => GeminiTarget.make(Struct.omit(t, ["sessionId"])),
+      OpenCode: (t) => OpenCodeTarget.make(Struct.omit(t, ["sessionId"])),
     }),
   )(target);
 
 /**
- * A session moved to the `wanted` model: on the same harness it keeps its
+ * A session moved to the `wanted` model or thinking level: on the same harness it keeps its
  * conversation, on another it starts afresh. Unchanged, it's `current` itself.
  */
 const retarget = (current: HarnessTarget, wanted: HarnessTarget): HarnessTarget => {
-  if (current._tag === wanted._tag && current.model === wanted.model) return current;
+  const currentThinking = current.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+  const wantedThinking = wanted.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+  if (
+    current._tag === wanted._tag &&
+    current.model === wanted.model &&
+    currentThinking === wantedThinking
+  ) {
+    return current;
+  }
   return current._tag === wanted._tag && Predicate.isNotUndefined(current.sessionId)
-    ? withSessionId(wanted, current.sessionId)
+    ? withTargetSessionId(wanted, current.sessionId)
     : withoutSessionId(wanted);
 };
+
+/** Whether moving to `next` starts a new harness conversation, which drops grants and an approved plan. */
+const losesHarnessSession = (current: HarnessTarget, next: HarnessTarget): boolean =>
+  current._tag !== next._tag ||
+  (Predicate.isUndefined(next.sessionId) && Predicate.isNotUndefined(current.sessionId));
 
 const botIdOfOwner = (owner: ChatSessionOwner): BotId | undefined =>
   Match.type<ChatSessionOwner>().pipe(
@@ -337,12 +379,18 @@ const orchestratorMcpServer = (url: NonBlankString, runId: TaskId): McpServerSpe
 const setupFor = (owner: ChatSessionOwner, settings: BotSettings): SessionSetup =>
   owner._tag === "WorkTask" ? settings.workerSetup : "full";
 
+/** Plan approval can leave plan mode only for one-off chats and bots with their own settings. */
+const canSessionApprovePlan = (session: ChatSession, bot: BotConfig | undefined): boolean =>
+  session.owner._tag === "OneOff" || (Predicate.isNotUndefined(bot) && bot.role._tag === "Own");
+
 const buildTurnRequest = (
   session: ChatSession,
   prompt: NonBlankString,
   mcpServers: ReadonlyArray<McpServerSpec>,
-): TurnRequest =>
-  Predicate.isNotUndefined(session.systemPrompt)
+  allowPlanApproval: boolean,
+): TurnRequest => {
+  const grants = session.mode === "plan" ? [] : session.grants;
+  return Predicate.isNotUndefined(session.systemPrompt)
     ? {
         target: session.target,
         prompt,
@@ -350,6 +398,8 @@ const buildTurnRequest = (
         mode: session.mode,
         setup: session.setup,
         mcpServers,
+        grants,
+        allowPlanApproval,
         systemPrompt: session.systemPrompt,
       }
     : {
@@ -359,7 +409,10 @@ const buildTurnRequest = (
         mode: session.mode,
         setup: session.setup,
         mcpServers,
+        grants,
+        allowPlanApproval,
       };
+};
 
 /**
  * Base URL of the orchestrator's own MCP endpoint, attached to every run so
@@ -508,14 +561,14 @@ const makeRunningState = (prompt: NonBlankString, session: Option.Option<Session
 
 const makeWaitingOrRunningState = (
   prompt: NonBlankString,
-  pendingApprovals: ReadonlyArray<PendingApproval>,
+  pendingRequests: ReadonlyArray<PendingRequest>,
   session: Option.Option<SessionId>,
 ): TaskState => {
-  const [first, ...rest] = pendingApprovals;
+  const [first, ...rest] = pendingRequests;
   if (Predicate.isUndefined(first)) {
     return makeRunningState(prompt, session);
   }
-  const approvals: [PendingApproval, ...Array<PendingApproval>] = [first, ...rest];
+  const approvals: [PendingRequest, ...Array<PendingRequest>] = [first, ...rest];
   return Option.isSome(session)
     ? TaskWaitingApproval.make({ prompt, approvals, sessionId: session.value })
     : TaskWaitingApproval.make({ prompt, approvals });
@@ -604,6 +657,9 @@ export class Orchestrator extends Context.Service<
     readonly createChatSession: (
       input: CreateChatSessionInput,
     ) => Effect.Effect<ChatSession, OrchestratorError>;
+    readonly forkChatSession: (
+      input: ForkChatSessionInput,
+    ) => Effect.Effect<ForkChatSessionResult, OrchestratorError>;
     readonly sendToChatSession: (
       input: SendToChatSessionInput,
     ) => Effect.Effect<TaskId, OrchestratorError>;
@@ -662,12 +718,15 @@ export class Orchestrator extends Context.Service<
       input: SendBotMessageInput,
     ) => Effect.Effect<BotMessageDelivery, OrchestratorError>;
     readonly getTask: (taskId: TaskId) => Effect.Effect<TaskRecord, OrchestratorError>;
+    readonly getTaskTrace: (
+      taskId: TaskId,
+    ) => Effect.Effect<ReadonlyArray<ToolCallTrace>, OrchestratorError>;
     readonly listTasks: () => Effect.Effect<ReadonlyArray<TaskRecord>>;
     readonly waitTask: (taskId: TaskId) => Effect.Effect<TaskRecord, OrchestratorError>;
     readonly cancelTask: (taskId: TaskId) => Effect.Effect<void, OrchestratorError>;
     readonly resolveApproval: (
       approvalId: ApprovalId,
-      decision: ApprovalDecision,
+      response: UserResponse,
     ) => Effect.Effect<void, OrchestratorError>;
     readonly events: Stream.Stream<OrchestratorEvent>;
   }
@@ -677,8 +736,10 @@ export class Orchestrator extends Context.Service<
       Orchestrator,
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
+        const harnessInfo = yield* Effect.serviceOption(HarnessInfo);
         const store = yield* OrchestratorStore;
         const snapshot = yield* store.loadSnapshot();
+        yield* store.interruptAllRunningToolCalls();
 
         const initialSessions = new Map<ChatSessionId, ChatSession>(
           snapshot.chatSessions.map((s) => [s.id, s]),
@@ -689,6 +750,7 @@ export class Orchestrator extends Context.Service<
         const interruptedRunIds: Array<TaskId> = [];
         for (const task of snapshot.tasks) {
           if (task.state._tag === "Running" || task.state._tag === "WaitingApproval") {
+            const toolCount = yield* store.countTaskTrace(task.id);
             const interrupted = TaskRecord.make({
               id: task.id,
               owner: task.owner,
@@ -698,6 +760,7 @@ export class Orchestrator extends Context.Service<
                 "",
                 Option.fromUndefinedOr(task.state.sessionId),
               ),
+              toolCount,
             });
             yield* store.saveTask(interrupted);
             initialTasks.set(task.id, interrupted);
@@ -744,9 +807,14 @@ export class Orchestrator extends Context.Service<
          * Busy flags drop early in finalize, so deletes wait for this instead.
          */
         const settledRunsRef = yield* Ref.make<ReadonlySet<TaskId>>(new Set(initialTasks.keys()));
-        const approvalsRef = yield* Ref.make<
-          ReadonlyMap<ApprovalId, Deferred.Deferred<ApprovalDecision>>
-        >(new Map());
+        interface ActivePendingRequest {
+          readonly request: PendingRequest;
+          readonly chatSessionId: ChatSessionId;
+          readonly deferred: Deferred.Deferred<UserResponse>;
+        }
+        const approvalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, ActivePendingRequest>>(
+          new Map(),
+        );
         const completionsRef = yield* Ref.make<ReadonlyMap<TaskId, Deferred.Deferred<TaskRecord>>>(
           new Map(),
         );
@@ -809,6 +877,12 @@ export class Orchestrator extends Context.Service<
         ): Effect.fn.Return<Option.Option<TaskRecord>> {
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
+              const current = (yield* Ref.get(tasksRef)).get(taskId);
+              if (Predicate.isNotUndefined(current) && isTerminalTaskState(current.state)) {
+                return Option.none<TaskRecord>();
+              }
+              const terminal = isTerminalTaskState(nextState);
+              const traceCount = terminal ? yield* store.countTaskTrace(taskId) : undefined;
               const updated = yield* Ref.modify(tasksRef, (m) => {
                 const existing = m.get(taskId);
                 if (Predicate.isNotUndefined(existing) && isTerminalTaskState(existing.state)) {
@@ -818,20 +892,40 @@ export class Orchestrator extends Context.Service<
                 if (Predicate.isUndefined(resolvedOwner)) {
                   return [Option.none<TaskRecord>(), m] as const;
                 }
-                const record = TaskRecord.make({
-                  id: taskId,
-                  owner: resolvedOwner,
-                  state: nextState,
-                });
+                const record = Predicate.isNotUndefined(traceCount)
+                  ? TaskRecord.make({
+                      id: taskId,
+                      owner: resolvedOwner,
+                      state: nextState,
+                      toolCount: traceCount,
+                    })
+                  : TaskRecord.make({
+                      id: taskId,
+                      owner: resolvedOwner,
+                      state: nextState,
+                    });
                 const next = new Map(m);
                 next.set(taskId, record);
                 return [Option.some(record), next] as const;
               });
 
               if (Option.isSome(updated)) {
+                if (terminal) {
+                  const interruptedIds = yield* store.interruptRunningToolCalls(taskId);
+                  for (const toolCallId of interruptedIds) {
+                    yield* PubSub.publish(
+                      pubsub,
+                      TaskToolFinished.make({
+                        taskId,
+                        toolCallId,
+                        outcome: ToolCallInterrupted.make({}),
+                      }),
+                    );
+                  }
+                }
                 yield* store.saveTask(updated.value);
                 yield* PubSub.publish(pubsub, TaskUpdated.make({ task: updated.value }));
-                if (isTerminalTaskState(nextState)) {
+                if (terminal) {
                   yield* settleWorkTasksForRun(taskId);
                 }
               }
@@ -963,6 +1057,63 @@ export class Orchestrator extends Context.Service<
 
         /** Serializes session resolution, run start, reset, and archive to prevent TOCTOU races. */
         const sessionLock = yield* Semaphore.make(1);
+        /**
+         * Sessions currently executing external harness `forkSession` I/O.
+         * Operations touching the same session wait outside `sessionLock` so
+         * unrelated sessions and bots are never blocked by a fork.
+         */
+        const forkingSessionsRef = yield* Ref.make<
+          ReadonlyMap<ChatSessionId, Deferred.Deferred<void>>
+        >(new Map());
+
+        const botSessionIdsOf = (botId: BotId) =>
+          Ref.get(chatSessionsRef).pipe(
+            Effect.map((m) =>
+              Array.from(m.values())
+                .filter((s) => botIdOfOwner(s.owner) === botId)
+                .map((s) => s.id),
+            ),
+          );
+
+        const waitForForksOf = (botId: BotId): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const forking = yield* Ref.get(forkingSessionsRef);
+            for (const id of yield* botSessionIdsOf(botId)) {
+              const fork = forking.get(id);
+              if (Predicate.isNotUndefined(fork)) yield* Deferred.await(fork);
+            }
+          });
+
+        const withSessionLockAfterFork = <A, E, R>(
+          sessionIds: () => Effect.Effect<ReadonlyArray<ChatSessionId>>,
+          body: Effect.Effect<A, E, R>,
+        ): Effect.Effect<A, E, R> =>
+          Effect.gen(function* () {
+            while (true) {
+              const ids = yield* sessionIds();
+              const forking = yield* Ref.get(forkingSessionsRef);
+              const blocker = ids.map((id) => forking.get(id)).find(Predicate.isNotUndefined);
+              if (Predicate.isNotUndefined(blocker)) {
+                yield* Deferred.await(blocker);
+                continue;
+              }
+              const attempt = yield* sessionLock.withPermits(1)(
+                Effect.gen(function* () {
+                  const currentIds = yield* sessionIds();
+                  const currentForking = yield* Ref.get(forkingSessionsRef);
+                  const slipped = currentIds
+                    .map((id) => currentForking.get(id))
+                    .find(Predicate.isNotUndefined);
+                  if (Predicate.isNotUndefined(slipped)) {
+                    return { _tag: "Retry" as const, blocker: slipped };
+                  }
+                  return { _tag: "Done" as const, value: yield* body };
+                }),
+              );
+              if (attempt._tag === "Done") return attempt.value;
+              yield* Deferred.await(attempt.blocker);
+            }
+          });
 
         const allocateChatSession = Effect.fnUntraced(function* (params: {
           readonly projectId: ProjectId;
@@ -986,6 +1137,8 @@ export class Orchestrator extends Context.Service<
                 mode: params.mode,
                 setup: params.setup,
                 systemPrompt: params.systemPrompt,
+                grants: [],
+                planApproved: false,
                 archived: false,
                 createdAt: now,
                 updatedAt: now,
@@ -998,6 +1151,8 @@ export class Orchestrator extends Context.Service<
                 cwd: params.cwd,
                 mode: params.mode,
                 setup: params.setup,
+                grants: [],
+                planApproved: false,
                 archived: false,
                 createdAt: now,
                 updatedAt: now,
@@ -1032,59 +1187,287 @@ export class Orchestrator extends Context.Service<
           });
         });
 
+        /**
+         * A finished run keeps its session busy until its harness process has closed, which takes a
+         * few seconds when the process ignores SIGTERM. Runs still working are not waited for.
+         */
+        const waitForClosingRun = Effect.fnUntraced(function* (chatSessionId: ChatSessionId) {
+          const taskId = (yield* Ref.get(activeSessionTasksRef)).get(chatSessionId);
+          if (Predicate.isUndefined(taskId)) return;
+          const task = (yield* Ref.get(tasksRef)).get(taskId);
+          const completion = (yield* Ref.get(completionsRef)).get(taskId);
+          if (
+            Predicate.isNotUndefined(task) &&
+            isTerminalTaskState(task.state) &&
+            Predicate.isNotUndefined(completion)
+          ) {
+            yield* Deferred.await(completion);
+          }
+        });
+
+        const forkChatSession = Effect.fn("Orchestrator.forkChatSession")(function* (
+          input: ForkChatSessionInput,
+        ): Effect.fn.Return<ForkChatSessionResult, OrchestratorError> {
+          const sourceId = input.chatSessionId;
+          yield* waitForClosingRun(sourceId);
+          const forkDone = yield* Deferred.make<void>();
+          // Phase 1: validate, sync bot settings, snapshot turns/traces, and mark
+          // the source session as forking — releasing `sessionLock` before harness I/O.
+          const prepare = withSessionLockAfterFork(
+            () => Effect.succeed([input.chatSessionId]),
+            Effect.gen(function* () {
+              const rawSource = yield* getChatSession(input.chatSessionId);
+              if (rawSource.archived) {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionArchived({ chatSessionId: rawSource.id }),
+                });
+              }
+              if (rawSource.owner._tag === "WorkTask") {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionNotForkable({
+                    chatSessionId: rawSource.id,
+                    reason: "worker_session",
+                  }),
+                });
+              }
+
+              const sourceOwner: ForkableSessionOwner = rawSource.owner;
+              let sourceName: NonBlankString;
+              if (sourceOwner._tag === "Bot") {
+                const bot = yield* getBot(sourceOwner.botId);
+                const activeBotTaskId = (yield* Ref.get(activeBotTasksRef)).get(bot.id);
+                if (Predicate.isNotUndefined(activeBotTaskId)) {
+                  return yield* new OrchestratorError({
+                    reason: new BotBusy({ botId: bot.id, activeTaskId: activeBotTaskId }),
+                  });
+                }
+                sourceName = bot.name;
+              } else {
+                sourceName = sourceOwner.title;
+              }
+
+              yield* failIfSessionBusy(rawSource.id);
+              const activeTask = Array.from((yield* Ref.get(tasksRef)).values()).find(
+                (t) => t.owner.chatSessionId === rawSource.id && !isTerminalTaskState(t.state),
+              );
+              if (Predicate.isNotUndefined(activeTask)) {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionBusy({
+                    chatSessionId: rawSource.id,
+                    activeTaskId: activeTask.id,
+                  }),
+                });
+              }
+
+              // Apply any pending bot/role edits (and detect cross-harness changes) before forking.
+              const source = yield* followBotRole(rawSource);
+              const sourceSessionId = source.target.sessionId;
+              if (Predicate.isUndefined(sourceSessionId)) {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionNotForkable({
+                    chatSessionId: source.id,
+                    reason: "no_harness_session",
+                  }),
+                });
+              }
+
+              const forkSessionFn = adapter.forkSession;
+              if (Predicate.isUndefined(forkSessionFn)) {
+                return yield* new OrchestratorError({
+                  reason: new ForkFailed({
+                    chatSessionId: source.id,
+                    message: "Harness adapter does not support forking",
+                  }),
+                });
+              }
+
+              const title = input.title ?? defaultForkTitle(sourceName);
+              const forkRequest = buildForkRequest({
+                target: source.target,
+                sessionId: sourceSessionId,
+                cwd: source.cwd,
+                title,
+                systemPrompt: source.systemPrompt,
+              });
+
+              const sourceTasks = Array.from((yield* Ref.get(tasksRef)).values()).filter(
+                (t) => t.owner.chatSessionId === source.id,
+              );
+              const sourceSnapshots = yield* Effect.forEach(sourceTasks, (sourceTask) =>
+                store
+                  .loadTaskTrace(sourceTask.id)
+                  .pipe(Effect.map((traces) => ({ sourceTask, traces }))),
+              );
+
+              yield* mapSet(forkingSessionsRef, source.id, forkDone);
+              return {
+                source,
+                sourceOwner,
+                sourceName,
+                title,
+                forkSessionFn,
+                forkRequest,
+                sourceSnapshots,
+              };
+            }),
+          );
+
+          // Phase 2: run native harness fork outside `sessionLock`, then commit under lock.
+          return yield* Effect.gen(function* () {
+            const prepared = yield* prepare;
+            const forkedSessionId = yield* prepared.forkSessionFn(prepared.forkRequest).pipe(
+              Effect.mapError(
+                (err) =>
+                  new OrchestratorError({
+                    reason: new ForkFailed({
+                      chatSessionId: prepared.source.id,
+                      message: err.reason.message,
+                    }),
+                  }),
+              ),
+            );
+
+            return yield* sessionLock.withPermits(1)(
+              Effect.uninterruptible(
+                Effect.gen(function* () {
+                  const seq = yield* nextChatSessionCounter;
+                  const forkId = ChatSessionId.make(`sess-${seq}`);
+                  const now = yield* Clock.currentTimeMillis;
+                  const forkedSession = buildForkedChatSession({
+                    id: forkId,
+                    source: prepared.source,
+                    sourceOwner: prepared.sourceOwner,
+                    sourceName: prepared.sourceName,
+                    title: prepared.title,
+                    forkedSessionId,
+                    now,
+                  });
+                  const copiedEntries = prepared.sourceSnapshots.map(
+                    ({ sourceTask, traces }, index) => ({
+                      task: copyTaskForFork({
+                        forkSessionId: forkId,
+                        index,
+                        sourceTask,
+                        sourceSessionId: prepared.source.id,
+                        sourceName: prepared.sourceName,
+                        toolCount: traces.length,
+                      }),
+                      traces,
+                    }),
+                  );
+                  const copiedTasks = copiedEntries.map((entry) => entry.task);
+
+                  yield* store.saveForkedChatSession(forkedSession, copiedEntries);
+                  yield* mapSet(chatSessionsRef, forkId, forkedSession);
+                  for (const task of copiedTasks) {
+                    yield* mapSet(tasksRef, task.id, task);
+                  }
+                  yield* Ref.update(settledRunsRef, (settled) => {
+                    const next = new Set(settled);
+                    for (const task of copiedTasks) next.add(task.id);
+                    return next;
+                  });
+                  yield* PubSub.publish(
+                    pubsub,
+                    ChatSessionUpdated.make({ session: forkedSession }),
+                  );
+                  for (const task of copiedTasks) {
+                    yield* PubSub.publish(pubsub, TaskUpdated.make({ task }));
+                  }
+                  return ForkChatSessionResult.make({
+                    session: forkedSession,
+                    copiedTasks,
+                  });
+                }),
+              ),
+            );
+          }).pipe(
+            // Covers both phases, so a fork stopped at any point never leaves its source locked.
+            Effect.ensuring(
+              Ref.update(forkingSessionsRef, (forking) =>
+                forking.get(sourceId) === forkDone
+                  ? new Map(Array.from(forking).filter(([id]) => id !== sourceId))
+                  : forking,
+              ).pipe(
+                Effect.andThen(Deferred.succeed(forkDone, undefined)),
+                Effect.andThen(Ref.get(chatSessionsRef)),
+                Effect.flatMap((sessions) => {
+                  const source = sessions.get(sourceId);
+                  const botId = Predicate.isNotUndefined(source)
+                    ? botIdOfOwner(source.owner)
+                    : undefined;
+                  return Predicate.isNotUndefined(botId)
+                    ? scheduleDrainBotInbox(botId)
+                    : Effect.void;
+                }),
+              ),
+            ),
+          );
+        });
+
         const archiveChatSession = Effect.fn("Orchestrator.archiveChatSession")(function* (
           id: ChatSessionId,
         ) {
-          const existing = yield* getChatSession(id);
-          const activeTaskId = (yield* Ref.get(activeSessionTasksRef)).get(id);
-          if (Predicate.isNotUndefined(activeTaskId)) {
-            return yield* new OrchestratorError({
-              reason: new ChatSessionBusy({ chatSessionId: id, activeTaskId }),
-            });
-          }
-          if (existing.archived) return existing;
-          const updated = ChatSession.make({
-            ...existing,
-            archived: true,
-            updatedAt: yield* Clock.currentTimeMillis,
-          });
-          return yield* Effect.uninterruptible(
+          return yield* withSessionLockAfterFork(
+            () => Effect.succeed([id]),
             Effect.gen(function* () {
-              yield* commitChatSession(updated);
-              yield* mapSet(chatSessionsRef, id, updated);
-              return updated;
-            }),
-          );
-        }, sessionLock.withPermits(1));
-
-        const resetBotSession = Effect.fn("Orchestrator.resetBotSession")(function* (botId: BotId) {
-          yield* getBot(botId);
-          const activeBotTaskId = (yield* Ref.get(activeBotTasksRef)).get(botId);
-          if (Predicate.isNotUndefined(activeBotTaskId)) {
-            return yield* new OrchestratorError({
-              reason: new BotBusy({ botId, activeTaskId: activeBotTaskId }),
-            });
-          }
-          const sessions = Array.from((yield* Ref.get(chatSessionsRef)).values()).filter(
-            (s) =>
-              !s.archived &&
-              (s.owner._tag === "Bot" || s.owner._tag === "WorkTask") &&
-              s.owner.botId === botId,
-          );
-          const now = yield* Clock.currentTimeMillis;
-          yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              yield* mapDelete(botInboxRef, botId);
-              yield* Effect.forEach(sessions, (s) =>
+              const existing = yield* getChatSession(id);
+              const activeTaskId = (yield* Ref.get(activeSessionTasksRef)).get(id);
+              if (Predicate.isNotUndefined(activeTaskId)) {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionBusy({ chatSessionId: id, activeTaskId }),
+                });
+              }
+              if (existing.archived) return existing;
+              const updated = ChatSession.make({
+                ...existing,
+                archived: true,
+                updatedAt: yield* Clock.currentTimeMillis,
+              });
+              return yield* Effect.uninterruptible(
                 Effect.gen(function* () {
-                  const updated = ChatSession.make({ ...s, archived: true, updatedAt: now });
                   yield* commitChatSession(updated);
-                  yield* mapSet(chatSessionsRef, s.id, updated);
+                  yield* mapSet(chatSessionsRef, id, updated);
+                  return updated;
                 }),
               );
             }),
           );
-        }, sessionLock.withPermits(1));
+        });
+
+        const resetBotSession = Effect.fn("Orchestrator.resetBotSession")(function* (botId: BotId) {
+          return yield* withSessionLockAfterFork(
+            () => botSessionIdsOf(botId),
+            Effect.gen(function* () {
+              yield* getBot(botId);
+              const activeBotTaskId = (yield* Ref.get(activeBotTasksRef)).get(botId);
+              if (Predicate.isNotUndefined(activeBotTaskId)) {
+                return yield* new OrchestratorError({
+                  reason: new BotBusy({ botId, activeTaskId: activeBotTaskId }),
+                });
+              }
+              const sessions = Array.from((yield* Ref.get(chatSessionsRef)).values()).filter(
+                (s) =>
+                  !s.archived &&
+                  (s.owner._tag === "Bot" || s.owner._tag === "WorkTask") &&
+                  s.owner.botId === botId,
+              );
+              const now = yield* Clock.currentTimeMillis;
+              yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  yield* mapDelete(botInboxRef, botId);
+                  yield* Effect.forEach(sessions, (s) =>
+                    Effect.gen(function* () {
+                      const updated = ChatSession.make({ ...s, archived: true, updatedAt: now });
+                      yield* commitChatSession(updated);
+                      yield* mapSet(chatSessionsRef, s.id, updated);
+                    }),
+                  );
+                }),
+              );
+            }),
+          );
+        });
 
         /** Saves `f(session)`, from its latest copy; nothing if the session is gone. */
         const modifyChatSession = Effect.fnUntraced(function* (
@@ -1137,12 +1520,24 @@ export class Orchestrator extends Context.Service<
           settings: BotSettings,
         ) {
           const target = retarget(session.target, bot.target);
+          const startsOver = losesHarnessSession(session.target, target);
+          // Taking the bot out of plan mode ends the approval, so going back to plan mode works.
+          const planApproved = !startsOver && settings.mode === "plan" && session.planApproved;
+          const grants = startsOver ? [] : session.grants;
+          // Shared read-only roles never leave plan mode; a bot with its own settings keeps
+          // an approved plan's `default` mode for this conversation only.
+          const effectiveMode =
+            bot.role._tag === "Own" && planApproved && settings.mode === "plan"
+              ? ("default" as const)
+              : settings.mode;
           const setup = setupFor(session.owner, settings);
           if (
-            session.mode === settings.mode &&
+            session.mode === effectiveMode &&
             session.setup === setup &&
             session.systemPrompt === settings.systemPrompt &&
-            target === session.target
+            target === session.target &&
+            session.planApproved === planApproved &&
+            session.grants === grants
           ) {
             return session;
           }
@@ -1156,9 +1551,11 @@ export class Orchestrator extends Context.Service<
                 ? ["systemPrompt", "notesSeen"]
                 : ["systemPrompt"],
             ),
-            mode: settings.mode,
+            mode: effectiveMode,
             setup,
             target,
+            grants,
+            planApproved,
             updatedAt: yield* Clock.currentTimeMillis,
           };
           const updated = Predicate.isUndefined(settings.systemPrompt)
@@ -1286,29 +1683,56 @@ export class Orchestrator extends Context.Service<
           return workTask;
         });
 
+        /** Serializes work-task dispatches and user status checks so busy checks cannot interleave. */
+        const dispatchLock = yield* Semaphore.make(1);
+
+        const activeRunOfWorkTask = Effect.fnUntraced(function* (workTask: WorkTask) {
+          const active = latestDispatch(workTask);
+          if (Option.isNone(active)) return Option.none<typeof WorkTaskDispatchedActivity.Type>();
+          const run = (yield* Ref.get(tasksRef)).get(active.value.runId);
+          return Predicate.isNotUndefined(run) && !isTerminalTaskState(run.state)
+            ? active
+            : Option.none<typeof WorkTaskDispatchedActivity.Type>();
+        });
+
         const updateWorkTask = Effect.fn("Orchestrator.updateWorkTask")(function* (
           input: UpdateWorkTaskInput,
           actor: WorkTaskActor,
         ) {
-          const now = yield* Clock.currentTimeMillis;
-          const updated = yield* modifyWorkTask(input.id, (existing) =>
-            Option.some(applyWorkTaskUpdate(existing, input, actor, now)),
-          );
-          if (Option.isNone(updated)) {
-            return yield* new OrchestratorError({
-              reason: new WorkTaskNotFound({ workTaskId: input.id }),
-            });
-          }
-          if (actor._tag === "Bot" && Predicate.isNotUndefined(input.details)) {
-            const runId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
-            const current = latestDispatch(updated.value);
-            // Only its own task: a report on another one doesn't replace this run's answer.
-            if (Option.isSome(current) && current.value.runId === runId) {
-              yield* Ref.update(reportedRunsRef, (runs) => new Set(runs).add(current.value.runId));
+          const apply = Effect.gen(function* () {
+            const current = yield* getWorkTask(input.id);
+            if (actor._tag === "User" && Predicate.isNotUndefined(input.status)) {
+              const active = yield* activeRunOfWorkTask(current);
+              if (Option.isSome(active)) {
+                return yield* new OrchestratorError({
+                  reason: new WorkTaskBusy({
+                    workTaskId: current.id,
+                    activeRunId: active.value.runId,
+                  }),
+                });
+              }
             }
-          }
-          yield* commitWorkTask(updated.value);
-          return updated.value;
+            const now = yield* Clock.currentTimeMillis;
+            const updated = yield* modifyWorkTask(input.id, (existing) =>
+              Option.some(applyWorkTaskUpdate(existing, input, actor, now)),
+            );
+            if (Option.isNone(updated)) {
+              return yield* new OrchestratorError({
+                reason: new WorkTaskNotFound({ workTaskId: input.id }),
+              });
+            }
+            if (actor._tag === "Bot" && Predicate.isNotUndefined(input.details)) {
+              const runId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
+              const latest = latestDispatch(updated.value);
+              // Only its own task: a report on another one doesn't replace this run's answer.
+              if (Option.isSome(latest) && latest.value.runId === runId) {
+                yield* Ref.update(reportedRunsRef, (runs) => new Set(runs).add(latest.value.runId));
+              }
+            }
+            yield* commitWorkTask(updated.value);
+            return updated.value;
+          });
+          return actor._tag === "User" ? yield* dispatchLock.withPermits(1)(apply) : yield* apply;
         });
 
         const getWorkTask = Effect.fn("Orchestrator.getWorkTask")(function* (id: WorkTaskId) {
@@ -1385,67 +1809,77 @@ export class Orchestrator extends Context.Service<
         });
 
         const removeBot = Effect.fn("Orchestrator.removeBot")(function* (botId: BotId) {
-          const bot = yield* getBot(botId);
-          const sessionIds = new Set(
-            Array.from((yield* Ref.get(chatSessionsRef)).values())
-              .filter((s) => botIdOfOwner(s.owner) === botId)
-              .map((s) => s.id),
-          );
-          const ranHere = (t: TaskRecord) =>
-            (t.owner._tag === "Bot" && t.owner.botId === botId) ||
-            (Predicate.isNotUndefined(t.owner.chatSessionId) &&
-              sessionIds.has(t.owner.chatSessionId));
-          const unsettled = yield* unsettledRun(ranHere);
-          if (Option.isSome(unsettled)) {
-            return yield* new OrchestratorError({
-              reason: new BotBusy({ botId, activeTaskId: unsettled.value }),
-            });
-          }
-          const now = yield* Clock.currentTimeMillis;
-          const system = SystemActor.make({});
-          const note = yield* decodeNonBlank(
-            `${bot.name} was deleted, so the task has no bot now.`,
-          ).pipe(Effect.orDie);
-          const release = (w: WorkTask): Option.Option<WorkTask> =>
-            w.assignedBotId !== botId
-              ? Option.none()
-              : Option.some(
-                  WorkTask.make(
-                    Struct.omit(
-                      w.status === "in_progress"
-                        ? applyWorkTaskUpdate(w, { id: w.id, status: "todo", note }, system, now)
-                        : applyWorkTaskUpdate(w, { id: w.id, note }, system, now),
-                      ["assignedBotId"],
-                    ),
-                  ),
-                );
-          yield* Effect.uninterruptible(
+          return yield* withSessionLockAfterFork(
+            () => botSessionIdsOf(botId),
             Effect.gen(function* () {
-              yield* store.deleteBot(botId, Array.from(sessionIds));
-              yield* mapDelete(botsRef, botId);
-              yield* mapDelete(botInboxRef, botId);
-              // Runs it handed out no longer report back to it.
-              yield* dropCallbacksTo(botId);
-              yield* Ref.update(
-                chatSessionsRef,
-                (m) => new Map(Array.from(m).filter(([id]) => !sessionIds.has(id))),
+              const bot = yield* getBot(botId);
+              const sessionIds = new Set(
+                Array.from((yield* Ref.get(chatSessionsRef)).values())
+                  .filter((s) => botIdOfOwner(s.owner) === botId)
+                  .map((s) => s.id),
               );
-              yield* Ref.update(
-                tasksRef,
-                (m) => new Map(Array.from(m).filter(([, t]) => !ranHere(t))),
-              );
-              // Each from its latest copy, so edits landing meanwhile aren't lost.
-              const workTaskIds = Array.from((yield* Ref.get(workTasksRef)).keys());
-              yield* Effect.forEach(workTaskIds, (id) =>
-                modifyWorkTask(id, release).pipe(
-                  Effect.flatMap(
-                    Option.match({ onNone: () => Effect.void, onSome: commitWorkTask }),
-                  ),
-                ),
+              const ranHere = (t: TaskRecord) =>
+                (t.owner._tag === "Bot" && t.owner.botId === botId) ||
+                (Predicate.isNotUndefined(t.owner.chatSessionId) &&
+                  sessionIds.has(t.owner.chatSessionId));
+              const unsettled = yield* unsettledRun(ranHere);
+              if (Option.isSome(unsettled)) {
+                return yield* new OrchestratorError({
+                  reason: new BotBusy({ botId, activeTaskId: unsettled.value }),
+                });
+              }
+              const now = yield* Clock.currentTimeMillis;
+              const system = SystemActor.make({});
+              const note = yield* decodeNonBlank(
+                `${bot.name} was deleted, so the task has no bot now.`,
+              ).pipe(Effect.orDie);
+              const release = (w: WorkTask): Option.Option<WorkTask> =>
+                w.assignedBotId !== botId
+                  ? Option.none()
+                  : Option.some(
+                      WorkTask.make(
+                        Struct.omit(
+                          w.status === "in_progress"
+                            ? applyWorkTaskUpdate(
+                                w,
+                                { id: w.id, status: "todo", note },
+                                system,
+                                now,
+                              )
+                            : applyWorkTaskUpdate(w, { id: w.id, note }, system, now),
+                          ["assignedBotId"],
+                        ),
+                      ),
+                    );
+              yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  yield* store.deleteBot(botId, Array.from(sessionIds));
+                  yield* mapDelete(botsRef, botId);
+                  yield* mapDelete(botInboxRef, botId);
+                  // Runs it handed out no longer report back to it.
+                  yield* dropCallbacksTo(botId);
+                  yield* Ref.update(
+                    chatSessionsRef,
+                    (m) => new Map(Array.from(m).filter(([id]) => !sessionIds.has(id))),
+                  );
+                  yield* Ref.update(
+                    tasksRef,
+                    (m) => new Map(Array.from(m).filter(([, t]) => !ranHere(t))),
+                  );
+                  // Each from its latest copy, so edits landing meanwhile aren't lost.
+                  const workTaskIds = Array.from((yield* Ref.get(workTasksRef)).keys());
+                  yield* Effect.forEach(workTaskIds, (id) =>
+                    modifyWorkTask(id, release).pipe(
+                      Effect.flatMap(
+                        Option.match({ onNone: () => Effect.void, onSome: commitWorkTask }),
+                      ),
+                    ),
+                  );
+                }),
               );
             }),
           );
-        }, sessionLock.withPermits(1));
+        });
 
         const oneOffSession = Effect.fnUntraced(function* (id: ChatSessionId) {
           const existing = yield* getChatSession(id);
@@ -1469,52 +1903,68 @@ export class Orchestrator extends Context.Service<
         const updateChatSession = Effect.fn("Orchestrator.updateChatSession")(function* (
           input: UpdateChatSessionInput,
         ) {
-          const existing = yield* oneOffSession(input.chatSessionId);
-          // A turn in flight reports its harness session for the target it began with.
-          if (retarget(existing.target, input.target) !== existing.target) {
-            yield* failIfSessionBusy(existing.id);
-          }
-          return yield* Effect.uninterruptible(
+          return yield* withSessionLockAfterFork(
+            () => Effect.succeed([input.chatSessionId]),
             Effect.gen(function* () {
-              const now = yield* Clock.currentTimeMillis;
-              // From the latest copy: a running turn may have just recorded its session.
-              const updated = yield* Ref.modify(chatSessionsRef, (m) => {
-                const latest = m.get(existing.id) ?? existing;
-                const next = ChatSession.make({
-                  ...latest,
-                  owner: OneOffSessionOwner.make({ title: input.title }),
-                  target: retarget(latest.target, input.target),
-                  updatedAt: now,
-                });
-                return [next, new Map(m).set(existing.id, next)] as const;
-              });
-              yield* commitChatSession(updated);
-              return updated;
+              const existing = yield* oneOffSession(input.chatSessionId);
+              // A turn in flight reports its harness session for the target it began with.
+              if (retarget(existing.target, input.target) !== existing.target) {
+                yield* failIfSessionBusy(existing.id);
+              }
+              return yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  const now = yield* Clock.currentTimeMillis;
+                  // From the latest copy: a running turn may have just recorded its session.
+                  const updated = yield* Ref.modify(chatSessionsRef, (m) => {
+                    const latest = m.get(existing.id) ?? existing;
+                    const nextTarget = retarget(latest.target, input.target);
+                    const startsOver = losesHarnessSession(latest.target, nextTarget);
+                    const next = ChatSession.make({
+                      ...latest,
+                      owner: OneOffSessionOwner.make({ title: input.title }),
+                      target: nextTarget,
+                      grants: startsOver ? [] : latest.grants,
+                      planApproved: startsOver ? false : latest.planApproved,
+                      // The approval covered the old conversation only; the new one plans again.
+                      mode: startsOver && latest.planApproved ? "plan" : latest.mode,
+                      updatedAt: now,
+                    });
+                    return [next, new Map(m).set(existing.id, next)] as const;
+                  });
+                  yield* commitChatSession(updated);
+                  return updated;
+                }),
+              );
             }),
           );
-        }, sessionLock.withPermits(1));
+        });
 
         const deleteChatSession = Effect.fn("Orchestrator.deleteChatSession")(function* (
           id: ChatSessionId,
         ) {
-          yield* oneOffSession(id);
-          const unsettled = yield* unsettledRun((t) => t.owner.chatSessionId === id);
-          if (Option.isSome(unsettled)) {
-            return yield* new OrchestratorError({
-              reason: new ChatSessionBusy({ chatSessionId: id, activeTaskId: unsettled.value }),
-            });
-          }
-          yield* Effect.uninterruptible(
+          return yield* withSessionLockAfterFork(
+            () => Effect.succeed([id]),
             Effect.gen(function* () {
-              yield* store.deleteChatSession(id);
-              yield* mapDelete(chatSessionsRef, id);
-              yield* Ref.update(
-                tasksRef,
-                (m) => new Map(Array.from(m).filter(([, t]) => t.owner.chatSessionId !== id)),
+              yield* oneOffSession(id);
+              const unsettled = yield* unsettledRun((t) => t.owner.chatSessionId === id);
+              if (Option.isSome(unsettled)) {
+                return yield* new OrchestratorError({
+                  reason: new ChatSessionBusy({ chatSessionId: id, activeTaskId: unsettled.value }),
+                });
+              }
+              yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  yield* store.deleteChatSession(id);
+                  yield* mapDelete(chatSessionsRef, id);
+                  yield* Ref.update(
+                    tasksRef,
+                    (m) => new Map(Array.from(m).filter(([, t]) => t.owner.chatSessionId !== id)),
+                  );
+                }),
               );
             }),
           );
-        }, sessionLock.withPermits(1));
+        });
 
         const getBot = Effect.fn("Orchestrator.getBot")(function* (botId: BotId) {
           const bots = yield* Ref.get(botsRef);
@@ -1539,6 +1989,11 @@ export class Orchestrator extends Context.Service<
           return task;
         });
 
+        const getTaskTrace = Effect.fn("Orchestrator.getTaskTrace")(function* (taskId: TaskId) {
+          yield* getTask(taskId);
+          return yield* store.loadTaskTrace(taskId);
+        });
+
         const listTasks = Effect.fn("Orchestrator.listTasks")(function* () {
           const tasks = yield* Ref.get(tasksRef);
           return Array.from(tasks.values());
@@ -1558,24 +2013,100 @@ export class Orchestrator extends Context.Service<
           return yield* Deferred.await(completion);
         });
 
+        const validateResponse = (
+          request: PendingRequest,
+          response: UserResponse,
+        ): Option.Option<string> =>
+          Match.type<PendingRequest>().pipe(
+            Match.tagsExhaustive({
+              Approval: (req) => {
+                if (response._tag === "Allow" || response._tag === "Deny") return Option.none();
+                if (response._tag === "AllowAlways") {
+                  return Predicate.isNotUndefined(req.alwaysAllow)
+                    ? Option.none()
+                    : Option.some("Always allow is not available for this approval.");
+                }
+                return Option.some(
+                  `Response "${response._tag}" is not valid for an approval request.`,
+                );
+              },
+              Question: () =>
+                response._tag === "Answered" || response._tag === "Dismissed"
+                  ? Option.none()
+                  : Option.some(`Response "${response._tag}" is not valid for a question request.`),
+              Plan: (req) => {
+                if (response._tag === "KeepPlanning" || response._tag === "FinishReadOnly") {
+                  return Option.none();
+                }
+                if (response._tag === "ApprovePlan") {
+                  return req.canApprove
+                    ? Option.none()
+                    : Option.some("This read-only role cannot leave plan mode.");
+                }
+                return Option.some(`Response "${response._tag}" is not valid for a plan request.`);
+              },
+            }),
+          )(request);
+
+        type ResolveLookup =
+          | { readonly _tag: "NotFound" }
+          | { readonly _tag: "Invalid"; readonly message: string }
+          | { readonly _tag: "Ok"; readonly entry: ActivePendingRequest };
+
         const resolveApproval = Effect.fn("Orchestrator.resolveApproval")(function* (
           approvalId: ApprovalId,
-          decision: ApprovalDecision,
+          response: UserResponse,
         ) {
-          const deferred = yield* Ref.modify(approvalsRef, (m) => {
-            const found = m.get(approvalId);
-            if (Predicate.isUndefined(found)) return [undefined, m] as const;
-            const next = new Map(m);
-            next.delete(approvalId);
-            return [found, next] as const;
-          });
-          if (Predicate.isUndefined(deferred)) {
-            return yield* new OrchestratorError({
-              reason: new ApprovalNotFound({ approvalId }),
-            });
-          }
-          yield* Deferred.succeed(deferred, decision);
-          yield* PubSub.publish(pubsub, ApprovalResolved.make({ approvalId, decision }));
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const outcome = yield* Ref.modify(
+                approvalsRef,
+                (m): readonly [ResolveLookup, ReadonlyMap<ApprovalId, ActivePendingRequest>] => {
+                  const found = m.get(approvalId);
+                  if (Predicate.isUndefined(found)) {
+                    return [{ _tag: "NotFound" }, m] as const;
+                  }
+                  const invalid = validateResponse(found.request, response);
+                  if (Option.isSome(invalid)) {
+                    return [{ _tag: "Invalid", message: invalid.value }, m] as const;
+                  }
+                  const next = new Map(m);
+                  next.delete(approvalId);
+                  return [{ _tag: "Ok", entry: found }, next] as const;
+                },
+              );
+              if (outcome._tag === "NotFound") {
+                return yield* new OrchestratorError({
+                  reason: new ApprovalNotFound({ approvalId }),
+                });
+              }
+              if (outcome._tag === "Invalid") {
+                return yield* new OrchestratorError({
+                  reason: new InvalidApprovalResponse({ approvalId, message: outcome.message }),
+                });
+              }
+              const { request, chatSessionId, deferred } = outcome.entry;
+              if (
+                request._tag === "Approval" &&
+                response._tag === "AllowAlways" &&
+                Predicate.isNotUndefined(request.alwaysAllow)
+              ) {
+                const addedGrants = request.alwaysAllow.grants;
+                yield* modifyChatSession(chatSessionId, (current) => ({
+                  ...current,
+                  grants: mergeSessionGrants(current.grants, addedGrants),
+                }));
+              } else if (request._tag === "Plan" && response._tag === "ApprovePlan") {
+                yield* modifyChatSession(chatSessionId, (current) => ({
+                  ...current,
+                  mode: "default",
+                  planApproved: true,
+                }));
+              }
+              yield* Deferred.succeed(deferred, response);
+              yield* PubSub.publish(pubsub, ApprovalResolved.make({ approvalId, response }));
+            }),
+          );
         });
 
         const runTaskFiber = Effect.fnUntraced(function* (
@@ -1609,9 +2140,30 @@ export class Orchestrator extends Context.Service<
             toolSinceText: false,
           });
           const sessionRef = yield* Ref.make(Option.fromUndefinedOr(chatSession.target.sessionId));
-          const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingApproval>>(
+          const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingRequest>>(
             new Map(),
           );
+          const runToolsRef = yield* Ref.make<
+            ReadonlyMap<ToolCallId, { readonly seq: number; readonly entry: ToolCallTrace }>
+          >(new Map());
+
+          const finishToolCall = Effect.fnUntraced(function* (
+            toolCallId: ToolCallId,
+            outcome: ToolCallFinishedOutcome,
+          ) {
+            const updated = yield* Ref.modify(runToolsRef, (m) => {
+              const existing = m.get(toolCallId);
+              if (Predicate.isUndefined(existing)) return [Option.none(), m] as const;
+              const entry = ToolCallTrace.make({ ...existing.entry, outcome });
+              const next = new Map(m);
+              next.set(toolCallId, { seq: existing.seq, entry });
+              return [Option.some({ seq: existing.seq, entry }), next] as const;
+            });
+            if (Option.isSome(updated)) {
+              yield* store.saveToolCall(taskId, updated.value.seq, updated.value.entry);
+            }
+            yield* PubSub.publish(pubsub, TaskToolFinished.make({ taskId, toolCallId, outcome }));
+          });
 
           const syncApprovalState = Effect.fnUntraced(function* () {
             const [pendingMap, session] = yield* Effect.all([
@@ -1626,28 +2178,63 @@ export class Orchestrator extends Context.Service<
             yield* transitionTask(taskId, nextState);
           });
 
-          const onApproval: ApprovalHandler = (approvalPrompt) =>
+          const onRequest: UserRequestHandler = (harnessPrompt) =>
             Effect.gen(function* () {
               const seq = yield* nextCounter;
               const approvalId = ApprovalId.make(`approval-${seq}`);
-              const deferred = yield* Deferred.make<ApprovalDecision>();
+              const deferred = yield* Deferred.make<UserResponse>();
 
               const approvalOwner: ApprovalOwner = Predicate.isNotUndefined(assignedBotId)
                 ? { _tag: "Bot", botId: assignedBotId }
                 : { _tag: "OneOff", chatSessionId: chatSession.id };
 
-              const approval = PendingApproval.make({
-                id: approvalId,
-                taskId,
-                owner: approvalOwner,
-                toolName: approvalPrompt.toolName,
-                input: approvalPrompt.input,
-              });
+              const pending: PendingRequest = Match.type<HarnessPrompt>().pipe(
+                Match.tagsExhaustive({
+                  Approval: (p) =>
+                    Predicate.isNotUndefined(p.alwaysAllow)
+                      ? PendingApprovalRequest.make({
+                          id: approvalId,
+                          taskId,
+                          owner: approvalOwner,
+                          toolName: p.toolName,
+                          input: p.input,
+                          takesDenyReason: p.takesDenyReason,
+                          alwaysAllow: p.alwaysAllow,
+                        })
+                      : PendingApprovalRequest.make({
+                          id: approvalId,
+                          taskId,
+                          owner: approvalOwner,
+                          toolName: p.toolName,
+                          input: p.input,
+                          takesDenyReason: p.takesDenyReason,
+                        }),
+                  Question: (p) =>
+                    PendingQuestionRequest.make({
+                      id: approvalId,
+                      taskId,
+                      owner: approvalOwner,
+                      questions: p.questions,
+                    }),
+                  Plan: (p) =>
+                    PendingPlanRequest.make({
+                      id: approvalId,
+                      taskId,
+                      owner: approvalOwner,
+                      plan: p.plan,
+                      canApprove: p.canApprove,
+                    }),
+                }),
+              )(harnessPrompt);
 
-              yield* mapSet(approvalsRef, approvalId, deferred);
-              yield* mapSet(taskApprovalsRef, approvalId, approval);
+              yield* mapSet(approvalsRef, approvalId, {
+                request: pending,
+                chatSessionId: chatSession.id,
+                deferred,
+              });
+              yield* mapSet(taskApprovalsRef, approvalId, pending);
               yield* syncApprovalState();
-              yield* PubSub.publish(pubsub, ApprovalRequested.make({ approval }));
+              yield* PubSub.publish(pubsub, ApprovalRequested.make({ approval: pending }));
 
               return yield* Deferred.await(deferred).pipe(
                 Effect.onExit((exit) =>
@@ -1668,7 +2255,7 @@ export class Orchestrator extends Context.Service<
                 Effect.gen(function* () {
                   yield* Ref.set(sessionRef, Option.some(e.sessionId));
                   yield* modifyChatSession(chatSession.id, (current) => {
-                    const target = withSessionId(current.target, e.sessionId);
+                    const target = withTargetSessionId(current.target, e.sessionId);
                     return Predicate.isUndefined(sentNotes)
                       ? { ...current, target }
                       : { ...current, target, notesSeen: sentNotes };
@@ -1680,23 +2267,53 @@ export class Orchestrator extends Context.Service<
                   yield* PubSub.publish(pubsub, TaskTextDelta.make({ taskId, text: e.text }));
                 }),
               ToolStarted: (e) =>
-                Ref.update(replyRef, (reply) => ({ ...reply, toolSinceText: true })).pipe(
-                  Effect.andThen(
-                    PubSub.publish(
-                      pubsub,
-                      TaskToolStarted.make({ taskId, toolCallId: e.toolCallId, name: e.name }),
-                    ),
-                  ),
-                ),
+                Effect.gen(function* () {
+                  const input = formatToolInput(e.input);
+                  const recorded = yield* Ref.modify(runToolsRef, (m) => {
+                    const existing = m.get(e.toolCallId);
+                    const seq = Predicate.isNotUndefined(existing) ? existing.seq : m.size;
+                    const outcome =
+                      Predicate.isNotUndefined(existing) &&
+                      existing.entry.outcome._tag !== "Running"
+                        ? existing.entry.outcome
+                        : ToolCallRunning.make({});
+                    const entry = ToolCallTrace.make({
+                      toolCallId: e.toolCallId,
+                      name: e.name,
+                      input,
+                      outcome,
+                    });
+                    const next = new Map(m);
+                    next.set(e.toolCallId, { seq, entry });
+                    return [{ seq, entry }, next] as const;
+                  });
+                  yield* Ref.update(replyRef, (reply) => ({ ...reply, toolSinceText: true }));
+                  yield* store.saveToolCall(taskId, recorded.seq, recorded.entry);
+                  yield* PubSub.publish(
+                    pubsub,
+                    TaskToolStarted.make({
+                      taskId,
+                      toolCallId: e.toolCallId,
+                      name: e.name,
+                      input,
+                    }),
+                  );
+                }),
               ToolSucceeded: (e) =>
-                PubSub.publish(
-                  pubsub,
-                  TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: true }),
+                finishToolCall(
+                  e.toolCallId,
+                  Predicate.isNotUndefined(e.detail)
+                    ? ToolCallSucceeded.make({
+                        detail: clipText(e.detail, MAX_TOOL_RESULT_CHARS),
+                      })
+                    : ToolCallSucceeded.make({}),
                 ),
               ToolFailed: (e) =>
-                PubSub.publish(
-                  pubsub,
-                  TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: false }),
+                finishToolCall(
+                  e.toolCallId,
+                  ToolCallFailed.make({
+                    error: clipText(e.error, MAX_TOOL_RESULT_CHARS),
+                  }),
                 ),
               SubagentUpdated: (e) =>
                 PubSub.publish(pubsub, TaskSubagentUpdated.make({ taskId, subagent: e.subagent })),
@@ -1706,6 +2323,17 @@ export class Orchestrator extends Context.Service<
                   contextUsage: e.usage,
                 })),
               ContextCompacted: () => forgetNotesSeen(chatSession.id),
+              RateLimitUpdated: (e) =>
+                Effect.gen(function* () {
+                  const observedAt = yield* Clock.currentTimeMillis;
+                  if (Option.isSome(harnessInfo)) {
+                    yield* harnessInfo.value.recordRateLimit(e.harness, e.window);
+                  }
+                  yield* PubSub.publish(
+                    pubsub,
+                    RateLimitObserved.make({ harness: e.harness, window: e.window, observedAt }),
+                  );
+                }),
               TurnCompleted: (e) =>
                 Effect.gen(function* () {
                   const reply = yield* Ref.get(replyRef);
@@ -1722,8 +2350,12 @@ export class Orchestrator extends Context.Service<
             : yield* decodeNonBlank(withNotes(prompt, sentNotes, chatSession.notesSeen)).pipe(
                 Effect.orDie,
               );
+          const allowPlanApproval = canSessionApprovePlan(chatSession, bot);
           yield* adapter
-            .runTurn(buildTurnRequest(chatSession, sentPrompt, mcpServers), onApproval)
+            .runTurn(
+              buildTurnRequest(chatSession, sentPrompt, mcpServers, allowPlanApproval),
+              onRequest,
+            )
             .pipe(
               Stream.runForEach(handleEvent),
               Effect.onExit((exit) =>
@@ -1962,6 +2594,11 @@ export class Orchestrator extends Context.Service<
               const bot = bots.get(botId);
               if (Predicate.isUndefined(bot)) return Option.none();
               if ((yield* Ref.get(activeBotTasksRef)).has(botId)) return Option.none();
+              // A turn now could end up half inside the fork; the fork drains the inbox when done.
+              const forking = yield* Ref.get(forkingSessionsRef);
+              if ((yield* botSessionIdsOf(botId)).some((id) => forking.has(id))) {
+                return Option.none();
+              }
 
               const currentAutoTurns =
                 (yield* Ref.get(projectAutoTurnsRef)).get(bot.projectId) ?? 0;
@@ -2075,12 +2712,17 @@ export class Orchestrator extends Context.Service<
         const sendToChatSession = Effect.fn("Orchestrator.sendToChatSession")(function* (
           input: SendToChatSessionInput,
         ) {
-          const session = yield* followBotRole(yield* getChatSession(input.chatSessionId));
-          if (session.owner._tag !== "OneOff") {
-            yield* mapSet(projectAutoTurnsRef, session.projectId, 0);
-          }
-          return yield* startSessionRun(session, input.prompt);
-        }, sessionLock.withPermits(1));
+          return yield* withSessionLockAfterFork(
+            () => Effect.succeed([input.chatSessionId]),
+            Effect.gen(function* () {
+              const session = yield* followBotRole(yield* getChatSession(input.chatSessionId));
+              if (session.owner._tag !== "OneOff") {
+                yield* mapSet(projectAutoTurnsRef, session.projectId, 0);
+              }
+              return yield* startSessionRun(session, input.prompt);
+            }),
+          );
+        });
 
         const delegateBotTurn = Effect.fnUntraced(function* (
           botId: BotId,
@@ -2089,48 +2731,64 @@ export class Orchestrator extends Context.Service<
           delegatedBy?: DelegationCallback,
           choice?: SessionChoice,
         ) {
-          const bots = yield* Ref.get(botsRef);
-          const bot = bots.get(botId);
-          if (Predicate.isUndefined(bot)) {
-            return yield* new OrchestratorError({
-              reason: new BotNotFound({ botId }),
-            });
-          }
+          return yield* withSessionLockAfterFork(
+            () => botSessionIdsOf(botId),
+            Effect.gen(function* () {
+              const bots = yield* Ref.get(botsRef);
+              const bot = bots.get(botId);
+              if (Predicate.isUndefined(bot)) {
+                return yield* new OrchestratorError({
+                  reason: new BotNotFound({ botId }),
+                });
+              }
 
-          const projects = yield* Ref.get(projectsRef);
-          const project = projects.get(bot.projectId);
-          if (Predicate.isUndefined(project)) {
-            return yield* new OrchestratorError({
-              reason: new ProjectNotFound({ projectId: bot.projectId }),
-            });
-          }
+              const projects = yield* Ref.get(projectsRef);
+              const project = projects.get(bot.projectId);
+              if (Predicate.isUndefined(project)) {
+                return yield* new OrchestratorError({
+                  reason: new ProjectNotFound({ projectId: bot.projectId }),
+                });
+              }
 
-          const activeBotTaskId = (yield* Ref.get(activeBotTasksRef)).get(bot.id);
-          if (Predicate.isNotUndefined(activeBotTaskId)) {
-            return yield* new OrchestratorError({
-              reason: new BotBusy({ botId: bot.id, activeTaskId: activeBotTaskId }),
-            });
-          }
+              const activeBotTaskId = (yield* Ref.get(activeBotTasksRef)).get(bot.id);
+              if (Predicate.isNotUndefined(activeBotTaskId)) {
+                return yield* new OrchestratorError({
+                  reason: new BotBusy({ botId: bot.id, activeTaskId: activeBotTaskId }),
+                });
+              }
 
-          if (Predicate.isNotUndefined(delegatedBy)) {
-            const currentAutoTurns = (yield* Ref.get(projectAutoTurnsRef)).get(bot.projectId) ?? 0;
-            if (currentAutoTurns >= maxAutoBotTurns) {
-              return yield* new OrchestratorError({
-                reason: new AutoTurnLimitReached({ botId: bot.id, limit: maxAutoBotTurns }),
-              });
-            }
-            const effectiveCwd = bot.cwd ?? project.cwd;
-            const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId, choice);
-            const taskId = yield* startSessionRun(chatSession, prompt, delegatedBy);
-            yield* mapSet(projectAutoTurnsRef, bot.projectId, currentAutoTurns + 1);
-            return taskId;
-          }
+              if (Predicate.isNotUndefined(delegatedBy)) {
+                const currentAutoTurns =
+                  (yield* Ref.get(projectAutoTurnsRef)).get(bot.projectId) ?? 0;
+                if (currentAutoTurns >= maxAutoBotTurns) {
+                  return yield* new OrchestratorError({
+                    reason: new AutoTurnLimitReached({ botId: bot.id, limit: maxAutoBotTurns }),
+                  });
+                }
+                const effectiveCwd = bot.cwd ?? project.cwd;
+                const chatSession = yield* resolveSessionForBot(
+                  bot,
+                  effectiveCwd,
+                  workTaskId,
+                  choice,
+                );
+                const taskId = yield* startSessionRun(chatSession, prompt, delegatedBy);
+                yield* mapSet(projectAutoTurnsRef, bot.projectId, currentAutoTurns + 1);
+                return taskId;
+              }
 
-          yield* mapSet(projectAutoTurnsRef, bot.projectId, 0);
-          const effectiveCwd = bot.cwd ?? project.cwd;
-          const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId, choice);
-          return yield* startSessionRun(chatSession, prompt);
-        }, sessionLock.withPermits(1));
+              yield* mapSet(projectAutoTurnsRef, bot.projectId, 0);
+              const effectiveCwd = bot.cwd ?? project.cwd;
+              const chatSession = yield* resolveSessionForBot(
+                bot,
+                effectiveCwd,
+                workTaskId,
+                choice,
+              );
+              return yield* startSessionRun(chatSession, prompt);
+            }),
+          );
+        });
 
         const delegateTask = Effect.fn("Orchestrator.delegateTask")(function* (
           input: DelegateTaskInput,
@@ -2204,72 +2862,72 @@ export class Orchestrator extends Context.Service<
           }
         });
 
-        /** Serializes dispatches so the busy check, run start and assignment cannot interleave. */
-        const dispatchLock = yield* Semaphore.make(1);
-
-        const dispatchWith = Effect.fnUntraced(function* (
-          input: DispatchWorkTaskInput,
-          actor: WorkTaskActor,
-          waiter: Deferred.Deferred<DelegationResult> | undefined,
-        ) {
-          const current = yield* getWorkTask(input.workTaskId);
-          const bot = yield* getBot(input.botId);
-          if (bot.projectId !== current.projectId) {
-            return yield* new OrchestratorError({
-              reason: new BotNotFound({ botId: input.botId }),
-            });
-          }
-          const active = latestDispatch(current);
-          if (Option.isSome(active)) {
-            const tasks = yield* Ref.get(tasksRef);
-            const run = tasks.get(active.value.runId);
-            const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
-            if (Predicate.isNotUndefined(run) && !isTerminalTaskState(run.state) && !isHandoff) {
+        const dispatchWith = Effect.fnUntraced(
+          function* (
+            input: DispatchWorkTaskInput,
+            actor: WorkTaskActor,
+            waiter: Deferred.Deferred<DelegationResult> | undefined,
+          ) {
+            const current = yield* getWorkTask(input.workTaskId);
+            const bot = yield* getBot(input.botId);
+            if (bot.projectId !== current.projectId) {
               return yield* new OrchestratorError({
-                reason: new WorkTaskBusy({
-                  workTaskId: current.id,
-                  activeRunId: active.value.runId,
-                }),
+                reason: new BotNotFound({ botId: input.botId }),
               });
             }
-          }
-          const prompt = yield* decodeNonBlank(buildWorkTaskPrompt(current, input.note)).pipe(
-            Effect.orDie,
-          );
-          let delegatedBy: DelegationCallback | undefined;
-          if (actor._tag === "Bot") {
-            const callerRunId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
-            const callerChatSessionId = Predicate.isNotUndefined(callerRunId)
-              ? (yield* Ref.get(tasksRef)).get(callerRunId)?.owner.chatSessionId
-              : undefined;
-            delegatedBy = {
-              callerBotId: actor.botId,
-              callerChatSessionId,
-              workTaskId: current.id,
-              waiter,
-            };
-          }
-          const taskId = yield* delegateBotTurn(
-            input.botId,
-            prompt,
-            current.id,
-            delegatedBy,
-            input.session,
-          );
-          const now = yield* Clock.currentTimeMillis;
-          const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
-            Option.some(applyDispatch(latest, input.botId, taskId, actor, now)),
-          );
-          // The task existed a moment ago and tasks are never deleted.
-          const workTask = Option.getOrElse(dispatched, () =>
-            applyDispatch(current, input.botId, taskId, actor, now),
-          );
-          yield* commitWorkTask(workTask);
-          // If the run finished before `Dispatched` was recorded, settle it now.
-          yield* settleWorkTasksForRun(taskId);
-          const settled = (yield* Ref.get(workTasksRef)).get(input.workTaskId) ?? workTask;
-          return { workTask: settled, taskId };
-        }, dispatchLock.withPermits(1));
+            const active = yield* activeRunOfWorkTask(current);
+            if (Option.isSome(active)) {
+              const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
+              if (!isHandoff) {
+                return yield* new OrchestratorError({
+                  reason: new WorkTaskBusy({
+                    workTaskId: current.id,
+                    activeRunId: active.value.runId,
+                  }),
+                });
+              }
+            }
+            const prompt = yield* decodeNonBlank(buildWorkTaskPrompt(current, input.note)).pipe(
+              Effect.orDie,
+            );
+            let delegatedBy: DelegationCallback | undefined;
+            if (actor._tag === "Bot") {
+              const callerRunId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
+              const callerChatSessionId = Predicate.isNotUndefined(callerRunId)
+                ? (yield* Ref.get(tasksRef)).get(callerRunId)?.owner.chatSessionId
+                : undefined;
+              delegatedBy = {
+                callerBotId: actor.botId,
+                callerChatSessionId,
+                workTaskId: current.id,
+                waiter,
+              };
+            }
+            const taskId = yield* delegateBotTurn(
+              input.botId,
+              prompt,
+              current.id,
+              delegatedBy,
+              input.session,
+            );
+            const now = yield* Clock.currentTimeMillis;
+            const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
+              Option.some(applyDispatch(latest, input.botId, taskId, actor, now, input.note)),
+            );
+            // The task existed a moment ago and tasks are never deleted.
+            const workTask = Option.getOrElse(dispatched, () =>
+              applyDispatch(current, input.botId, taskId, actor, now, input.note),
+            );
+            yield* commitWorkTask(workTask);
+            // If the run finished before `Dispatched` was recorded, settle it now.
+            yield* settleWorkTasksForRun(taskId);
+            const settled = (yield* Ref.get(workTasksRef)).get(input.workTaskId) ?? workTask;
+            return { workTask: settled, taskId };
+          },
+          (dispatch, input) =>
+            // Wait here first: the lock is shared by every project.
+            waitForForksOf(input.botId).pipe(Effect.andThen(dispatchLock.withPermits(1)(dispatch))),
+        );
 
         const dispatchWorkTask = Effect.fn("Orchestrator.dispatchWorkTask")(function* (
           input: DispatchWorkTaskInput,
@@ -2339,6 +2997,7 @@ export class Orchestrator extends Context.Service<
           listChatSessions,
           getChatSession,
           createChatSession,
+          forkChatSession,
           sendToChatSession,
           archiveChatSession,
           resetBotSession,
@@ -2352,6 +3011,7 @@ export class Orchestrator extends Context.Service<
           delegateTask,
           sendBotMessage,
           getTask,
+          getTaskTrace,
           listTasks,
           waitTask,
           cancelTask,

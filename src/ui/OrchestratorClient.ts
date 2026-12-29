@@ -1,7 +1,13 @@
-import { Context, Effect, Layer, Predicate, Schedule, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Match, Predicate, Schedule, Schema, Stream } from "effect";
 import type { HttpClient } from "effect/http";
 import { RpcClient, RpcSerialization, RpcTest } from "effect/rpc";
-import type { ApprovalDecision } from "../harness/schema.ts";
+import type {
+  HarnessCatalog,
+  HarnessCommandList,
+  HarnessUsageSnapshot,
+} from "../harness/controlsSchema.ts";
+import type { HarnessId, NonBlankString } from "../harness/schema.ts";
+import type { UserResponse } from "../harness/userRequests.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -12,6 +18,8 @@ import {
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
+  type ForkChatSessionInput,
+  type ForkChatSessionResult,
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
@@ -22,8 +30,10 @@ import {
   SendToChatSessionInput,
   type UpdateBotInput,
   type UpdateChatSessionInput,
+  type UpdateWorkTaskInput,
   TaskId,
   TaskRecord,
+  type ToolCallTrace,
   WorkTask,
 } from "../orchestrator/schema.ts";
 import type {
@@ -57,14 +67,39 @@ export class ClientError extends Schema.TaggedError<ClientError>()("ClientError"
 const isOrchestratorError = Schema.is(OrchestratorError);
 const isRoutineError = Schema.is(RoutineError);
 
+const describeOrchestratorError = Match.type<OrchestratorError["reason"]>().pipe(
+  Match.tagsExhaustive({
+    ProjectNotFound: () => "That project no longer exists.",
+    DuplicateProject: () => "This project already exists.",
+    BotNotFound: () => "That bot no longer exists.",
+    DuplicateBot: () => "This bot already exists.",
+    RoleNotFound: () => "That role no longer exists.",
+    RoleInUse: () => "Some bots still have this role. Give them another one first.",
+    BotBusy: () => "This bot is working. Wait for it to finish, or stop it first.",
+    BotNotesChanged: () =>
+      "The bot changed its notes while you were editing. Copy your text, then cancel and edit again.",
+    TaskNotFound: () => "That run no longer exists.",
+    WorkTaskNotFound: () => "That task no longer exists.",
+    WorkTaskBusy: () => "A bot is still working on this task. Wait for it to finish.",
+    ApprovalNotFound: () => "This request was already answered, or its run ended.",
+    InvalidApprovalResponse: (r) => r.message,
+    ChatSessionNotFound: () => "That chat no longer exists.",
+    ChatSessionBusy: () => "This chat is working. Wait for it to finish, or stop it first.",
+    ChatSessionArchived: () => "This chat is archived, so it can't take new messages.",
+    ChatSessionNotOneOff: () => "This chat belongs to a bot. Change the bot instead.",
+    ChatSessionNotForkable: (r) =>
+      r.reason === "worker_session"
+        ? "Delegated worker sessions cannot be forked."
+        : "Send a message first to start a session before forking.",
+    ForkFailed: (r) => r.message,
+    AutoTurnLimitReached: (r) =>
+      `This bot took ${r.limit} automatic turns in a row. Send it a message to continue.`,
+  }),
+);
+
 const toClientError = (cause: unknown): ClientError => {
   if (isOrchestratorError(cause)) {
-    return new ClientError({
-      message:
-        cause.reason._tag === "BotNotesChanged"
-          ? "The bot changed its notes while you were editing. Copy your text, then cancel and edit again."
-          : cause.reason._tag,
-    });
+    return new ClientError({ message: describeOrchestratorError(cause.reason) });
   }
   if (isRoutineError(cause)) {
     return new ClientError({
@@ -97,6 +132,9 @@ export class OrchestratorClient extends Context.Service<
     readonly createChatSession: (
       input: CreateChatSessionInput,
     ) => Effect.Effect<ChatSession, ClientError>;
+    readonly forkChatSession: (
+      input: ForkChatSessionInput,
+    ) => Effect.Effect<ForkChatSessionResult, ClientError>;
     readonly sendToChatSession: (
       input: SendToChatSessionInput,
     ) => Effect.Effect<TaskId, ClientError>;
@@ -112,15 +150,19 @@ export class OrchestratorClient extends Context.Service<
     readonly deleteChatSession: (chatSessionId: ChatSessionId) => Effect.Effect<void, ClientError>;
     readonly listWorkTasks: () => Effect.Effect<ReadonlyArray<WorkTask>, ClientError>;
     readonly createWorkTask: (input: CreateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
+    readonly updateWorkTask: (input: UpdateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
     readonly dispatchWorkTask: (
       input: DispatchWorkTaskInput,
     ) => Effect.Effect<{ readonly workTask: WorkTask; readonly taskId: TaskId }, ClientError>;
     readonly listTasks: () => Effect.Effect<ReadonlyArray<TaskRecord>, ClientError>;
+    readonly getTaskTrace: (
+      taskId: TaskId,
+    ) => Effect.Effect<ReadonlyArray<ToolCallTrace>, ClientError>;
     readonly delegateTask: (input: DelegateTaskInput) => Effect.Effect<TaskId, ClientError>;
     readonly cancelTask: (taskId: TaskId) => Effect.Effect<void, ClientError>;
     readonly resolveApproval: (
       approvalId: ApprovalId,
-      decision: ApprovalDecision,
+      response: UserResponse,
     ) => Effect.Effect<void, ClientError>;
     readonly browseDirectory: (path: string | null) => Effect.Effect<DirectoryListing, ClientError>;
     readonly searchJira: (filter: JiraFilter) => Effect.Effect<JiraSearchResult, ClientError>;
@@ -152,6 +194,17 @@ export class OrchestratorClient extends Context.Service<
       paused: boolean,
     ) => Effect.Effect<void, ClientError>;
     readonly routinesChanged: Stream.Stream<RoutinesChangedEvent, ClientError>;
+    readonly getHarnessModels: (opts?: {
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessCatalog, ClientError>;
+    readonly getSlashCommands: (input: {
+      readonly harness: HarnessId;
+      readonly cwd: NonBlankString;
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessCommandList, ClientError>;
+    readonly getHarnessUsage: (opts?: {
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessUsageSnapshot, ClientError>;
     readonly events: Stream.Stream<OrchestratorEvent, ClientError>;
   }
 >()("clankerscode/ui/OrchestratorClient") {
@@ -170,6 +223,7 @@ export class OrchestratorClient extends Context.Service<
       listChatSessions: () => rpc.ListChatSessions().pipe(Effect.mapError(toClientError)),
       createChatSession: (input) =>
         rpc.CreateChatSession(input).pipe(Effect.mapError(toClientError)),
+      forkChatSession: (input) => rpc.ForkChatSession(input).pipe(Effect.mapError(toClientError)),
       sendToChatSession: (input) =>
         rpc.SendToChatSession(input).pipe(Effect.mapError(toClientError)),
       archiveChatSession: (chatSessionId) =>
@@ -184,12 +238,14 @@ export class OrchestratorClient extends Context.Service<
         rpc.DeleteChatSession({ chatSessionId }).pipe(Effect.mapError(toClientError)),
       listWorkTasks: () => rpc.ListWorkTasks().pipe(Effect.mapError(toClientError)),
       createWorkTask: (input) => rpc.CreateWorkTask(input).pipe(Effect.mapError(toClientError)),
+      updateWorkTask: (input) => rpc.UpdateWorkTask(input).pipe(Effect.mapError(toClientError)),
       dispatchWorkTask: (input) => rpc.DispatchWorkTask(input).pipe(Effect.mapError(toClientError)),
       listTasks: () => rpc.ListTasks().pipe(Effect.mapError(toClientError)),
+      getTaskTrace: (taskId) => rpc.GetTaskTrace({ taskId }).pipe(Effect.mapError(toClientError)),
       delegateTask: (input) => rpc.DelegateTask(input).pipe(Effect.mapError(toClientError)),
       cancelTask: (taskId) => rpc.CancelTask({ taskId }).pipe(Effect.mapError(toClientError)),
-      resolveApproval: (approvalId, decision) =>
-        rpc.ResolveApproval({ approvalId, decision }).pipe(Effect.mapError(toClientError)),
+      resolveApproval: (approvalId, response) =>
+        rpc.ResolveApproval({ approvalId, response }).pipe(Effect.mapError(toClientError)),
       browseDirectory: (path) => rpc.BrowseDirectory({ path }).pipe(Effect.mapError(toClientError)),
       searchJira: (filter) => rpc.SearchJira({ filter }).pipe(Effect.mapError(toClientError)),
       jiraStatuses: (jiraProject) =>
@@ -222,6 +278,22 @@ export class OrchestratorClient extends Context.Service<
           Stream.repeat(Schedule.spaced("2 seconds")),
           Stream.retry(Schedule.spaced("2 seconds")),
         ),
+      getHarnessModels: (opts) =>
+        rpc
+          .GetHarnessModels({ refresh: opts?.refresh ?? false })
+          .pipe(Effect.mapError(toClientError)),
+      getSlashCommands: (input) =>
+        rpc
+          .GetSlashCommands({
+            harness: input.harness,
+            cwd: input.cwd,
+            refresh: input.refresh ?? false,
+          })
+          .pipe(Effect.mapError(toClientError)),
+      getHarnessUsage: (opts) =>
+        rpc
+          .GetHarnessUsage({ refresh: opts?.refresh ?? false })
+          .pipe(Effect.mapError(toClientError)),
       events: rpc
         .Events()
         .pipe(

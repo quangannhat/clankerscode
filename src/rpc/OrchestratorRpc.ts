@@ -1,6 +1,12 @@
 import { Schema } from "effect";
 import { Rpc, RpcGroup } from "effect/rpc";
-import { ApprovalDecision } from "../harness/schema.ts";
+import {
+  HarnessCatalog,
+  HarnessCommandList,
+  HarnessUsageSnapshot,
+} from "../harness/controlsSchema.ts";
+import { HarnessId, NonBlankString } from "../harness/schema.ts";
+import { UserResponse } from "../harness/userRequests.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -11,6 +17,8 @@ import {
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
+  ForkChatSessionInput,
+  ForkChatSessionResult,
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
@@ -21,8 +29,10 @@ import {
   SendToChatSessionInput,
   UpdateBotInput,
   UpdateChatSessionInput,
+  UpdateWorkTaskInput,
   TaskId,
   TaskRecord,
+  ToolCallTrace,
   WorkTask,
 } from "../orchestrator/schema.ts";
 import {
@@ -91,6 +101,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
     success: ChatSession,
     error: OrchestratorError,
   }),
+  Rpc.make("ForkChatSession", {
+    payload: ForkChatSessionInput,
+    success: ForkChatSessionResult,
+    error: OrchestratorError,
+  }),
   Rpc.make("SendToChatSession", {
     payload: SendToChatSessionInput,
     success: TaskId,
@@ -131,6 +146,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
     success: WorkTask,
     error: OrchestratorError,
   }),
+  Rpc.make("UpdateWorkTask", {
+    payload: UpdateWorkTaskInput,
+    success: WorkTask,
+    error: OrchestratorError,
+  }),
   Rpc.make("DispatchWorkTask", {
     payload: DispatchWorkTaskInput,
     success: Schema.Struct({ workTask: WorkTask, taskId: TaskId }),
@@ -144,6 +164,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
     success: TaskRecord,
     error: OrchestratorError,
   }),
+  Rpc.make("GetTaskTrace", {
+    payload: { taskId: TaskId },
+    success: Schema.Array(ToolCallTrace),
+    error: OrchestratorError,
+  }),
   Rpc.make("DelegateTask", {
     payload: DelegateTaskInput,
     success: TaskId,
@@ -154,7 +179,7 @@ export class OrchestratorRpcs extends RpcGroup.make(
     error: OrchestratorError,
   }),
   Rpc.make("ResolveApproval", {
-    payload: { approvalId: ApprovalId, decision: ApprovalDecision },
+    payload: { approvalId: ApprovalId, response: UserResponse },
     error: OrchestratorError,
   }),
   Rpc.make("BrowseDirectory", {
@@ -225,6 +250,18 @@ export class OrchestratorRpcs extends RpcGroup.make(
   Rpc.make("RoutinesChanged", {
     success: RoutinesChangedEvent,
     stream: true,
+  }),
+  Rpc.make("GetHarnessModels", {
+    payload: { refresh: Schema.Boolean },
+    success: HarnessCatalog,
+  }),
+  Rpc.make("GetSlashCommands", {
+    payload: { harness: HarnessId, cwd: NonBlankString, refresh: Schema.Boolean },
+    success: HarnessCommandList,
+  }),
+  Rpc.make("GetHarnessUsage", {
+    payload: { refresh: Schema.Boolean },
+    success: HarnessUsageSnapshot,
   }),
   Rpc.make("Events", {
     success: OrchestratorEvent,

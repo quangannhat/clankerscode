@@ -13,6 +13,13 @@ import {
   TextDelta,
   TurnCompleted,
 } from "../harness/schema.ts";
+import {
+  ApprovalPrompt,
+  PlanPrompt,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+} from "../harness/userRequests.ts";
 import { sqliteDatabase } from "../orchestrator/Store.ts";
 import { CRONTAB_BEGIN, CRONTAB_END, mergeCrontab, renderCrontabBlock } from "./generateCron.ts";
 import { loadRoutinesFromDir } from "./loader.ts";
@@ -229,6 +236,85 @@ export default defineRoutine({
         }
       }).pipe(Effect.provide(dbLayer.pipe(Layer.provide(NodeServices.layer)))),
     );
+  });
+
+  it("declines questions, approvals, and plans during unattended routine LLM runs without hanging", async () => {
+    const dir = makeTempDir();
+    writeFileSync(
+      path.join(dir, "unattended.ts"),
+      `import { Effect } from "effect";
+import { defineRoutine, RoutineLlm } from ${JSON.stringify(sdkImportPath)};
+
+export default defineRoutine({
+  id: "unattended",
+  name: "Unattended",
+  cron: "0 9 * * 1",
+  run: Effect.gen(function* () {
+    const llm = yield* RoutineLlm;
+    return yield* llm.complete({
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      prompt: "Summarize",
+    });
+  }),
+});
+`,
+    );
+
+    const seenResponses: Array<string> = [];
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (_req, onRequest) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const sessionId = SessionId.make("routine-q-1");
+            if (onRequest) {
+              const qRes = yield* onRequest(
+                QuestionPrompt.make({
+                  questions: [
+                    QuestionItem.make({
+                      id: NonBlankString.make("q1"),
+                      question: NonBlankString.make("Need help?"),
+                      options: [QuestionOption.make({ label: NonBlankString.make("Yes") })],
+                      multiSelect: false,
+                      allowFreeText: false,
+                    }),
+                  ],
+                }),
+              );
+              const aRes = yield* onRequest(
+                ApprovalPrompt.make({ toolName: NonBlankString.make("Bash"), input: {} }),
+              );
+              const pRes = yield* onRequest(
+                PlanPrompt.make({ plan: NonBlankString.make("Plan"), canApprove: false }),
+              );
+              seenResponses.push(qRes._tag, aRes._tag, pRes._tag);
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: "Finished without user" }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        ),
+    });
+
+    const RoutinesLive = Routines.layer({
+      routinesDir: dir,
+      enableScheduler: false,
+    }).pipe(
+      Layer.provide(sqliteDatabase(":memory:")),
+      Layer.provide(fakeAdapter),
+      Layer.provide(NodeServices.layer),
+    );
+
+    const run = await Effect.runPromise(
+      Effect.gen(function* () {
+        const routines = yield* Routines;
+        return yield* routines.runNow(RoutineId.make("unattended"), "manual");
+      }).pipe(Effect.provide(RoutinesLive)),
+    );
+
+    expect(run.state._tag).toBe("Done");
+    expect(seenResponses).toEqual(["Dismissed", "Deny", "FinishReadOnly"]);
   });
 });
 

@@ -11,6 +11,11 @@ import {
 } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
+  ClaudeForkRequest,
+  GeminiForkRequest,
+  NonBlankString,
+  ClaudeModel,
+  GeminiModel,
   SessionId,
   SessionReady,
   TextDelta,
@@ -21,6 +26,15 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "./schema.ts";
+import {
+  ApprovalAllow,
+  ApprovalDeny,
+  AcpAllowCallGrant,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionDismissed,
+  type HarnessPrompt,
+} from "./userRequests.ts";
 
 const makeFakeAcp = (
   lines: ReadonlyArray<string>,
@@ -61,7 +75,7 @@ const runWithAdapter = <A, E>(spawnFn: AcpSpawnFn, effect: Effect.Effect<A, E, H
   Effect.runPromise(effect.pipe(Effect.provide(makeGeminiAdapterLayer(spawnFn))));
 
 const baseRequest: TurnRequest = {
-  target: { _tag: "Gemini", model: "gemini-4-neon" },
+  target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
   prompt: "Hello Gemini",
   cwd: "/tmp/project",
   mode: "plan",
@@ -210,8 +224,8 @@ describe("GeminiAdapter", () => {
             adapter.runTurn({
               ...baseRequest,
               target: resumed
-                ? { _tag: "Gemini", model: "gemini-4-neon", sessionId }
-                : { _tag: "Gemini", model: "gemini-4-neon" },
+                ? { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon"), sessionId }
+                : { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
               systemPrompt: "Be brief",
             }),
           );
@@ -311,7 +325,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("allow")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalAllow.make({})),
+          ),
         );
       }),
     );
@@ -321,7 +337,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalDeny.make({})),
+          ),
         );
       }),
     );
@@ -377,7 +395,11 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({
             ...baseRequest,
-            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              sessionId: prevSession,
+            },
             mode: "plan",
           }),
         );
@@ -429,7 +451,11 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({
             ...baseRequest,
-            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              sessionId: prevSession,
+            },
             mode: "plan",
           }),
         );
@@ -604,7 +630,7 @@ describe("GeminiAdapter", () => {
           Stream.runCollect(
             adapter.runTurn({
               ...baseRequest,
-              target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+              target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             }),
           ),
         );
@@ -618,6 +644,158 @@ describe("GeminiAdapter", () => {
       expect(err?._tag).toBe("Fail");
       if (err?._tag === "Fail") {
         expect(err.error.reason._tag).toBe("InvalidConfig");
+      }
+    }
+  });
+
+  it("sets default and clamped thought_level via session/set_config_option", async () => {
+    const sentDefault: Array<Record<string, unknown>> = [];
+    const defaultLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-t1",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon" }],
+            },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "high",
+              options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(defaultLines, { onSend: (m) => sentDefault.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runDrain(adapter.runTurn(baseRequest));
+      }),
+    );
+
+    expect(sentDefault[2]?.method).toBe("session/set_config_option");
+    expect(sentDefault[2]?.params).toEqual({
+      sessionId: "gem-t1",
+      configId: "thought_level",
+      value: "medium",
+    });
+
+    // Switching model returns narrower thought_level options; xhigh clamps to high.
+    const sentClamped: Array<Record<string, unknown>> = [];
+    const clampedLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-t2",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              currentValue: "gemini-helium",
+              options: [{ value: "gemini-4-neon" }, { value: "gemini-helium" }],
+            },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "low",
+              options: [
+                { value: "low" },
+                { value: "medium" },
+                { value: "high" },
+                { value: "xhigh" },
+              ],
+            },
+          ],
+        },
+      }),
+      // Response to setting model returns updated configOptions where xhigh is unsupported.
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: "gemini-4-neon" },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "low",
+              options: [{ value: "low" }, { value: "high" }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(clampedLines, { onSend: (m) => sentClamped.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runDrain(
+          adapter.runTurn({
+            ...baseRequest,
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              thinkingLevel: "xhigh",
+            },
+          }),
+        );
+      }),
+    );
+
+    expect(sentClamped[3]?.method).toBe("session/set_config_option");
+    expect(sentClamped[3]?.params).toEqual({
+      sessionId: "gem-t2",
+      configId: "thought_level",
+      value: "high",
+    });
+  });
+
+  it("formats Gemini quota/usage-limit prompt errors in plain words with reset time", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-rl" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        error: {
+          code: 429,
+          message: "RESOURCE_EXHAUSTED: quota exceeded, resets at 2026-12-29T20:00:00Z",
+        },
+      }),
+    ];
+
+    const exit = await runWithAdapter(
+      () => makeFakeAcp(lines),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.exit(Stream.runCollect(adapter.runTurn(baseRequest)));
+      }),
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = exit.cause.reasons[0];
+      expect(err?._tag).toBe("Fail");
+      if (err?._tag === "Fail") {
+        expect(err.error.reason.message).toContain("Google Antigravity usage limit reached");
+        expect(err.error.reason.message).toContain("Resets");
       }
     }
   });
@@ -754,8 +932,8 @@ describe("GeminiAdapter", () => {
     });
   });
 
-  it("delegates session/request_permission to onApproval in default mode", async () => {
-    const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
+  it("delegates session/request_permission to onRequest in default mode", async () => {
+    const prompts: Array<HarnessPrompt> = [];
     const allowSent: Array<Record<string, unknown>> = [];
     const denySent: Array<Record<string, unknown>> = [];
     const planSent: Array<Record<string, unknown>> = [];
@@ -782,7 +960,7 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "plan" }, (prompt) => {
             prompts.push(prompt);
-            return Effect.succeed("allow");
+            return Effect.succeed(ApprovalAllow.make({}));
           }),
         );
       }),
@@ -801,12 +979,14 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "default" }, (prompt) => {
             prompts.push(prompt);
-            return Effect.succeed("allow");
+            return Effect.succeed(ApprovalAllow.make({}));
           }),
         );
       }),
     );
-    expect(prompts).toEqual([{ toolName: "write_file", input: { path: "x.ts" } }]);
+    expect(prompts).toMatchObject([
+      { _tag: "Approval", toolName: "write_file", input: { path: "x.ts" }, takesDenyReason: false },
+    ]);
     expect(allowSent.find((m) => m.id === 77)).toEqual({
       jsonrpc: "2.0",
       id: 77,
@@ -818,7 +998,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalDeny.make({})),
+          ),
         );
       }),
     );
@@ -829,7 +1011,7 @@ describe("GeminiAdapter", () => {
     });
   });
 
-  it("auto-allows ACP permission requests in auto mode without invoking onApproval", async () => {
+  it("auto-allows ACP permission requests in auto mode without invoking onRequest", async () => {
     let approvalCalls = 0;
     const sent: Array<Record<string, unknown>> = [];
     const lines = [
@@ -854,7 +1036,7 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "auto" }, () => {
             approvalCalls += 1;
-            return Effect.succeed("deny");
+            return Effect.succeed(ApprovalDeny.make({}));
           }),
         );
       }),
@@ -866,6 +1048,179 @@ describe("GeminiAdapter", () => {
       id: 91,
       result: { outcome: { outcome: "selected", optionId: "allow_once" } },
     });
+  });
+
+  it("forks a Gemini session via ACP initialize -> session/fork and closes the process", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let closed = false;
+
+    const fakeLines = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            sessionCapabilities: { resume: {}, fork: {} },
+            _meta: { antigravity: { systemPrompt: { append: true } } },
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: { sessionId: "gem-fork-1" },
+      }),
+    ];
+
+    const forkedId = await runWithAdapter(
+      () =>
+        makeFakeAcp(fakeLines, {
+          onSend: (msg) => sent.push(msg),
+          onClose: () => {
+            closed = true;
+          },
+        }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* adapter.forkSession!(
+          GeminiForkRequest.make({
+            sessionId: SessionId.make("gem-src-1"),
+            cwd: NonBlankString.make("/tmp/project"),
+            systemPrompt: NonBlankString.make("Be brief."),
+          }),
+        );
+      }),
+    );
+
+    expect(forkedId).toBe("gem-fork-1");
+    expect(closed).toBe(true);
+    expect(sent).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/fork",
+        params: {
+          sessionId: "gem-src-1",
+          cwd: "/tmp/project",
+          mcpServers: [],
+          _meta: { antigravity: { systemPrompt: { append: "Be brief." } } },
+        },
+      },
+    ]);
+  });
+
+  it("refuses Gemini fork when ACP does not advertise fork, returns the same id, or errors", async () => {
+    const noForkCap = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { resume: {} } },
+            },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(noForkCap.reason._tag).toBe("InvalidConfig");
+
+    const sameIdErr = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            result: { sessionId: "gem-src-1" },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(sameIdErr.reason._tag).toBe("TurnFailed");
+
+    const rpcErr = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            error: { code: -32603, message: "session not found" },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(rpcErr.reason._tag).toBe("TurnFailed");
+    expect(rpcErr.reason.message).toContain("session not found");
+
+    const wrongHarness = await runWithAdapter(
+      () => makeFakeAcp([]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            ClaudeForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(wrongHarness.reason._tag).toBe("InvalidConfig");
   });
 });
 
@@ -905,5 +1260,255 @@ describe("isTrustedAcpToolTitle", () => {
       expect(isTrustedAcpToolTitle(title, servers)).toBe(false);
     }
     expect(isTrustedAcpToolTitle("update_work_task", [])).toBe(false);
+  });
+
+  it("routes interaction_ permission questions to the user in auto and plan modes and handles dismiss", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-q-perm" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 41,
+        method: "session/request_permission",
+        params: {
+          toolCall: { toolCallId: "interaction_choice_1", title: "Pick a color?" },
+          options: [
+            { optionId: "opt_red", name: "Red", kind: "allow_once" },
+            { optionId: "opt_blue", name: "Blue", kind: "allow_once" },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    for (const mode of ["plan", "default", "auto"] as const) {
+      const sent: Array<Record<string, unknown>> = [];
+      let seenPrompt: HarnessPrompt | undefined;
+      await runWithAdapter(
+        () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runCollect(
+            adapter.runTurn({ ...baseRequest, mode }, (prompt) => {
+              seenPrompt = prompt;
+              return Effect.succeed(
+                QuestionAnswered.make({
+                  answers: [
+                    QuestionAnswer.make({
+                      questionId: NonBlankString.make("interaction_choice_1"),
+                      selectedLabels: [NonBlankString.make("Blue")],
+                    }),
+                  ],
+                }),
+              );
+            }),
+          );
+        }),
+      );
+
+      expect(seenPrompt).toEqual({
+        _tag: "Question",
+        questions: [
+          {
+            id: "interaction_choice_1",
+            header: "Question",
+            question: "Pick a color?",
+            options: [{ label: "Red" }, { label: "Blue" }],
+            multiSelect: false,
+            allowFreeText: false,
+            required: true,
+          },
+        ],
+      });
+      expect(sent.find((m) => m.id === 41)).toEqual({
+        jsonrpc: "2.0",
+        id: 41,
+        result: { outcome: { outcome: "selected", optionId: "opt_blue" } },
+      });
+    }
+
+    const dismissedSent: Array<Record<string, unknown>> = [];
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => dismissedSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, () =>
+            Effect.succeed(QuestionDismissed.make({})),
+          ),
+        );
+      }),
+    );
+    expect(dismissedSent.find((m) => m.id === 41)).toEqual({
+      jsonrpc: "2.0",
+      id: 41,
+      result: { outcome: { outcome: "cancelled" } },
+    });
+  });
+
+  it("advertises form elicitation and handles Antigravity elicitation/create forms in all modes", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-elicit" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 88,
+        method: "elicitation/create",
+        params: {
+          mode: "form",
+          message: "The agent has 2 questions.",
+          requestedSchema: {
+            properties: {
+              q10: {
+                type: "array",
+                title: "Which languages?",
+                items: {
+                  anyOf: [
+                    { const: "1", title: "TypeScript", description: "Typed JS" },
+                    { const: "2", title: "Rust" },
+                  ],
+                },
+              },
+              q10_other: { type: "string", title: "Other" },
+              q2: {
+                type: "string",
+                title: "Which pet?",
+                oneOf: [
+                  { const: "1", title: "Cat" },
+                  { const: "2", title: "Dog" },
+                ],
+              },
+              q2_other: { type: "string", title: "Other" },
+            },
+          },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    const sent: Array<Record<string, unknown>> = [];
+    let seenPrompt: HarnessPrompt | undefined;
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, (prompt) => {
+            seenPrompt = prompt;
+            return Effect.succeed(
+              QuestionAnswered.make({
+                answers: [
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q2"),
+                    selectedLabels: [NonBlankString.make("Dog")],
+                  }),
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q10"),
+                    selectedLabels: [NonBlankString.make("TypeScript")],
+                    freeText: "Go",
+                  }),
+                ],
+              }),
+            );
+          }),
+        );
+      }),
+    );
+
+    expect(sent[0]).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
+    });
+    expect(seenPrompt?._tag).toBe("Question");
+    if (seenPrompt?._tag === "Question") {
+      expect(seenPrompt.questions.map((q) => q.id)).toEqual(["q2", "q10"]);
+      expect(seenPrompt.questions[0]?.allowFreeText).toBe(true);
+      expect(seenPrompt.questions[1]?.multiSelect).toBe(true);
+      expect(seenPrompt.questions[1]?.allowFreeText).toBe(true);
+    }
+    expect(sent.find((m) => m.id === 88)).toEqual({
+      jsonrpc: "2.0",
+      id: 88,
+      result: {
+        action: "accept",
+        content: {
+          q2: "2",
+          q10: ["1"],
+          q10_other: "Go",
+        },
+      },
+    });
+
+    const dismissedSent: Array<Record<string, unknown>> = [];
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => dismissedSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan" }, () =>
+            Effect.succeed(QuestionDismissed.make({})),
+          ),
+        );
+      }),
+    );
+    expect(dismissedSent.find((m) => m.id === 88)).toEqual({
+      jsonrpc: "2.0",
+      id: 88,
+      result: { action: "decline" },
+    });
+  });
+
+  it("skips the prompt for an already allowed call in default mode, but still denies it in plan mode", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-always" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 61,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "ls", kind: "execute", rawInput: { CommandLine: "ls" } },
+          options: [
+            { optionId: "allow", kind: "allow_once", name: "Allow" },
+            { optionId: "deny", kind: "reject_once", name: "Deny" },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+    const grants = [
+      AcpAllowCallGrant.make({
+        kind: NonBlankString.make("execute"),
+        subject: NonBlankString.make(JSON.stringify(["ls", ""])),
+      }),
+    ];
+    const replyIn = async (mode: "default" | "plan") => {
+      const sent: Array<Record<string, unknown>> = [];
+      let prompted = false;
+      await runWithAdapter(
+        () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runDrain(
+            adapter.runTurn({ ...baseRequest, mode, grants }, () => {
+              prompted = true;
+              return Effect.succeed(ApprovalAllow.make({}));
+            }),
+          );
+        }),
+      );
+      return { prompted, result: sent.find((m) => m.id === 61)?.result };
+    };
+
+    expect(await replyIn("default")).toEqual({
+      prompted: false,
+      result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(await replyIn("plan")).toEqual({
+      prompted: false,
+      result: { outcome: { outcome: "selected", optionId: "deny" } },
+    });
   });
 });

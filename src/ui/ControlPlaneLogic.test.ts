@@ -1,16 +1,28 @@
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Effect, Layer, Record, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
+import {
+  HarnessCommandsReady,
+  HarnessUsageAvailable,
+  HarnessUsageSnapshot,
+  HarnessUsageUnavailable,
+  SlashCommandOption,
+  usageWarningsOf,
+} from "../harness/controlsSchema.ts";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { STARTER_ROLES } from "../orchestrator/roles.ts";
 import {
+  NonBlankString,
   SessionId,
   SessionReady,
   TextDelta,
   ToolCallId,
   TurnCompleted,
+  UsageWindow,
 } from "../harness/schema.ts";
+import { ApprovalAllow, QuestionItem } from "../harness/userRequests.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
@@ -23,6 +35,7 @@ import {
   BotConfig,
   ChatSession,
   ProjectConfig,
+  RateLimitObserved,
   RoleId,
   TaskId,
   TaskRecord,
@@ -31,6 +44,10 @@ import {
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
+  ToolCallFailed,
+  ToolCallInterrupted,
+  ToolCallSucceeded,
+  ToolCallTrace,
   ExternalTaskSource,
   LocalTaskSource,
   UserActor,
@@ -57,18 +74,27 @@ import {
   UpdateChatSession,
   ImportJiraIssues,
   LinkJiraProject,
+  LoadHarnessModels,
+  LoadHarnessUsage,
   LoadJiraLinks,
   LoadJiraProjects,
   LoadJiraStatuses,
+  LoadRoutines,
+  LoadSlashCommands,
   SyncJiraCopies,
   UnlinkJiraProject,
   LoadSnapshot,
+  LoadTaskTrace,
   PreviewJiraIssue,
+  QuestionRequestDraft,
   SearchJira,
   RegisterBot,
   RegisterProject,
   DispatchWorkTask,
   ResolveApproval,
+  UpdateWorkTask,
+  activeSlashMenu,
+  isQuestionDraftReady,
 } from "./ControlPlaneLogic.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
@@ -108,6 +134,27 @@ const geminiBot = decodeBot({
 });
 
 describe("ControlPlaneLogic", () => {
+  it("lets optional questions be skipped but needs the required ones and at least one answer", () => {
+    const question = (id: string, required: boolean) =>
+      QuestionItem.make({
+        id: NonBlankString.make(id),
+        question: NonBlankString.make(`${id}?`),
+        options: [],
+        multiSelect: false,
+        allowFreeText: true,
+        required,
+      });
+    const draft = (answers: Record.ReadonlyRecord<string, string>) =>
+      QuestionRequestDraft.make({
+        answers: Record.map(answers, (freeText) => ({ selectedLabels: [], freeText })),
+      });
+    const [must, may] = [question("must", true), question("may", false)];
+    expect(isQuestionDraftReady([must, may], draft({ must: "yes" }))).toBe(true);
+    expect(isQuestionDraftReady([must, may], draft({ may: "yes" }))).toBe(false);
+    expect(isQuestionDraftReady([may], draft({ may: "  " }))).toBe(false);
+    expect(isQuestionDraftReady([may], draft({ may: "yes" }))).toBe(true);
+  });
+
   it("loads snapshot, delegates trimmed prompt, and applies streaming events", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -125,7 +172,12 @@ describe("ControlPlaneLogic", () => {
           }),
         );
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
-        expect(s.subscriptions).toEqual(["orchestrator-events", "jira-copies", "routines-changed"]);
+        expect(s.subscriptions).toEqual([
+          "orchestrator-events",
+          "jira-copies",
+          "routines-changed",
+          "harness-models-init",
+        ]);
 
         // Blank prompt is ignored
         s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "   " })).send(
@@ -250,7 +302,8 @@ describe("ControlPlaneLogic", () => {
         expect(s.pending).toHaveLength(0);
         s.send(ControlPlaneMessage.ChangedEditName({ value: " @renamed " }))
           .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-helium" }))
-          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-9" }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Bogus/gemini-9" }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/   " }))
           .send(ControlPlaneMessage.SubmittedEdit())
           .expectExact(UpdateBot);
         expect(s.pending[0]?.command.args).toEqual({
@@ -431,7 +484,12 @@ describe("ControlPlaneLogic", () => {
         const approvalId = decodeApprovalId("approval-1");
         const taskId = decodeTaskId("task-1");
 
-        s.send(ControlPlaneMessage.RequestedApproval({ approvalId, decision: "allow" }))
+        s.send(
+          ControlPlaneMessage.RequestedApproval({
+            approvalId,
+            response: ApprovalAllow.make({}),
+          }),
+        )
           .expectExact(ResolveApproval)
           .resolve(
             ResolveApproval,
@@ -481,33 +539,66 @@ describe("ControlPlaneLogic", () => {
         )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId, name: "Bash" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId,
+                name: "Bash",
+                input: { text: '{"cmd":"ls"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId, name: "Bash" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId,
+                name: "Bash",
+                input: { text: '{"cmd":"ls"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolFinished.make({ taskId, toolCallId, ok: true }),
+              event: TaskToolFinished.make({
+                taskId,
+                toolCallId,
+                outcome: ToolCallSucceeded.make({ detail: { text: "ok", clipped: false } }),
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId: failedToolCallId, name: "Edit" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId: failedToolCallId,
+                name: "Edit",
+                input: { text: '{"file":"a.ts"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolFinished.make({ taskId, toolCallId: failedToolCallId, ok: false }),
+              event: TaskToolFinished.make({
+                taskId,
+                toolCallId: failedToolCallId,
+                outcome: ToolCallFailed.make({ error: { text: "denied", clipped: false } }),
+              }),
             }),
           );
 
-        expect(s.model.toolTraces[taskId]).toEqual([
-          { toolCallId, name: "Bash", status: "succeeded" },
-          { toolCallId: failedToolCallId, name: "Edit", status: "failed" },
+        expect(s.model.toolTraces[taskId]?.entries).toEqual([
+          {
+            toolCallId,
+            name: "Bash",
+            input: { text: '{"cmd":"ls"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "ok", clipped: false } },
+          },
+          {
+            toolCallId: failedToolCallId,
+            name: "Edit",
+            input: { text: '{"file":"a.ts"}', clipped: false },
+            outcome: { _tag: "Failed", error: { text: "denied", clipped: false } },
+          },
         ]);
 
         const subagentUpdate = (status: string, totalTokens: number) =>
@@ -523,9 +614,17 @@ describe("ControlPlaneLogic", () => {
           { id: "sub-1", description: "Find callers", status: "completed", totalTokens: 1200 },
         ]);
 
-        s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" })).send(
-          ControlPlaneMessage.OpenedTask({ taskId }),
-        );
+        s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" }))
+          .send(ControlPlaneMessage.SelectedRoutinesView())
+          .resolve(
+            LoadRoutines,
+            ControlPlaneMessage.LoadedRoutines({
+              result: { routinesDir: "/tmp/routines", routines: [], loadErrors: [] },
+            }),
+          )
+          .send(ControlPlaneMessage.OpenedTask({ taskId }));
+        // The "Needs you" banner shows on every page, so opening a run also leaves Routines or Usage.
+        expect(s.model.workspaceArea).toBe("projects");
         // Runs belong to a bot's session, so opening one jumps to that bot on the Sessions tab
         expect(s.model.sidebarTab).toBe("sessions");
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
@@ -592,7 +691,9 @@ describe("ControlPlaneLogic", () => {
           },
         });
 
-        s.send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
+        s.send(
+          ControlPlaneMessage.ChangedNewBotField({ field: "model", value: "Gemini/gemini-4-neon" }),
+        )
           .send(
             ControlPlaneMessage.ChangedNewBotField({
               field: "systemPrompt",
@@ -761,6 +862,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
     const rpcServerLayer = OrchestratorRpcHandlersLayer.pipe(
       Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -1368,6 +1470,469 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         );
         s.resolve(LoadJiraStatuses, xyzStatuses);
         s.resolve(SearchJira, listed("z", []));
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("handles work task status updates, send-back comments (including BotBusy failure), and active-run guard", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const doneRunId = decodeTaskId("task-10");
+        const activeRunId = decodeTaskId("task-11");
+        const inReviewTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-10"),
+          projectId: mainProject.id,
+          title: "Implement trace view",
+          description: "",
+          status: "in_review",
+          source: LocalTaskSource.make({}),
+          assignedBotId: claudeBot.id,
+          details: "Done!",
+          activity: [
+            WorkTaskDispatchedActivity.make({
+              at: 10,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: doneRunId,
+            }),
+          ],
+          updatedAt: 10,
+        });
+        const doneRun = TaskRecord.make({
+          id: doneRunId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: {
+            _tag: "Done",
+            prompt: "Do it",
+            output: "Done!",
+            answerStart: 0,
+            sessionId: decodeSessionId("s-10"),
+          },
+          toolCount: 2,
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [inReviewTask],
+            tasks: [doneRun],
+          }),
+        );
+        // Startup never eagerly loads traces
+        expect(s.pending).toHaveLength(0);
+
+        s.send(ControlPlaneMessage.OpenedWorkTask({ workTaskId: inReviewTask.id }));
+
+        // Blank send-back comment is rejected locally
+        s.send(ControlPlaneMessage.ChangedSendBackComment({ value: "   " })).send(
+          ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id }),
+        );
+        expect(s.pending).toHaveLength(0);
+        expect(s.model.error).toContain("comment");
+
+        // Non-blank comment dispatches with session: "resume"; failure keeps the typed comment
+        s.send(ControlPlaneMessage.ChangedSendBackComment({ value: "Fix null check" }))
+          .send(ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id }))
+          .expectExact(DispatchWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: {
+            workTaskId: inReviewTask.id,
+            botId: claudeBot.id,
+            session: "resume",
+            note: "Fix null check",
+          },
+        });
+        s.resolve(DispatchWorkTask, ControlPlaneMessage.CommandFailed({ message: "BotBusy" }));
+        expect(s.model.error).toBe("BotBusy");
+        expect(s.model.sendBackComment).toBe("Fix null check");
+
+        // Retry succeeds and clears the typed comment
+        s.send(ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id })).expectExact(
+          DispatchWorkTask,
+        );
+        const dispatchedTask = WorkTask.make({
+          ...inReviewTask,
+          status: "in_progress",
+          activity: [
+            ...inReviewTask.activity,
+            WorkTaskDispatchedActivity.make({
+              at: 20,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: activeRunId,
+            }),
+          ],
+          updatedAt: 20,
+        });
+        s.resolve(
+          DispatchWorkTask,
+          ControlPlaneMessage.WorkTaskDispatched({
+            workTask: dispatchedTask,
+            taskId: activeRunId,
+          }),
+        );
+        expect(s.model.sendBackComment).toBe("");
+
+        // While the active run is Running, status updates are ignored
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: activeRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: { _tag: "Running", prompt: "Fix null check" },
+              }),
+            }),
+          }),
+        ).send(
+          ControlPlaneMessage.RequestedWorkTaskStatus({
+            workTaskId: inReviewTask.id,
+            status: "done",
+          }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // Once the run finishes, Accept (done) and Reopen (todo) fire UpdateWorkTask
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: activeRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Done",
+                  prompt: "Fix null check",
+                  output: "Fixed",
+                  answerStart: 0,
+                  sessionId: decodeSessionId("s-10"),
+                },
+              }),
+            }),
+          }),
+        )
+          .send(
+            ControlPlaneMessage.RequestedWorkTaskStatus({
+              workTaskId: inReviewTask.id,
+              status: "done",
+            }),
+          )
+          .expectExact(UpdateWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { id: inReviewTask.id, status: "done" },
+        });
+        const acceptedTask = WorkTask.make({ ...dispatchedTask, status: "done", updatedAt: 30 });
+        s.resolve(UpdateWorkTask, ControlPlaneMessage.WorkTaskSaved({ workTask: acceptedTask }));
+        expect(s.model.workTasks[0]?.status).toBe("done");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("merges loaded and overlapping live tool traces without duplicating, losing, or regressing calls", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const taskId = decodeTaskId("task-overlap");
+        const tc1 = decodeToolCallId("tc-1");
+        const tc2 = decodeToolCallId("tc-2");
+        const tc3 = decodeToolCallId("tc-3");
+
+        const runningTask = TaskRecord.make({
+          id: taskId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: { _tag: "Running", prompt: "Analyze" },
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [runningTask],
+          }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // User opens the run's trace -> LoadTaskTrace is in flight
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId }))
+          .expectExact(LoadTaskTrace)
+          .keepPending(LoadTaskTrace);
+
+        // While LoadTaskTrace is in flight:
+        // - tc-2 finishes live (even though the client hasn't seen tc-2's TaskToolStarted yet!)
+        // - tc-3 starts live
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskToolFinished.make({
+              taskId,
+              toolCallId: tc2,
+              outcome: ToolCallSucceeded.make({ detail: { text: "live detail", clipped: false } }),
+            }),
+          }),
+        )
+          .keepPending(LoadTaskTrace)
+          .send(
+            ControlPlaneMessage.ReceivedEvent({
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId: tc3,
+                name: "Edit",
+                input: { text: '{"file":"x.ts"}', clipped: false },
+              }),
+            }),
+          );
+
+        // LoadTaskTrace returns an older DB snapshot: tc-1 Succeeded, tc-2 still Running
+        s.resolve(
+          LoadTaskTrace,
+          ControlPlaneMessage.LoadedTaskTrace({
+            taskId,
+            traces: [
+              ToolCallTrace.make({
+                toolCallId: tc1,
+                name: "Read",
+                input: { text: '{"file":"a.ts"}', clipped: false },
+                outcome: ToolCallSucceeded.make({ detail: { text: "a", clipped: false } }),
+              }),
+              ToolCallTrace.make({
+                toolCallId: tc2,
+                name: "Bash",
+                input: { text: '{"cmd":"test"}', clipped: false },
+                outcome: { _tag: "Running" },
+              }),
+            ],
+          }),
+        );
+
+        // Merged in exact order: tc-1 (Succeeded), tc-2 (upgraded to live Succeeded!), tc-3 (Running)
+        expect(s.model.toolTraces[taskId]?.entries).toEqual([
+          {
+            toolCallId: tc1,
+            name: "Read",
+            input: { text: '{"file":"a.ts"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "a", clipped: false } },
+          },
+          {
+            toolCallId: tc2,
+            name: "Bash",
+            input: { text: '{"cmd":"test"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "live detail", clipped: false } },
+          },
+          {
+            toolCallId: tc3,
+            name: "Edit",
+            input: { text: '{"file":"x.ts"}', clipped: false },
+            outcome: { _tag: "Running" },
+          },
+        ]);
+
+        // Collapsing and reopening once loaded does NOT re-fetch
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId })).send(
+          ControlPlaneMessage.ToggledRunTrace({ taskId }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // A trace the user collapsed stays collapsed while the bot keeps calling tools
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId })).send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskToolStarted.make({
+              taskId,
+              toolCallId: decodeToolCallId("tc-4"),
+              name: "Read",
+              input: { text: "{}", clipped: false },
+            }),
+          }),
+        );
+        expect(s.model.toolTraces[taskId]?.open).toBe(false);
+        expect(s.model.toolTraces[taskId]?.entries).toHaveLength(4);
+
+        // If the task transitions to Cancelled, any still-Running tool call becomes Interrupted
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: taskId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: { _tag: "Cancelled", prompt: "Analyze", output: "partial" },
+              }),
+            }),
+          }),
+        );
+        expect(s.model.toolTraces[taskId]?.entries[2]?.outcome).toEqual(
+          ToolCallInterrupted.make({}),
+        );
+
+        // Expanding a tool chip and then removing its bot cleans up trace and expanded state
+        s.send(ControlPlaneMessage.ToggledToolCall({ taskId, toolCallId: tc1 }));
+        expect(s.model.expandedToolCalls).toEqual([`${taskId}:${tc1}`]);
+        s.send(ControlPlaneMessage.BotRemoved({ botId: claudeBot.id }));
+        expect(s.model.toolTraces[taskId]).toBeUndefined();
+        expect(s.model.expandedToolCalls).toEqual([]);
+
+        // Failed trace load resets open/loadStatus so the user can retry
+        const retryId = decodeTaskId("task-retry");
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId: retryId }))
+          .expectExact(LoadTaskTrace)
+          .resolve(
+            LoadTaskTrace,
+            ControlPlaneMessage.TaskTraceLoadFailed({ taskId: retryId, message: "offline" }),
+          );
+        expect(s.model.toolTraces[retryId]).toEqual({
+          entries: [],
+          pendingFinishes: {},
+          loadStatus: "idle",
+          open: false,
+        });
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId: retryId }))
+          .expectExact(LoadTaskTrace)
+          .resolve(
+            LoadTaskTrace,
+            ControlPlaneMessage.LoadedTaskTrace({ taskId: retryId, traces: [] }),
+          );
+        expect(s.model.toolTraces[retryId]?.loadStatus).toBe("loaded");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("loads slash commands lazily per harness+cwd, navigates/accepts/dismisses, and gates usage refresh to the Usage view", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot, geminiBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        // Typing '/' triggers LoadSlashCommands once for (claude, /tmp/project).
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/" })).expectExact(LoadSlashCommands);
+        expect(s.pending[0]?.command.args).toEqual({
+          harness: "claude",
+          cwd: mainProject.cwd,
+          refresh: false,
+        });
+        s.resolve(
+          LoadSlashCommands,
+          ControlPlaneMessage.LoadedSlashCommands({
+            harness: "claude",
+            cwd: mainProject.cwd,
+            list: HarnessCommandsReady.make({
+              commands: [
+                SlashCommandOption.make({
+                  name: NonBlankString.make("compact"),
+                  description: "Compact conversation",
+                }),
+                SlashCommandOption.make({
+                  name: NonBlankString.make("code-review"),
+                  description: "Review diff",
+                }),
+                SlashCommandOption.make({
+                  name: NonBlankString.make("code"),
+                  description: "Write it",
+                }),
+              ],
+              fetchedAt: 100,
+            }),
+          }),
+        );
+
+        // Filtering and cycling selection works; cached commands do not re-fetch.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
+        expect(s.pending).toHaveLength(0);
+        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
+          "compact",
+          "code-review",
+          "code",
+        ]);
+        // An exact name comes first, wherever the harness listed it.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/code" }));
+        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
+          "code",
+          "code-review",
+        ]);
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
+        s.send(ControlPlaneMessage.MovedSlashSelection({ delta: 1 }));
+        expect(activeSlashMenu(s.model).activeIndex).toBe(1);
+        s.send(ControlPlaneMessage.AcceptedSlashCommand());
+        expect(s.model.prompt).toBe("/code-review ");
+        expect(activeSlashMenu(s.model).open).toBe(false);
+
+        // Escape dismisses; ordinary text never opens the menu.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/c" }));
+        expect(activeSlashMenu(s.model).open).toBe(true);
+        s.send(ControlPlaneMessage.DismissedSlashMenu());
+        expect(activeSlashMenu(s.model).open).toBe(false);
+
+        // Usage view refreshes on open and enables usage-view-refresh ONLY while open.
+        expect(s.subscriptions).not.toContain("usage-view-refresh");
+        s.send(ControlPlaneMessage.SelectedUsageView()).expectExact(LoadHarnessUsage);
+        expect(s.subscriptions).toContain("usage-view-refresh");
+        s.resolve(
+          LoadHarnessUsage,
+          ControlPlaneMessage.LoadedHarnessUsage({
+            usage: HarnessUsageSnapshot.make({
+              claude: HarnessUsageAvailable.make({
+                windows: [
+                  UsageWindow.make({
+                    id: NonBlankString.make("five_hour"),
+                    label: NonBlankString.make("5-hour session"),
+                    usedPercent: 30,
+                    limitHit: false,
+                  }),
+                ],
+                plan: NonBlankString.make("Team"),
+                checkedAt: 500,
+              }),
+              gemini: HarnessUsageUnavailable.make({
+                reason: NonBlankString.make("Sign in with Google."),
+                checkedAt: 500,
+              }),
+            }),
+          }),
+        );
+
+        // Leaving Usage view removes the refresh subscription (zero background polling).
+        s.send(ControlPlaneMessage.SelectedProject({ projectId: mainProject.id }));
+        expect(s.subscriptions).not.toContain("usage-view-refresh");
+
+        // Live RateLimitObserved updates harnessUsage and triggers warnings at >= 80%.
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: RateLimitObserved.make({
+              harness: "claude",
+              window: UsageWindow.make({
+                id: NonBlankString.make("five_hour"),
+                label: NonBlankString.make("5-hour session"),
+                usedPercent: 85,
+                resetsAt: 1800000000000,
+                limitHit: false,
+              }),
+              observedAt: 600,
+            }),
+          }),
+        );
+        expect(usageWarningsOf(s.model.harnessUsage)).toHaveLength(1);
+
+        // Manual model refresh dispatches LoadHarnessModels({ refresh: true }).
+        s.send(ControlPlaneMessage.RequestedRefreshModels()).expectExact(LoadHarnessModels);
+        expect(s.pending[0]?.command.args).toEqual({ refresh: true });
+        s.resolve(
+          LoadHarnessModels,
+          ControlPlaneMessage.LoadedHarnessModels({ catalog: s.model.harnessCatalog }),
+        );
       }).pipe(Effect.scoped),
     );
   });

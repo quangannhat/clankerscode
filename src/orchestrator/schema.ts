@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
-  ApprovalDecision,
   ContextUsage,
   HarnessTarget,
   NonBlankString,
@@ -10,7 +10,16 @@ import {
   SessionSetup,
   Subagent,
   ToolCallId,
+  UsageHarnessId,
+  UsageWindow,
 } from "../harness/schema.ts";
+import {
+  AlwaysAllowOffer,
+  DefaultFalse,
+  QuestionItem,
+  SessionGrant,
+  UserResponse,
+} from "../harness/userRequests.ts";
 
 export const ProjectId = Schema.NonEmptyString.pipe(Schema.brand("ProjectId"));
 export type ProjectId = typeof ProjectId.Type;
@@ -275,6 +284,21 @@ export const ChatSessionOwner = Schema.Union([
 ]);
 export type ChatSessionOwner = typeof ChatSessionOwner.Type;
 
+/** Where a forked conversation branched from, captured as a snapshot at fork time. */
+export const ForkedFromBot = Schema.TaggedStruct("Bot", {
+  sourceSessionId: ChatSessionId,
+  sourceBotId: BotId,
+  sourceName: NonBlankString,
+  forkedAt: Schema.Finite,
+});
+export const ForkedFromOneOff = Schema.TaggedStruct("OneOff", {
+  sourceSessionId: ChatSessionId,
+  sourceName: NonBlankString,
+  forkedAt: Schema.Finite,
+});
+export const ForkOrigin = Schema.Union([ForkedFromBot, ForkedFromOneOff]);
+export type ForkOrigin = typeof ForkOrigin.Type;
+
 /** First-class conversation/context window decoupled from bot templates. */
 export const ChatSession = Schema.Struct({
   id: ChatSessionId,
@@ -288,11 +312,26 @@ export const ChatSession = Schema.Struct({
   /** The bot's notes as this conversation last saw them; unset until its first turn. */
   notesSeen: Schema.optionalKey(BotNotes),
   contextUsage: Schema.optionalKey(ContextUsage),
+  /** Present when this one-off chat was forked from another conversation. */
+  forkedFrom: Schema.optionalKey(ForkOrigin),
+  /** Conversation-scoped always-allow grants; cleared when the conversation resets or switches harness. */
+  grants: Schema.Array(SessionGrant).pipe(
+    Schema.withConstructorDefault(Effect.succeed([])),
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  /** True once the user approved a plan to leave plan mode for this conversation. */
+  planApproved: DefaultFalse,
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
 });
 export type ChatSession = typeof ChatSession.Type;
+
+export const ForkChatSessionInput = Schema.Struct({
+  chatSessionId: ChatSessionId,
+  title: Schema.optionalKey(NonBlankString),
+});
+export type ForkChatSessionInput = typeof ForkChatSessionInput.Type;
 
 export const CreateChatSessionInput = Schema.Struct({
   projectId: ProjectId,
@@ -336,14 +375,43 @@ export const ApprovalOwner = Schema.Union([
 ]);
 export type ApprovalOwner = typeof ApprovalOwner.Type;
 
-export const PendingApproval = Schema.Struct({
+export const PendingApprovalRequest = Schema.Struct({
+  /** Legacy persisted approval rows had no `_tag` and decode as `"Approval"`. */
+  _tag: Schema.tag("Approval").pipe(Schema.withDecodingDefaultKey(Effect.succeed("Approval"))),
   id: ApprovalId,
   taskId: TaskId,
   owner: ApprovalOwner,
   toolName: NonBlankString,
   input: Schema.Unknown,
+  alwaysAllow: Schema.optionalKey(AlwaysAllowOffer),
+  takesDenyReason: DefaultFalse,
 });
-export type PendingApproval = typeof PendingApproval.Type;
+export type PendingApprovalRequest = typeof PendingApprovalRequest.Type;
+
+export const PendingQuestionRequest = Schema.TaggedStruct("Question", {
+  id: ApprovalId,
+  taskId: TaskId,
+  owner: ApprovalOwner,
+  questions: Schema.NonEmptyArray(QuestionItem),
+});
+export type PendingQuestionRequest = typeof PendingQuestionRequest.Type;
+
+export const PendingPlanRequest = Schema.TaggedStruct("Plan", {
+  id: ApprovalId,
+  taskId: TaskId,
+  owner: ApprovalOwner,
+  plan: NonBlankString,
+  canApprove: Schema.Boolean,
+});
+export type PendingPlanRequest = typeof PendingPlanRequest.Type;
+
+/** Discriminated union of every pending user interaction on a running task. */
+export const PendingRequest = Schema.Union([
+  PendingQuestionRequest,
+  PendingPlanRequest,
+  PendingApprovalRequest,
+]);
+export type PendingRequest = typeof PendingRequest.Type;
 
 export const TaskBotOwner = Schema.TaggedStruct("Bot", {
   botId: BotId,
@@ -363,7 +431,7 @@ export const TaskRunning = Schema.TaggedStruct("Running", {
 
 export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
   prompt: NonBlankString,
-  approvals: Schema.NonEmptyArray(PendingApproval),
+  approvals: Schema.NonEmptyArray(PendingRequest),
   sessionId: Schema.optionalKey(SessionId),
 });
 
@@ -398,12 +466,92 @@ export const TaskState = Schema.Union([
 ]);
 export type TaskState = typeof TaskState.Type;
 
+/** Max stored characters for a tool call's formatted input. */
+export const MAX_TOOL_INPUT_CHARS = 8_000;
+/** Max stored characters for a tool call's result detail or error. */
+export const MAX_TOOL_RESULT_CHARS = 16_000;
+
+export const ClippedText = Schema.Struct({
+  text: Schema.String,
+  clipped: Schema.Boolean,
+});
+export type ClippedText = typeof ClippedText.Type;
+
+export const clipText = (text: string, max: number): ClippedText =>
+  text.length > max ? { text: text.slice(0, max), clipped: true } : { text, clipped: false };
+
+export const formatToolInput = (input: unknown): ClippedText => {
+  let raw: string;
+  if (Predicate.isString(input)) {
+    raw = input;
+  } else if (Predicate.isUndefined(input)) {
+    raw = "";
+  } else {
+    try {
+      raw = JSON.stringify(input, null, 2) ?? String(input);
+    } catch {
+      raw = String(input);
+    }
+  }
+  return clipText(raw, MAX_TOOL_INPUT_CHARS);
+};
+
+export const ToolCallRunning = Schema.TaggedStruct("Running", {});
+export const ToolCallSucceeded = Schema.TaggedStruct("Succeeded", {
+  detail: Schema.optionalKey(ClippedText),
+});
+export const ToolCallFailed = Schema.TaggedStruct("Failed", {
+  error: ClippedText,
+});
+export const ToolCallInterrupted = Schema.TaggedStruct("Interrupted", {});
+
+export const ToolCallFinishedOutcome = Schema.Union([
+  ToolCallSucceeded,
+  ToolCallFailed,
+  ToolCallInterrupted,
+]);
+export type ToolCallFinishedOutcome = typeof ToolCallFinishedOutcome.Type;
+
+export const ToolCallOutcome = Schema.Union([
+  ToolCallRunning,
+  ToolCallSucceeded,
+  ToolCallFailed,
+  ToolCallInterrupted,
+]);
+export type ToolCallOutcome = typeof ToolCallOutcome.Type;
+
+export const ToolCallTrace = Schema.Struct({
+  toolCallId: ToolCallId,
+  name: Schema.NonEmptyString,
+  input: ClippedText,
+  outcome: ToolCallOutcome,
+});
+export type ToolCallTrace = typeof ToolCallTrace.Type;
+
+/** Marks a turn copied into a fork from its source conversation at fork time. */
+export const InheritedTurnOrigin = Schema.Struct({
+  sourceTaskId: TaskId,
+  sourceSessionId: ChatSessionId,
+  sourceName: NonBlankString,
+});
+export type InheritedTurnOrigin = typeof InheritedTurnOrigin.Type;
+
 export const TaskRecord = Schema.Struct({
   id: TaskId,
   owner: TaskOwner,
   state: TaskState,
+  /** Number of tool calls recorded for this run; set once the run ends. */
+  toolCount: Schema.optionalKey(Schema.Int),
+  /** Set on turns copied into a fork from its source conversation. */
+  inheritedFrom: Schema.optionalKey(InheritedTurnOrigin),
 });
 export type TaskRecord = typeof TaskRecord.Type;
+
+export const ForkChatSessionResult = Schema.Struct({
+  session: ChatSession,
+  copiedTasks: Schema.Array(TaskRecord),
+});
+export type ForkChatSessionResult = typeof ForkChatSessionResult.Type;
 
 export const TaskUpdated = Schema.TaggedStruct("TaskUpdated", {
   task: TaskRecord,
@@ -418,12 +566,13 @@ export const TaskToolStarted = Schema.TaggedStruct("TaskToolStarted", {
   taskId: TaskId,
   toolCallId: ToolCallId,
   name: Schema.NonEmptyString,
+  input: ClippedText,
 });
 
 export const TaskToolFinished = Schema.TaggedStruct("TaskToolFinished", {
   taskId: TaskId,
   toolCallId: ToolCallId,
-  ok: Schema.Boolean,
+  outcome: ToolCallFinishedOutcome,
 });
 
 export const TaskSubagentUpdated = Schema.TaggedStruct("TaskSubagentUpdated", {
@@ -432,12 +581,12 @@ export const TaskSubagentUpdated = Schema.TaggedStruct("TaskSubagentUpdated", {
 });
 
 export const ApprovalRequested = Schema.TaggedStruct("ApprovalRequested", {
-  approval: PendingApproval,
+  approval: PendingRequest,
 });
 
 export const ApprovalResolved = Schema.TaggedStruct("ApprovalResolved", {
   approvalId: ApprovalId,
-  decision: ApprovalDecision,
+  response: UserResponse,
 });
 
 export const WorkTaskUpdated = Schema.TaggedStruct("WorkTaskUpdated", {
@@ -451,12 +600,18 @@ export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
 export const BotSaved = Schema.TaggedStruct("BotSaved", { bot: BotConfig });
 export const RoleSaved = Schema.TaggedStruct("RoleSaved", { role: Role });
 export const RoleRemoved = Schema.TaggedStruct("RoleRemoved", { roleId: RoleId });
+export const RateLimitObserved = Schema.TaggedStruct("RateLimitObserved", {
+  harness: UsageHarnessId,
+  window: UsageWindow,
+  observedAt: Schema.Finite,
+});
 
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
   BotSaved,
   RoleSaved,
   RoleRemoved,
+  RateLimitObserved,
   WorkTaskUpdated,
   ChatSessionUpdated,
   TaskTextDelta,
@@ -523,6 +678,14 @@ export class ApprovalNotFound extends Schema.TaggedError<ApprovalNotFound>()("Ap
   approvalId: ApprovalId,
 }) {}
 
+export class InvalidApprovalResponse extends Schema.TaggedError<InvalidApprovalResponse>()(
+  "InvalidApprovalResponse",
+  {
+    approvalId: ApprovalId,
+    message: Schema.String,
+  },
+) {}
+
 export class ChatSessionNotFound extends Schema.TaggedError<ChatSessionNotFound>()(
   "ChatSessionNotFound",
   { chatSessionId: ChatSessionId },
@@ -543,6 +706,24 @@ export class ChatSessionNotOneOff extends Schema.TaggedError<ChatSessionNotOneOf
   "ChatSessionNotOneOff",
   { chatSessionId: ChatSessionId },
 ) {}
+
+export const ForkRejectionReason = Schema.Literals(["worker_session", "no_harness_session"]);
+export type ForkRejectionReason = typeof ForkRejectionReason.Type;
+
+/** The conversation cannot be forked (e.g., worker session or no harness session yet). */
+export class ChatSessionNotForkable extends Schema.TaggedError<ChatSessionNotForkable>()(
+  "ChatSessionNotForkable",
+  {
+    chatSessionId: ChatSessionId,
+    reason: ForkRejectionReason,
+  },
+) {}
+
+/** Native harness forking failed before the fork was created. */
+export class ForkFailed extends Schema.TaggedError<ForkFailed>()("ForkFailed", {
+  chatSessionId: ChatSessionId,
+  message: Schema.String,
+}) {}
 
 export class AutoTurnLimitReached extends Schema.TaggedError<AutoTurnLimitReached>()(
   "AutoTurnLimitReached",
@@ -565,10 +746,13 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       WorkTaskNotFound,
       WorkTaskBusy,
       ApprovalNotFound,
+      InvalidApprovalResponse,
       ChatSessionNotFound,
       ChatSessionBusy,
       ChatSessionArchived,
       ChatSessionNotOneOff,
+      ChatSessionNotForkable,
+      ForkFailed,
       AutoTurnLimitReached,
     ]),
   },

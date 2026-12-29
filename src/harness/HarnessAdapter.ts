@@ -1,14 +1,9 @@
 import { Context, type Effect } from "effect";
 import type * as Stream from "effect/Stream";
-import type {
-  ApprovalDecision,
-  ApprovalPrompt,
-  HarnessError,
-  HarnessEvent,
-  TurnRequest,
-} from "./schema.ts";
+import type { ForkRequest, HarnessError, HarnessEvent, SessionId, TurnRequest } from "./schema.ts";
+import type { HarnessPrompt, UserResponse } from "./userRequests.ts";
 
-export type ApprovalHandler = (prompt: ApprovalPrompt) => Effect.Effect<ApprovalDecision>;
+export type UserRequestHandler = (prompt: HarnessPrompt) => Effect.Effect<UserResponse>;
 
 /**
  * Deep seam for executing a single streaming turn against a CLI/SDK harness.
@@ -19,7 +14,8 @@ export class HarnessAdapter extends Context.Service<
   {
     readonly runTurn: (
       request: TurnRequest,
-      onApproval?: ApprovalHandler,
+      onRequest?: UserRequestHandler,
     ) => Stream.Stream<HarnessEvent, HarnessError>;
+    readonly forkSession?: (request: ForkRequest) => Effect.Effect<SessionId, HarnessError>;
   }
 >()("clankerscode/harness/HarnessAdapter") {}
