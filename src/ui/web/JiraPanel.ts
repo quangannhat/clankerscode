@@ -397,7 +397,8 @@ export const JiraPanel = Html.component({
       JiraPanelMessage.PickedIssues({
         keys: picked.includes(key) ? picked.filter((k) => k !== key) : [...picked, key],
       });
-    const says = (text: string) => h.p.attr("role", "status").class("jira-note").children(text);
+    const says = (text: string) =>
+      h.p.attr("role", "status").class("flush muted text-sm").children(text);
     const fails = (text: string) => h.p.attr("role", "alert").class("jira-error").children(text);
     const linkButton = () => Button(h).class("btn-link");
 
@@ -409,9 +410,9 @@ export const JiraPanel = Html.component({
       options: ReadonlyArray<readonly [A, string]>,
       onPick: (value: A) => typeof JiraPanelMessage.Type,
     ) =>
-      h.fieldset.class("jira-choice").children(
-        h.legend.class("field-label").children(legend),
-        h.div.class("jira-segments").children(
+      h.fieldset.class("stack gap-4 jira-choice").children(
+        h.legend.class("eyebrow").children(legend),
+        h.div.class("box jira-segments").children(
           options.map(([option, label]) =>
             h.label
               .key(option)
@@ -433,7 +434,7 @@ export const JiraPanel = Html.component({
     const statusFilter = () => {
       const known = Option.getOrElse(AsyncResult.value(statuses), () => []);
       if (Predicate.isUndefined(link) || known.length === 0) {
-        return h.div.class("jira-field").children(
+        return h.div.class("stack gap-4 jira-field").children(
           choice(
             "Status",
             "jira-status",
@@ -447,15 +448,17 @@ export const JiraPanel = Html.component({
           ),
           AsyncResult.isInitial(statuses) &&
             statuses.waiting &&
-            h.span.class("jira-note").children(`Loading ${link?.jiraProject} statuses…`),
+            h.span.class("flush muted text-sm").children(`Loading ${link?.jiraProject} statuses…`),
           AsyncResult.isFailure(statuses) &&
-            h.span.class("jira-note").children(`Couldn't load statuses: ${failureOf(statuses)}`),
+            h.span
+              .class("flush muted text-sm")
+              .children(`Couldn't load statuses: ${failureOf(statuses)}`),
         );
       }
       const ticked = tickedStatuses(filter.status, known);
-      return h.fieldset.class("jira-choice jira-statuses").children(
-        h.legend.class("field-label").children(`Status in ${link.jiraProject}`),
-        h.div.class("jira-status-chips").children(
+      return h.fieldset.class("stack gap-4 jira-choice jira-statuses").children(
+        h.legend.class("eyebrow").children(`Status in ${link.jiraProject}`),
+        h.div.class("row wrap gap-6").children(
           known.map(({ name, category }) =>
             h.label
               .key(name)
@@ -495,7 +498,7 @@ export const JiraPanel = Html.component({
       const line = (text: string, refresh?: string) =>
         h.p
           .attr("aria-label", "Sync")
-          .class("jira-sync")
+          .class("row wrap jira-sync")
           .children(
             h.span.children(text),
             refresh &&
@@ -564,8 +567,8 @@ export const JiraPanel = Html.component({
       ) => Option.getOrUndefined(Option.map(decodeJiraProjectKey(value), message));
       return h.div.class("jira-projects").children(
         link &&
-          h.div.class("jira-field").children(
-            h.label.class("field-label").attr("for", "jira-project").children("Jira project"),
+          h.div.class("stack gap-4 jira-field").children(
+            h.label.class("eyebrow").attr("for", "jira-project").children("Jira project"),
             h.select
               .id("jira-project")
               .class("jira-select")
@@ -582,8 +585,8 @@ export const JiraPanel = Html.component({
               ),
             syncLine(link),
           ),
-        h.div.class("jira-field").children(
-          h.label.class("field-label").attr("for", "jira-link").children("Sync another project"),
+        h.div.class("stack gap-4 jira-field").children(
+          h.label.class("eyebrow").attr("for", "jira-link").children("Sync another project"),
           h.select
             .id("jira-link")
             .class("jira-select")
@@ -624,7 +627,9 @@ export const JiraPanel = Html.component({
               ),
             ),
           AsyncResult.isFailure(projects) &&
-            h.p.class("jira-note").children(`Couldn't list projects: ${failureOf(projects)}`),
+            h.p
+              .class("flush muted text-sm")
+              .children(`Couldn't list projects: ${failureOf(projects)}`),
         ),
       );
     };
@@ -643,7 +648,7 @@ export const JiraPanel = Html.component({
       return h.li
         .key(issue.key)
         .class(
-          "jira-row",
+          "gap-8 jira-row",
           isImported && "jira-row-imported",
           isPicked && "jira-row-picked",
           isPreviewed && "jira-row-previewed",
@@ -659,12 +664,12 @@ export const JiraPanel = Html.component({
                 .checked(isPicked)
                 .on("change", () => pick(issue.key)),
           Button(h)
-            .class("jira-row-main")
+            .class("stack gap-3 jira-row-main")
             .attr("aria-pressed", isPreviewed ? "true" : "false")
             .on("click", JiraPanelMessage.PreviewedIssue({ key: issue.key }))
             .children(
               h.span
-                .class("jira-row-top")
+                .class("row wrap gap-6")
                 .children(
                   h.span.class("jira-key").children(issue.key),
                   h.span.class("chip").children(issue.status),
@@ -680,7 +685,7 @@ export const JiraPanel = Html.component({
       issues.length === 0
         ? says("Nothing matches. Try Anyone or Any status, or fewer words.")
         : h.div
-            .class("jira-results")
+            .class("stack gap-8")
             .children(
               h.p
                 .class("jira-source")
@@ -691,11 +696,11 @@ export const JiraPanel = Html.component({
                 ),
               h.ul
                 .attr("aria-label", "Jira work items")
-                .class("jira-list")
+                .class("stack gap-2 plain")
                 .children(issues.map(issueRow)),
               truncated &&
                 h.p
-                  .class("jira-note")
+                  .class("flush muted text-sm")
                   .children(
                     `Showing the newest ${issues.length}. Pick a project or add words to see others.`,
                   ),
@@ -727,16 +732,16 @@ export const JiraPanel = Html.component({
       const key = model.previewed?.key;
       if (Predicate.isUndefined(key)) {
         return h.p
-          .class("jira-note jira-preview-empty")
+          .class("flush muted text-sm jira-preview-empty")
           .children("Click a work item to read it here.");
       }
       if (AsyncResult.isFailure(preview)) return fails(`Can't open ${key}: ${failureOf(preview)}`);
       if (AsyncResult.isInitial(preview)) return says(`Loading ${key}…`);
       const issue = preview.value;
       const isPicked = picked.includes(issue.key);
-      return h.article.class("jira-preview-body").children(
+      return h.article.class("stack gap-10 jira-preview-body").children(
         h.div
-          .class("jira-row-top")
+          .class("row wrap gap-6")
           .children(
             h.span.class("jira-key").children(issue.key),
             h.span.class("chip").children(issue.status),
@@ -751,7 +756,7 @@ export const JiraPanel = Html.component({
         h.h3.class("jira-preview-title").children(summaryOf(issue)),
         h.p.class("jira-meta").children(metaOf(issue)),
         imported.has(issue.key)
-          ? h.p.class("jira-note").children("Already a task in this project.")
+          ? h.p.class("flush muted text-sm").children("Already a task in this project.")
           : Button(h)
               .class("btn btn-sm", !isPicked && "btn-primary")
               .on("click", pick(issue.key))
@@ -766,7 +771,7 @@ export const JiraPanel = Html.component({
       h.form
         .attr("role", "search")
         .attr("aria-label", "Search Jira")
-        .class("jira-filters")
+        .class("wrap jira-filters")
         .on("submit", search({}))
         .children(
           projectPicker(),
@@ -782,9 +787,9 @@ export const JiraPanel = Html.component({
             (assignee) => search({ assignee }),
           ),
           statusFilter(),
-          h.div.class("jira-field jira-field-grow").children(
-            h.label.class("field-label").attr("for", "jira-text").children("Find"),
-            h.div.class("jira-search-row").children(
+          h.div.class("stack gap-4 jira-field jira-field-grow").children(
+            h.label.class("eyebrow").attr("for", "jira-text").children("Find"),
+            h.div.class("gap-6 jira-search-row").children(
               h.input
                 .id("jira-text")
                 .attr("type", "search")
@@ -809,20 +814,20 @@ export const JiraPanel = Html.component({
             .children(resultsPane()),
           h.section.attr("aria-label", "Preview").class("jira-preview").children(previewPane()),
         ),
-      h.footer.class("jira-dialog-foot").children(
-        h.div.class("jira-foot-left").children(
+      h.footer.class("split gap-12 jira-dialog-foot").children(
+        h.div.class("row gap-10 grow").children(
           note?._tag === "Failed" && fails(`Import failed: ${note.message}`),
           note?._tag === "Skipped" && says(`Already in this project: ${note.keys.join(", ")}`),
           picked.length === 0
-            ? h.span.class("jira-note").children("Nothing picked yet")
+            ? h.span.class("flush muted text-sm").children("Nothing picked yet")
             : h.ul
                 .attr("aria-label", "Picked")
-                .class("jira-picks")
+                .class("wrap gap-4 plain jira-picks")
                 .children(
                   picked.map((key) =>
                     h.li
                       .key(key)
-                      .class("jira-pick-chip")
+                      .class("gap-2 jira-pick-chip")
                       .children(
                         key,
                         Button(h)
@@ -847,7 +852,7 @@ export const JiraPanel = Html.component({
             )
             .children(allFreshPicked ? "Unpick listed" : "Pick all listed"),
         ),
-        h.div.class("row-gap").children(
+        h.div.class("row wrap gap-8").children(
           Button(h).class("btn").on("click", JiraPanelMessage.ClickedCancel()).children("Cancel"),
           Button(h)
             .class("btn btn-primary")

@@ -108,7 +108,7 @@ export const DialogFrame = <M, C extends View.Children<M>>(
                     .children(
                       options.open &&
                         h.header
-                          .class("jira-dialog-head")
+                          .class("split gap-12 jira-dialog-head")
                           .children(
                             h.div.children(
                               options.step &&
@@ -150,7 +150,7 @@ export const TabBar = <M, V extends string>(
         ),
     },
     view: (tabs) =>
-      tabs.list(h.div.class("tab-bar")).children(
+      tabs.list(h.div.class("gap-4 tab-bar")).children(
         options.tabs.map(([value, label]) =>
           tabs
             .tab({ element: h.button.class("tab-btn"), value })

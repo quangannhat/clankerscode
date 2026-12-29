@@ -275,11 +275,11 @@ export const CreateDialog = Html.component({
 
     const typeCard = (step: typeof Step.Type, title: string, chip: string, description: string) =>
       Button(h)
-        .class("create-type-card")
+        .class("stack gap-6 create-type-card")
         .on("click", change(step))
         .children(
           h.div
-            .class("create-type-head")
+            .class("split gap-8")
             .children(
               h.span.class("create-type-title").children(title),
               h.span.class("chip").children(chip),
@@ -299,11 +299,11 @@ export const CreateDialog = Html.component({
 
     const footer = (label: string, creating: boolean) =>
       h.footer
-        .class("create-dialog-foot")
+        .class("split gap-12 create-dialog-foot")
         .children(
           Button(h).class("btn").on("click", change(firstStep)).children("← Back"),
           h.div
-            .class("row-gap")
+            .class("row wrap gap-8")
             .children(
               Button(h).class("btn").on("click", CreateDialogMessage.Closed()).children("Cancel"),
               h.button
@@ -318,9 +318,9 @@ export const CreateDialog = Html.component({
     const facePicker = (projectId: ProjectId, form: BotForm, role: Role | undefined) => {
       const faces = [null, ...facesOf(form)];
       // Native radios: one tab stop and arrow keys for free; the face is the label.
-      return h.fieldset.class("avatar-picker").children(
-        h.div.class("avatar-picker-head").children(
-          h.legend.class("avatar-picker-label").children("Face"),
+      return h.fieldset.class("stack gap-6 avatar-picker").children(
+        h.div.class("split").children(
+          h.legend.class("eyebrow avatar-picker-label").children("Face"),
           Button(h)
             .class("btn btn-sm")
             .attr("aria-label", "Shuffle faces")
@@ -328,7 +328,7 @@ export const CreateDialog = Html.component({
             .on("click", change({ ...form, avatarRound: form.avatarRound + 1, avatarSeed: null }))
             .children("Shuffle"),
         ),
-        h.div.class("avatar-options").children(
+        h.div.class("gap-2 avatar-options").children(
           faces.map((face, i) =>
             h.label
               .key(`face-option-${i}`)
@@ -369,7 +369,7 @@ export const CreateDialog = Html.component({
         });
       };
       return h.form
-        .class("create-dialog-form")
+        .class("stack gap-10 create-dialog-form")
         .on("submit", CreateDialogMessage.Submitted())
         .children(
           h.input
@@ -380,7 +380,7 @@ export const CreateDialog = Html.component({
           facePicker(projectId, form, role),
           modelPicker(form, "Model"),
           openCodeNote(h, form.target),
-          h.div.class("form-row").children(
+          h.div.class("gap-6 form-row").children(
             Select(h, {
               label: "Role",
               value: roleId ?? OWN_ROLE,
@@ -409,8 +409,8 @@ export const CreateDialog = Html.component({
                 role.systemPrompt,
               ),
           own._tag === "Own" &&
-            h.div.class("new-bot-own").children(
-              h.div.class("form-row").children(
+            h.div.class("stack gap-8").children(
+              h.div.class("gap-6 form-row").children(
                 Select(h, {
                   label: "Mode",
                   value: own.mode,
@@ -444,7 +444,7 @@ export const CreateDialog = Html.component({
     const chatForm = (projectName: string, form: OneOffForm) =>
       h.form
         .attr("aria-label", `New one-off chat in ${projectName}`)
-        .class("create-dialog-form")
+        .class("stack gap-10 create-dialog-form")
         .on("submit", CreateDialogMessage.Submitted())
         .children(
           h.input
@@ -473,7 +473,7 @@ export const CreateDialog = Html.component({
             title: `New in ${project.name}`,
             note: "Pick a bot to come back to, or a one-off chat.",
             body: h.div
-              .class("create-type-grid")
+              .class("stack gap-10 create-type-grid")
               .children(
                 typeCard(
                   newBot(project.id),

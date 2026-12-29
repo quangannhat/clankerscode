@@ -42,6 +42,7 @@ import {
   NonBlankString,
   SessionId,
   UsageWindow,
+  type ThinkingLevel,
 } from "./schema.ts";
 import { BotConfig, ChatSession } from "../orchestrator/schema.ts";
 
@@ -59,6 +60,33 @@ const makeAcpStub = (
     }),
     () => Effect.sync(() => opts?.onClose?.()),
   );
+
+/** What the harness answers to requests 1, 2, 3… */
+const answers = (...results: ReadonlyArray<unknown>): ReadonlyArray<string> =>
+  results.map((result, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, result }));
+
+const model = (
+  id: string,
+  displayName: string,
+  supportedThinkingLevels: ReadonlyArray<ThinkingLevel>,
+) =>
+  ModelOption.make({
+    id: NonBlankString.make(id),
+    displayName: NonBlankString.make(displayName),
+    supportedThinkingLevels,
+  });
+
+const readyModels = (...models: ReadonlyArray<ModelOption>) =>
+  HarnessModelsReady.make({ models, fetchedAt: 1000 });
+
+const fiveHours = (usedPercent: number, resetsAt?: number) =>
+  UsageWindow.make({
+    id: NonBlankString.make("five_hour"),
+    label: NonBlankString.make("5-hour session"),
+    usedPercent,
+    resetsAt,
+    limitHit: false,
+  });
 
 const makeClaudeProbeStub = (impl: Partial<ClaudeProbeQueryHandle>): ClaudeProbeQueryHandle => ({
   supportedModels: impl.supportedModels ?? (async () => []),
@@ -113,21 +141,21 @@ describe("HarnessInfo decoders & probes", () => {
 
     it("falls back cleanly on malformed data, missing CLI, and timeout while closing handle", async () => {
       const malformed = decodeClaudeModels({ nope: true }, 100);
-      expect(malformed._tag).toBe("Fallback");
-      if (malformed._tag === "Fallback") {
-        expect(malformed.models.length).toBeGreaterThan(0);
-        expect(malformed.reason).toContain("unexpected");
-      }
+      expect(malformed).toMatchObject({
+        _tag: "Fallback",
+        reason: expect.stringContaining("unexpected"),
+      });
+      expect(malformed.models.length).toBeGreaterThan(0);
 
       const missing = await Effect.runPromise(
         probeClaudeModels("/tmp", () => {
           throw new Error("spawn claude ENOENT");
         }),
       );
-      expect(missing._tag).toBe("Fallback");
-      if (missing._tag === "Fallback") {
-        expect(missing.reason).toContain("not installed");
-      }
+      expect(missing).toMatchObject({
+        _tag: "Fallback",
+        reason: expect.stringContaining("not installed"),
+      });
 
       let closed = false;
       const timedOut = await Effect.runPromise(
@@ -228,13 +256,13 @@ describe("HarnessInfo decoders & probes", () => {
       const status = await Effect.runPromise(
         probeOpenCodeModels(OPENCODE_ACP, "/tmp", () =>
           makeAcpStub(
-            [
+            answers(
               { agentCapabilities: { sessionCapabilities: { delete: {} } } },
               { sessionId: "ses_probe", configOptions: [model, effort("none", "low", "high")] },
               { configOptions: [model, effort("none", "low", "high")] },
               { configOptions: [model] },
               {},
-            ].map((result, i) => JSON.stringify({ id: i + 1, result })),
+            ),
             { onSend: (m) => sent.push(m) },
           ),
         ),
@@ -261,20 +289,16 @@ describe("HarnessInfo decoders & probes", () => {
       const result = await Effect.runPromise(
         probeGeminiModels(GEMINI_ACP, "/tmp", () =>
           makeAcpStub(
-            [
-              JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: 2,
-                result: {
-                  sessionId: "s-1",
-                  models: {
-                    currentModelId: "gemini-4-neon",
-                    availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }],
-                  },
+            answers(
+              { protocolVersion: 1 },
+              {
+                sessionId: "s-1",
+                models: {
+                  currentModelId: "gemini-4-neon",
+                  availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }],
                 },
-              }),
-            ],
+              },
+            ),
             {
               onSend: (m) => sent.push(m),
               onClose: () => {
@@ -295,7 +319,7 @@ describe("HarnessInfo decoders & probes", () => {
       const signedOut = await Effect.runPromise(
         probeGeminiModels(GEMINI_ACP, "/tmp", () =>
           makeAcpStub([
-            JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+            ...answers({ protocolVersion: 1 }),
             JSON.stringify({
               jsonrpc: "2.0",
               id: 2,
@@ -304,18 +328,18 @@ describe("HarnessInfo decoders & probes", () => {
           ]),
         ),
       );
-      expect(signedOut._tag).toBe("Fallback");
-      if (signedOut._tag === "Fallback") {
-        expect(signedOut.reason).toContain("Sign in");
-      }
+      expect(signedOut).toMatchObject({
+        _tag: "Fallback",
+        reason: expect.stringContaining("Sign in"),
+      });
 
       const missing = await Effect.runPromise(
         probeGeminiModels(GEMINI_ACP, "/tmp", () => Effect.fail(new Error("spawn agy ENOENT"))),
       );
-      expect(missing._tag).toBe("Fallback");
-      if (missing._tag === "Fallback") {
-        expect(missing.reason).toContain("not installed");
-      }
+      expect(missing).toMatchObject({
+        _tag: "Fallback",
+        reason: expect.stringContaining("not installed"),
+      });
     });
   });
 
@@ -339,17 +363,18 @@ describe("HarnessInfo decoders & probes", () => {
         100,
       );
 
-      expect(list._tag).toBe("Ready");
-      if (list._tag === "Ready") {
-        expect(list.commands).toEqual([
+      expect(list).toEqual({
+        _tag: "Ready",
+        fetchedAt: expect.any(Number),
+        commands: [
           {
             name: "code-review",
             description: "Review diff or PR for bugs",
             argumentHint: "[target]",
           },
           { name: "compact", description: "Compact context" },
-        ]);
-      }
+        ],
+      });
 
       const bad = decodeClaudeCommands("not-an-array", 100);
       expect(bad._tag).toBe("Unavailable");
@@ -364,8 +389,7 @@ describe("HarnessInfo decoders & probes", () => {
           () =>
             makeAcpStub(
               [
-                JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
-                JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-1" } }),
+                ...answers({ protocolVersion: 1 }, { sessionId: "s-1" }),
                 JSON.stringify({
                   jsonrpc: "2.0",
                   method: "session/update",
@@ -393,12 +417,11 @@ describe("HarnessInfo decoders & probes", () => {
       );
 
       expect(closed).toBe(true);
-      expect(list._tag).toBe("Ready");
-      if (list._tag === "Ready") {
-        expect(list.commands).toEqual([
-          { name: "plan", description: "Create a plan", argumentHint: "<topic>" },
-        ]);
-      }
+      expect(list).toEqual({
+        _tag: "Ready",
+        fetchedAt: expect.any(Number),
+        commands: [{ name: "plan", description: "Create a plan", argumentHint: "<topic>" }],
+      });
 
       expect(decodeAcpCommands(null, 100)._tag).toBe("Unavailable");
     });
@@ -419,10 +442,7 @@ describe("HarnessInfo decoders & probes", () => {
       const res = await Effect.runPromise(probeClaudeCommands("/tmp/my-repo", queryFn));
       expect(seenCwd).toBe("/tmp/my-repo");
       expect(closed).toBe(true);
-      expect(res._tag).toBe("Ready");
-      if (res._tag === "Ready") {
-        expect(res.commands.map((c) => c.name)).toEqual(["project-skill"]);
-      }
+      expect(res).toMatchObject({ _tag: "Ready", commands: [{ name: "project-skill" }] });
     });
   });
 
@@ -451,26 +471,15 @@ describe("HarnessInfo decoders & probes", () => {
         5000,
       );
 
-      expect(status._tag).toBe("Available");
-      if (status._tag === "Available") {
-        expect(status.plan).toBe("Team");
-        expect(status.windows).toHaveLength(3);
-        expect(status.windows[0]).toMatchObject({
-          id: "five_hour",
-          usedPercent: 83.6,
-          limitHit: false,
-        });
-        expect(status.windows[1]).toMatchObject({
-          id: "seven_day",
-          usedPercent: 99.9,
-          limitHit: true,
-        });
-        expect(status.windows[2]).toMatchObject({
-          id: "model_fable",
-          label: "Fable (weekly)",
-          usedPercent: 40,
-        });
-      }
+      expect(status).toMatchObject({
+        _tag: "Available",
+        plan: "Team",
+        windows: [
+          { id: "five_hour", usedPercent: 83.6, limitHit: false },
+          { id: "seven_day", usedPercent: 99.9, limitHit: true },
+          { id: "model_fable", label: "Fable (weekly)", usedPercent: 40 },
+        ],
+      });
 
       const apiKey = decodeClaudeUsage({ rate_limits_available: false, rate_limits: null }, 5000);
       expect(apiKey._tag).toBe("Unavailable");
@@ -484,13 +493,10 @@ describe("HarnessInfo decoders & probes", () => {
         utilization: 0.92,
         resetsAt: 1798527000,
       });
-      expect(Option.isSome(live)).toBe(true);
-      if (Option.isSome(live)) {
-        expect(live.value.blocksTurn).toBe(true);
-        expect(live.value.window.usedPercent).toBe(92);
-        expect(live.value.window.limitHit).toBe(true);
-        expect(live.value.window.resetsAt).toBe(1798527000 * 1000);
-      }
+      expect(Option.getOrUndefined(live)).toMatchObject({
+        blocksTurn: true,
+        window: { usedPercent: 92, limitHit: true, resetsAt: 1798527000 * 1000 },
+      });
       const onExtraUsage = decodeClaudeRateLimitEvent({
         status: "rejected",
         rateLimitType: "five_hour",
@@ -509,11 +515,10 @@ describe("HarnessInfo decoders & probes", () => {
           }),
         ),
       );
-      expect(res._tag).toBe("Unavailable");
-      if (res._tag === "Unavailable") {
-        expect(res.reason).not.toContain("alice@example.com");
-        expect(res.reason).toContain("<redacted>");
-      }
+      expect(res).toMatchObject({
+        _tag: "Unavailable",
+        reason: "Token expired for <redacted>",
+      });
     });
 
     it("decodes agy usage --json groups, omits epoch reset_time, and handles sign-out / malformed JSON", async () => {
@@ -557,9 +562,10 @@ describe("HarnessInfo decoders & probes", () => {
       });
 
       const decoded = decodeGeminiUsage(raw, 6000);
-      expect(decoded._tag).toBe("Available");
-      if (decoded._tag === "Available") {
-        expect(decoded.windows).toEqual([
+      expect(decoded).toEqual({
+        _tag: "Available",
+        checkedAt: 6000,
+        windows: [
           {
             id: "gemini-5h",
             label: "Gemini · 5-hour",
@@ -580,8 +586,8 @@ describe("HarnessInfo decoders & probes", () => {
             usedPercent: 0,
             limitHit: false,
           },
-        ]);
-      }
+        ],
+      });
 
       expect(decodeGeminiUsage("not json", 6000)._tag).toBe("Unavailable");
 
@@ -594,10 +600,10 @@ describe("HarnessInfo decoders & probes", () => {
           }),
         ),
       );
-      expect(signedOut._tag).toBe("Unavailable");
-      if (signedOut._tag === "Unavailable") {
-        expect(signedOut.reason).toContain("Sign in");
-      }
+      expect(signedOut).toMatchObject({
+        _tag: "Unavailable",
+        reason: expect.stringContaining("Sign in"),
+      });
     });
   });
 
@@ -614,20 +620,9 @@ describe("HarnessInfo decoders & probes", () => {
               modelCalls += 1;
               yield* Deferred.await(gate);
             }
-            return HarnessModelsReady.make({
-              models: [
-                ModelOption.make({
-                  id: NonBlankString.make(
-                    harness === "claude" ? "claude-opus-5-6" : "gemini-4-neon",
-                  ),
-                  displayName: NonBlankString.make(
-                    harness === "claude" ? "Opus 5.6" : "Gemini 4 Neon",
-                  ),
-                  supportedThinkingLevels: ["low", "medium", "high"],
-                }),
-              ],
-              fetchedAt: 1000,
-            });
+            return harness === "claude"
+              ? readyModels(model("claude-opus-5-6", "Opus 5.6", ["low", "medium", "high"]))
+              : readyModels(model("gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high"]));
           }),
         loadCommands: (harness, cwd) =>
           Effect.sync(() => {
@@ -637,14 +632,7 @@ describe("HarnessInfo decoders & probes", () => {
         loadUsage: () =>
           Effect.succeed(
             HarnessUsageAvailable.make({
-              windows: [
-                UsageWindow.make({
-                  id: NonBlankString.make("five_hour"),
-                  label: NonBlankString.make("5-hour session"),
-                  usedPercent: 20,
-                  limitHit: false,
-                }),
-              ],
+              windows: [fiveHours(20)],
               plan: NonBlankString.make("Pro"),
               checkedAt: 1000,
             }),
@@ -680,23 +668,14 @@ describe("HarnessInfo decoders & probes", () => {
 
           // Live rate-limit update merges into cached usage snapshot.
           yield* info.getUsage({ refresh: true });
-          yield* info.recordRateLimit(
-            "claude",
-            UsageWindow.make({
-              id: NonBlankString.make("five_hour"),
-              label: NonBlankString.make("5-hour session"),
-              usedPercent: 85,
-              resetsAt: 999999999999,
-              limitHit: false,
-            }),
-          );
+          yield* info.recordRateLimit("claude", fiveHours(85, 999999999999));
           const after = yield* info.getUsage({ refresh: false });
           expect(usageWarningsOf(after)).toHaveLength(1);
-          expect(after.claude._tag).toBe("Available");
-          if (after.claude._tag === "Available") {
-            expect(after.claude.plan).toBe("Pro");
-            expect(after.claude.windows[0]?.usedPercent).toBe(85);
-          }
+          expect(after.claude).toMatchObject({
+            _tag: "Available",
+            plan: "Pro",
+            windows: [{ usedPercent: 85 }],
+          });
         }).pipe(Effect.provide(layer)),
       );
     });
@@ -704,21 +683,14 @@ describe("HarnessInfo decoders & probes", () => {
     it("preserves fresher live rate-limit windows when an older usage probe finishes later", async () => {
       const probeGate = Deferred.makeUnsafe<void>();
       const layer = HarnessInfo.layerFromProbes({
-        loadModels: () => Effect.succeed(HarnessModelsReady.make({ models: [], fetchedAt: 0 })),
+        loadModels: () => Effect.succeed(readyModels()),
         loadCommands: () => Effect.succeed({ _tag: "Ready" as const, commands: [], fetchedAt: 0 }),
         loadUsage: (harness) =>
           harness === "claude"
             ? Deferred.await(probeGate).pipe(
                 Effect.as(
                   HarnessUsageAvailable.make({
-                    windows: [
-                      UsageWindow.make({
-                        id: NonBlankString.make("five_hour"),
-                        label: NonBlankString.make("5-hour session"),
-                        usedPercent: 10,
-                        limitHit: false,
-                      }),
-                    ],
+                    windows: [fiveHours(10)],
                     plan: NonBlankString.make("Team"),
                     checkedAt: 1000,
                   }),
@@ -738,23 +710,14 @@ describe("HarnessInfo decoders & probes", () => {
           const probeFiber = yield* Effect.forkChild(info.getUsage({ refresh: true }));
           yield* Effect.yieldNow;
           // Live rate-limit event arrives while the probe is still in flight.
-          yield* info.recordRateLimit(
-            "claude",
-            UsageWindow.make({
-              id: NonBlankString.make("five_hour"),
-              label: NonBlankString.make("5-hour session"),
-              usedPercent: 92,
-              resetsAt: 1900000000000,
-              limitHit: false,
-            }),
-          );
+          yield* info.recordRateLimit("claude", fiveHours(92, 1900000000000));
           yield* Deferred.succeed(probeGate, undefined);
           const snap = yield* Fiber.join(probeFiber);
-          expect(snap.claude._tag).toBe("Available");
-          if (snap.claude._tag === "Available") {
-            expect(snap.claude.plan).toBe("Team");
-            expect(snap.claude.windows[0]?.usedPercent).toBe(92);
-          }
+          expect(snap.claude).toMatchObject({
+            _tag: "Available",
+            plan: "Team",
+            windows: [{ usedPercent: 92 }],
+          });
         }).pipe(Effect.provide(layer)),
       );
     });
@@ -821,27 +784,9 @@ describe("HarnessInfo decoders & probes", () => {
       expect(clampThinkingLevel("medium", [])).toBeUndefined();
 
       const customCatalog = {
-        claude: HarnessModelsReady.make({
-          models: [
-            ModelOption.make({
-              id: NonBlankString.make("claude-opus-4-6"),
-              displayName: NonBlankString.make("Opus 4.6"),
-              supportedThinkingLevels: ["low", "medium", "high", "max"],
-            }),
-          ],
-          fetchedAt: 1,
-        }),
-        gemini: HarnessModelsReady.make({
-          models: [
-            ModelOption.make({
-              id: NonBlankString.make("gemini-4-neon"),
-              displayName: NonBlankString.make("Gemini 4 Neon"),
-              supportedThinkingLevels: ["low", "high"],
-            }),
-          ],
-          fetchedAt: 1,
-        }),
-        opencode: HarnessModelsReady.make({ models: [], fetchedAt: 1 }),
+        claude: readyModels(model("claude-opus-4-6", "Opus 4.6", ["low", "medium", "high", "max"])),
+        gemini: readyModels(model("gemini-4-neon", "Gemini 4 Neon", ["low", "high"])),
+        opencode: readyModels(),
       };
       const clampedClaude = resolveEffectiveThinking(
         customCatalog,

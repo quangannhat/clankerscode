@@ -1,4 +1,4 @@
-import { Clock, Duration, Effect, Option, Predicate, Queue, Schema } from "effect";
+import { Array as Arr, Duration, Effect, Option, Predicate, Queue, Schema } from "effect";
 import {
   choicesOf,
   decodeConfigOptions,
@@ -14,26 +14,21 @@ import {
   type AcpSpawnFn,
   type JsonRpcFrame,
 } from "./acpConnection.ts";
-import { redactEmails } from "./claudeInfo.ts";
 import {
-  FALLBACK_MODELS,
   HarnessCommandsReady,
-  HarnessCommandsUnavailable,
-  HarnessModelsFallback,
   HarnessModelsReady,
   ModelOption,
   OPENCODE_DEFAULT_MODEL,
-  SlashCommandOption,
+  commandsUnavailable,
+  modelsFallback,
   type HarnessCommandList,
   type HarnessModelStatus,
-  clipCommandDescription,
 } from "./controlsSchema.ts";
+import { commandsReady, maybe, probeCommands, probeModels, redacted, textOf } from "./probing.ts";
 import { NonBlankString, type HarnessError, type ThinkingLevel } from "./schema.ts";
 
 const DEFAULT_PROBE_TIMEOUT = Duration.seconds(20);
 const DEFAULT_COMMANDS_GRACE = Duration.millis(750);
-
-const decodeNonBlank = Schema.decodeUnknownOption(NonBlankString);
 
 type AcpHarnessId = AcpHarness["id"];
 
@@ -61,9 +56,7 @@ export const describeAcpError = (
   if (/unexpected argument "usage"|unknown command/i.test(raw)) {
     return NonBlankString.make("Installed agy version does not support `agy usage --json`.");
   }
-  return Option.getOrElse(decodeNonBlank(redactEmails(raw).trim()), () =>
-    NonBlankString.make(fallback),
-  );
+  return redacted(raw, fallback);
 };
 
 /** Opens a throwaway conversation without running a turn, and deletes it afterwards. */
@@ -117,29 +110,19 @@ const withProbeSession = <A>(
 
 interface OfferedModel {
   readonly id: string;
-  readonly name: string | undefined;
-  readonly description: string | undefined;
+  readonly name?: string | undefined;
+  readonly description?: string | undefined;
 }
 
 const offeredModels = (setup: SessionSetupResult): ReadonlyArray<OfferedModel> => {
   const option = findModelConfigOption(setup.configOptions ?? []);
-  const entries = Predicate.isNotUndefined(option)
-    ? choicesOf(option).map((choice) => ({
-        id: choice.value ?? choice.id ?? "",
-        name: choice.name,
-        description: choice.description,
-      }))
-    : (setup.models?.availableModels ?? []).map((model) => ({
-        id: model.modelId,
-        name: model.name,
-        description: model.description,
-      }));
-  const seen = new Set<string>();
-  return entries.filter(({ id }) => {
-    if (id.trim().length === 0 || seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
+  const entries: ReadonlyArray<OfferedModel> = Predicate.isNotUndefined(option)
+    ? choicesOf(option).map((choice) => ({ ...choice, id: choice.value ?? choice.id ?? "" }))
+    : (setup.models?.availableModels ?? []).map((model) => ({ ...model, id: model.modelId }));
+  return Arr.dedupeWith(
+    entries.filter(({ id }) => id.trim().length > 0),
+    (a, b) => a.id === b.id,
+  );
 };
 
 const variantIdsOf = (setup: SessionSetupResult): ReadonlyArray<string> =>
@@ -152,19 +135,17 @@ const toModelOptions = (
 ): ReadonlyArray<ModelOption> => {
   const seenNames = new Set<string>();
   return models.flatMap((model) => {
-    const id = decodeNonBlank(model.id.trim());
-    if (Option.isNone(id)) return [];
-    const name = model.name?.trim() || id.value;
-    const displayName = Option.getOrElse(
-      decodeNonBlank(seenNames.has(name) ? `${name} (${id.value})` : name),
-      () => id.value,
-    );
+    const id = textOf(model.id);
+    if (Predicate.isUndefined(id)) return [];
+    const name = textOf(model.name) ?? id;
+    const displayName = seenNames.has(name) ? NonBlankString.make(`${name} (${id})`) : name;
     seenNames.add(name);
-    const base = { id: id.value, displayName, supportedThinkingLevels: [...levelsOf(model.id)] };
-    const description = model.description?.trim() ?? "";
-    return [
-      description.length > 0 ? ModelOption.make({ ...base, description }) : ModelOption.make(base),
-    ];
+    return ModelOption.make({
+      id,
+      displayName,
+      supportedThinkingLevels: levelsOf(model.id),
+      description: textOf(model.description),
+    });
   });
 };
 
@@ -180,83 +161,62 @@ const modelsReadyOr = (
   fetchedAt: number,
 ): HarnessModelStatus =>
   models.length > 0
-    ? HarnessModelsReady.make({ models: [...models], fetchedAt })
-    : HarnessModelsFallback.make({
-        models: [...FALLBACK_MODELS[harness]],
-        reason: NonBlankString.make("It reported no models."),
-        fetchedAt,
-      });
+    ? HarnessModelsReady.make({ models, fetchedAt })
+    : modelsFallback(harness, "It reported no models.", fetchedAt);
 
-const orFallbackModels =
-  (harness: AcpHarnessId, fetchedAt: number) =>
-  (self: Effect.Effect<HarnessModelStatus, NonBlankString>): Effect.Effect<HarnessModelStatus> =>
-    self.pipe(
-      Effect.catch((reason) =>
-        Effect.succeed(
-          HarnessModelsFallback.make({
-            models: [...FALLBACK_MODELS[harness]],
-            reason,
-            fetchedAt,
-          }),
-        ),
-      ),
-    );
-
-export const probeGeminiModels = Effect.fn("acpInfo.probeGeminiModels")(function* (
+export const probeGeminiModels = (
   harness: AcpHarness,
   cwd: string,
   spawnFn: AcpSpawnFn,
-  timeout: Duration.Input = DEFAULT_PROBE_TIMEOUT,
-): Effect.fn.Return<HarnessModelStatus> {
-  const now = yield* Clock.currentTimeMillis;
-  return yield* withProbeSession(harness, spawnFn, cwd, timeout, ({ setup }) =>
-    Effect.succeed(modelsReadyOr(harness.id, decodeGeminiModels(setup), now)),
-  ).pipe(orFallbackModels(harness.id, now));
-});
+): Effect.Effect<HarnessModelStatus> =>
+  probeModels(harness.id)((now) =>
+    withProbeSession(harness, spawnFn, cwd, DEFAULT_PROBE_TIMEOUT, ({ setup }) =>
+      Effect.succeed(modelsReadyOr(harness.id, decodeGeminiModels(setup), now)),
+    ),
+  ).pipe(Effect.withSpan("acpInfo.probeGeminiModels"));
 
 /**
  * OpenCode tells which thinking levels a model has only once it is picked, so this picks each in
  * turn. That is local bookkeeping in OpenCode, a few milliseconds a model.
  */
-export const probeOpenCodeModels = Effect.fn("acpInfo.probeOpenCodeModels")(function* (
+export const probeOpenCodeModels = (
   harness: AcpHarness,
   cwd: string,
   spawnFn: AcpSpawnFn,
-  timeout: Duration.Input = DEFAULT_PROBE_TIMEOUT,
-): Effect.fn.Return<HarnessModelStatus> {
-  const now = yield* Clock.currentTimeMillis;
-  return yield* withProbeSession(harness, spawnFn, cwd, timeout, ({ setup, request }) =>
-    Effect.gen(function* () {
-      const models = offeredModels(setup);
-      const configId = findModelConfigOption(setup.configOptions ?? [])?.id ?? "model";
-      const levels = new Map<string, ReadonlyArray<ThinkingLevel>>();
-      for (const { id } of models) {
-        const picked = yield* request("session/set_config_option", {
-          sessionId: setup.sessionId,
-          configId,
-          value: id,
+): Effect.Effect<HarnessModelStatus> =>
+  probeModels(harness.id)((now) =>
+    withProbeSession(
+      harness,
+      spawnFn,
+      cwd,
+      DEFAULT_PROBE_TIMEOUT,
+      Effect.fnUntraced(function* ({ setup, request }) {
+        const models = offeredModels(setup);
+        const configOptions = setup.configOptions ?? [];
+        const configId = findModelConfigOption(configOptions)?.id ?? "model";
+        const levels = new Map<string, ReadonlyArray<ThinkingLevel>>();
+        for (const { id } of models) {
+          const picked = yield* request("session/set_config_option", {
+            sessionId: setup.sessionId,
+            configId,
+            value: id,
+          });
+          levels.set(id, thinkingLevelsOf(decodeConfigOptions(picked), id, []));
+        }
+        const managed = ModelOption.make({
+          ...OPENCODE_DEFAULT_MODEL,
+          supportedThinkingLevels: thinkingLevelsOf(configOptions, "default", []),
         });
-        levels.set(id, thinkingLevelsOf(decodeConfigOptions(picked), id, []));
-      }
-      const managed = ModelOption.make({
-        ...OPENCODE_DEFAULT_MODEL,
-        supportedThinkingLevels: [...thinkingLevelsOf(setup.configOptions ?? [], "default", [])],
-      });
-      return modelsReadyOr(
-        harness.id,
-        [managed, ...toModelOptions(models, (id) => levels.get(id) ?? [])],
-        now,
-      );
-    }),
-  ).pipe(orFallbackModels(harness.id, now));
-});
+        const listed = toModelOptions(models, (id) => levels.get(id) ?? []);
+        return modelsReadyOr(harness.id, [managed, ...listed], now);
+      }),
+    ),
+  ).pipe(Effect.withSpan("acpInfo.probeOpenCodeModels"));
 
 const RawAcpCommandSchema = Schema.Struct({
   name: Schema.String,
   description: Schema.optionalKey(Schema.String),
-  input: Schema.optionalKey(
-    Schema.NullOr(Schema.Struct({ hint: Schema.optionalKey(Schema.String) })),
-  ),
+  input: maybe(Schema.Struct({ hint: Schema.optionalKey(Schema.String) })),
 });
 const decodeRawAcpCommands = Schema.decodeUnknownOption(Schema.Array(RawAcpCommandSchema));
 
@@ -264,31 +224,21 @@ const decodeRawAcpCommands = Schema.decodeUnknownOption(Schema.Array(RawAcpComma
 const INTERACTIVE_COMMANDS = new Set(["login", "logout"]);
 
 /** Decodes an ACP `available_commands_update` list. */
-export const decodeAcpCommands = (raw: unknown, fetchedAt: number): HarnessCommandList => {
-  const decoded = decodeRawAcpCommands(raw);
-  if (Option.isNone(decoded)) {
-    return HarnessCommandsUnavailable.make({
-      reason: NonBlankString.make("The command list came back in an unexpected format."),
-      fetchedAt,
-    });
-  }
-  const seen = new Set<string>();
-  const commands: Array<SlashCommandOption> = [];
-  for (const item of decoded.value) {
-    const name = decodeNonBlank(item.name.trim().replace(/^\/+/, ""));
-    if (Option.isNone(name) || seen.has(name.value)) continue;
-    if (/\s/.test(name.value) || INTERACTIVE_COMMANDS.has(name.value)) continue;
-    seen.add(name.value);
-    const description = clipCommandDescription(item.description ?? "");
-    const argumentHint = item.input?.hint?.trim() ?? "";
-    commands.push(
-      argumentHint.length > 0
-        ? SlashCommandOption.make({ name: name.value, description, argumentHint })
-        : SlashCommandOption.make({ name: name.value, description }),
-    );
-  }
-  return HarnessCommandsReady.make({ commands, fetchedAt });
-};
+export const decodeAcpCommands = (raw: unknown, fetchedAt: number): HarnessCommandList =>
+  Option.match(decodeRawAcpCommands(raw), {
+    onNone: () =>
+      commandsUnavailable("The command list came back in an unexpected format.", fetchedAt),
+    onSome: (commands) =>
+      commandsReady(
+        commands.map(({ name, description, input }) => ({
+          name,
+          description,
+          argumentHint: input?.hint,
+        })),
+        (name) => INTERACTIVE_COMMANDS.has(name),
+        fetchedAt,
+      ),
+  });
 
 const commandsInFrame = (frame: JsonRpcFrame): Option.Option<unknown> => {
   if (frame._tag !== "Notification" || frame.method !== "session/update") return Option.none();
@@ -298,34 +248,35 @@ const commandsInFrame = (frame: JsonRpcFrame): Option.Option<unknown> => {
     : Option.none();
 };
 
-export const probeAcpCommands = Effect.fn("acpInfo.probeAcpCommands")(function* (
+export const probeAcpCommands = (
   harness: AcpHarness,
   cwd: string,
   spawnFn: AcpSpawnFn,
   timeout: Duration.Input = DEFAULT_PROBE_TIMEOUT,
   grace: Duration.Input = DEFAULT_COMMANDS_GRACE,
-): Effect.fn.Return<HarnessCommandList> {
-  const now = yield* Clock.currentTimeMillis;
-  return yield* withProbeSession(harness, spawnFn, cwd, timeout, ({ seenFrames, nextFrame }) =>
-    Effect.gen(function* () {
-      // The list is a separate message that can arrive just before or just after the session.
-      const early = seenFrames.map(commandsInFrame).find(Option.isSome);
-      if (Predicate.isNotUndefined(early)) return decodeAcpCommands(early.value, now);
-      const late = yield* nextFrame.pipe(
-        Effect.map(commandsInFrame),
-        Effect.repeat({ until: Option.isSome }),
-        Effect.timeoutOption(grace),
-        Effect.map(Option.flatten),
-        Effect.orElseSucceed(() => Option.none<unknown>()),
-      );
-      return Option.match(late, {
-        onNone: () => HarnessCommandsReady.make({ commands: [], fetchedAt: now }),
-        onSome: (raw) => decodeAcpCommands(raw, now),
-      });
-    }),
-  ).pipe(
-    Effect.catch((reason) =>
-      Effect.succeed(HarnessCommandsUnavailable.make({ reason, fetchedAt: now })),
+): Effect.Effect<HarnessCommandList> =>
+  probeCommands((now) =>
+    withProbeSession(
+      harness,
+      spawnFn,
+      cwd,
+      timeout,
+      Effect.fnUntraced(function* ({ seenFrames, nextFrame }) {
+        // The list is a separate message that can arrive just before or just after the session.
+        const early = Option.firstSomeOf(seenFrames.map(commandsInFrame));
+        const list = Option.isSome(early)
+          ? early
+          : yield* nextFrame.pipe(
+              Effect.map(commandsInFrame),
+              Effect.repeat({ until: Option.isSome }),
+              Effect.timeoutOption(grace),
+              Effect.map(Option.flatten),
+              Effect.orElseSucceed(() => Option.none<unknown>()),
+            );
+        return Option.match(list, {
+          onNone: () => HarnessCommandsReady.make({ commands: [], fetchedAt: now }),
+          onSome: (raw) => decodeAcpCommands(raw, now),
+        });
+      }),
     ),
-  );
-});
+  ).pipe(Effect.withSpan("acpInfo.probeAcpCommands"));

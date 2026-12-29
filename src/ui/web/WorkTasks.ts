@@ -142,7 +142,7 @@ export const NewTaskForm = Html.component({
       NewTaskMessage.Changed({ draft: { ...draft, ...next } });
     return h.form
       .attr("aria-label", `New task in ${h.props.projectName}`)
-      .class("new-bot-form new-bot-inline")
+      .class("stack gap-6 new-bot-form new-bot-inline")
       .on("submit", NewTaskMessage.Submitted())
       .children(
         h.input
@@ -163,7 +163,7 @@ export const NewTaskForm = Html.component({
           onPick: (botId) => change({ botId: botId === "" ? null : botId }),
         }),
         h.div
-          .class("row-gap")
+          .class("row wrap gap-8")
           .children(
             h.button
               .attr("type", "submit")
@@ -299,18 +299,18 @@ export const WorkTaskView = Html.component({
 
     const header = () =>
       h.header.class("chat-header").children(
-        h.div.class("chat-header-row").children(
+        h.div.class("split wrap gap-10").children(
           h.div
-            .class("row-gap")
+            .class("row wrap gap-8")
             .children(
               h.strong.class("chat-title").children(workTask.title),
               statusBadge(h, status),
               source && h.span.class("pill").children(source),
             ),
-          h.div.class("row-gap").children(
+          h.div.class("row wrap gap-8").children(
             Select(h, {
               label: "Status",
-              class: "status-select",
+              class: "box status-select",
               disabled: busy,
               value: status,
               options: WorkTaskStatus.literals.map((s) => [s, STATUSES[s].label] as const),
@@ -320,12 +320,12 @@ export const WorkTaskView = Html.component({
             Predicate.isNotNull(activeRun) && openRun(activeRun, `Run ${activeRun} active →`),
             Predicate.isNotUndefined(assignedBotId)
               ? h.span
-                  .class("assignee-chip")
+                  .class("gap-6 assignee-chip")
                   .children(
                     botAvatar(h, h.props, assignedBotId, { size: "sm" }),
                     botName(assignedBotId, bots),
                   )
-              : h.span.class("muted-text").children("Unassigned"),
+              : h.span.class("flush muted").children("Unassigned"),
           ),
         ),
       );
@@ -334,19 +334,19 @@ export const WorkTaskView = Html.component({
       h.div
         .attr("role", "group")
         .attr("aria-label", "Review actions")
-        .class("review-bar")
+        .class("row wrap gap-10 review-bar")
         .children(
           settle("Accept", "done", "btn btn-primary"),
           Predicate.isNotUndefined(assignedBotId) &&
             h.form
               .attr("aria-label", "Send back")
-              .class("send-back-form")
+              .class("row gap-8 send-back-form")
               .on("submit", WorkTaskMessage.SubmittedComment())
               .children(
                 h.input
                   .attr("aria-label", "Send back comment")
                   .attr("placeholder", "Comment for the bot (required to send back)")
-                  .class("send-back-input")
+                  .class("field send-back-input")
                   .disabled(busy)
                   .value(drafts.comment)
                   .on("input", ({ value }) => draft({ comment: value })),
@@ -361,7 +361,7 @@ export const WorkTaskView = Html.component({
     const delegateBar = () =>
       h.form
         .attr("aria-label", "Delegate task")
-        .class("delegate-bar")
+        .class("row gap-8 delegate-bar")
         .on("submit", WorkTaskMessage.SubmittedDelegate())
         .children(
           Select(h, {
@@ -401,7 +401,7 @@ export const WorkTaskView = Html.component({
       const { actor } = entry;
       return h.li
         .key(`${entry._tag}-${entry.at}-${index}`)
-        .class("activity-item", entry._tag === "Note" && "activity-note")
+        .class("gap-10 activity-item", entry._tag === "Note" && "activity-note")
         .children(
           h.span.class("activity-time").children(formatTimestamp(entry.at)),
           actor._tag === "Bot" && botAvatar(h, h.props, actor.botId, { size: "sm" }),
@@ -428,38 +428,38 @@ export const WorkTaskView = Html.component({
 
     return h.section
       .attr("aria-label", "Task Details")
-      .class("task-view")
+      .class("stack task-view")
       .children(
         header(),
         status === "in_review" && review(),
         delegateBar(),
         ErrorNote(h, error, "error-banner"),
-        h.div.class("task-view-body").children(
+        h.div.class("stack gap-16 task-view-body").children(
           workTask.description.length > 0 &&
             h.div
-              .class("drawer-section")
+              .class("stack gap-4")
               .children(
-                h.div.class("drawer-label").children("Description"),
+                h.div.class("eyebrow").children("Description"),
                 h.p.class("drawer-text").children(workTask.description),
               ),
           h.div
-            .class("drawer-section")
+            .class("stack gap-4")
             .children(
-              h.div.class("drawer-label").children("Report"),
+              h.div.class("eyebrow").children("Report"),
               h.pre
-                .class("drawer-output")
+                .class("box drawer-output")
                 .children(
                   workTask.details ||
                     "No report yet. The bot's final answer is saved here when it finishes.",
                 ),
             ),
-          h.div.class("drawer-section").children(
-            h.div.class("drawer-label").children(`Activity (${workTask.activity.length})`),
+          h.div.class("stack gap-4").children(
+            h.div.class("eyebrow").children(`Activity (${workTask.activity.length})`),
             workTask.activity.length === 0
-              ? h.p.class("muted-text").children("No activity yet.")
+              ? h.p.class("flush muted").children("No activity yet.")
               : h.ol
                   .attr("aria-label", "Task activity")
-                  .class("activity-list")
+                  .class("stack gap-6 plain")
                   .children([...workTask.activity].reverse().map(activity)),
           ),
         ),

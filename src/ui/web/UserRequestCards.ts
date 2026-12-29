@@ -91,10 +91,10 @@ const card = <C extends View.Children<ControlPlaneMessage>>(
 ) =>
   h.div
     .key(request.id)
-    .class("approval-box", look.class)
+    .class("stack gap-8 approval-box", look.class)
     .children(
       h.div
-        .class("approval-head")
+        .class("split gap-8 approval-head")
         .children(
           h.strong.children(look.title),
           h.span.class("badge badge-warn").children(look.badge),
@@ -113,7 +113,7 @@ const reasonInput = (
     .attr("type", "text")
     .attr("aria-label", label)
     .attr("placeholder", placeholder)
-    .class("request-reason-input")
+    .class("field request-reason-input")
     .value(value)
     .on("input", (e) => onInput(e.value));
 
@@ -121,10 +121,10 @@ const approvalCard = (h: H, request: PendingApprovalRequest, denyReason: string)
   const { text, clipped } = formatToolInput(request.input);
   const reason = denyReason.trim();
   return card(h, request, { title: `Approval required: ${request.toolName}`, badge: "approval" }, [
-    h.pre.class("approval-cmd").children(clipped ? `${text}\n… (clipped)` : text),
+    h.pre.class("box approval-cmd").children(clipped ? `${text}\n… (clipped)` : text),
     request.alwaysAllow &&
       h.p
-        .class("approval-always-note")
+        .class("flush muted text-sm")
         .children(`Always allow will grant: ${request.alwaysAllow.label}`),
     request.takesDenyReason &&
       reasonInput(h, "Deny reason", "Optional reason for denying…", denyReason, (denyReason) =>
@@ -134,7 +134,7 @@ const approvalCard = (h: H, request: PendingApprovalRequest, denyReason: string)
         }),
       ),
     h.div
-      .class("row-gap")
+      .class("row wrap gap-8")
       .children(
         answerButton(h, request, "Allow", ApprovalAllow.make({}), "btn btn-primary"),
         request.alwaysAllow &&
@@ -177,26 +177,29 @@ const questionCard = (h: H, request: PendingQuestionRequest, answers: QuestionAn
     });
     return h.div
       .key(item.id)
-      .class("question-item")
+      .class("stack gap-6 box question-item")
       .children(
         h.div
-          .class("question-item-head")
+          .class("row wrap gap-6")
           .children(
             item.header && h.span.class("chip").children(item.header),
             h.p.class("question-text").children(item.question),
           ),
         hasOptions &&
-          h.div.class("question-options").children(
+          h.div.class("stack gap-6").children(
             item.options.map(({ label, description }) =>
               Button(h)
                 .key(label)
                 .attr("aria-pressed", picked.includes(label) ? "true" : "false")
-                .class("question-option", picked.includes(label) && "question-option-selected")
+                .class(
+                  "stack gap-2 field question-option",
+                  picked.includes(label) && "question-option-selected",
+                )
                 .disabled(isResolving)
                 .on("click", drafted(item.id, pick(label)))
                 .children(
-                  h.span.class("question-option-label").children(label),
-                  description && h.span.class("question-option-desc").children(description),
+                  h.span.class("text-md bold").children(label),
+                  description && h.span.class("muted text-sm").children(description),
                 ),
             ),
           ),
@@ -220,7 +223,7 @@ const questionCard = (h: H, request: PendingQuestionRequest, answers: QuestionAn
     },
     [
       ...questions.map(question),
-      h.div.class("row-gap").children(
+      h.div.class("row wrap gap-8").children(
         Button(h)
           .class("btn btn-primary")
           .disabled(isResolving || Option.isNone(response))
@@ -249,10 +252,10 @@ const planCard = (h: H, request: PendingPlanRequest, draft: string) => {
       badge: request.canApprove ? "plan approval" : "read-only role",
     },
     [
-      h.pre.class("approval-cmd plan-body").children(request.plan),
+      h.pre.class("box approval-cmd plan-body").children(request.plan),
       !request.canApprove &&
         h.p
-          .class("approval-always-note")
+          .class("flush muted text-sm")
           .children("Read-only role — this bot stays in plan mode and cannot edit files."),
       reasonInput(
         h,
@@ -266,7 +269,7 @@ const planCard = (h: H, request: PendingPlanRequest, draft: string) => {
           }),
       ),
       h.div
-        .class("row-gap")
+        .class("row wrap gap-8")
         .children(
           request.canApprove
             ? answerButton(h, request, "Approve", PlanApprove.make({}), "btn btn-primary")
@@ -348,14 +351,14 @@ export const needsYouBanner = (h: H, model: ControlPlaneModel) => {
   return h.div
     .attr("role", "region")
     .attr("aria-label", "Needs you")
-    .class("needs-bar")
+    .class("split gap-12 needs-bar")
     .children(
       h.div
-        .class("needs-left")
+        .class("row gap-8 needs-left")
         .children(
           h.span.class("dot dot-warn"),
-          h.span.class("needs-text").children(`Needs you (${pending.length}): ${summary}`),
+          h.span.class("clip needs-text").children(`Needs you (${pending.length}): ${summary}`),
         ),
-      h.div.class("row-gap").children(actions),
+      h.div.class("row wrap gap-8").children(actions),
     );
 };

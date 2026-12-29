@@ -116,10 +116,10 @@ export const thinkingChip = (h: H, model: ControlPlaneModel, target: HarnessTarg
 
 const clippedBlock = (h: H, label: string, value: ClippedText, cls?: string) =>
   h.div
-    .class("tool-detail-section")
+    .class("stack gap-3")
     .children(
       h.div
-        .class("tool-detail-head")
+        .class("row gap-6")
         .children(
           h.span.class("tool-detail-label").children(label),
           value.clipped && h.span.class("chip chip-clipped").children("clipped"),
@@ -135,9 +135,9 @@ const toolCalls = (
 ) => {
   const isExpanded = ({ toolCallId }: ToolCallTrace) =>
     model.expandedToolCalls.includes(toolCallKey(taskId, toolCallId));
-  const muted = (text: string) => h.p.class("muted-text").children(text);
-  return h.div.class("tool-trace-group").children(
-    h.div.class("tool-chips").children(
+  const muted = (text: string) => h.p.class("flush muted").children(text);
+  return h.div.class("stack gap-6").children(
+    h.div.class("wrap gap-5").children(
       traces.map((entry) => {
         const [icon, cls] = TOOL_OUTCOMES[entry.outcome._tag];
         const { toolCallId } = entry;
@@ -154,13 +154,13 @@ const toolCalls = (
         .key(`detail-${entry.toolCallId}`)
         .attr("role", "region")
         .attr("aria-label", `${entry.name} details`)
-        .class("tool-detail-panel")
+        .class("stack gap-6 box tool-detail-panel")
         .children(
           h.div
-            .class("tool-detail-title")
+            .class("split gap-8 text-sm")
             .children(
               h.strong.children(entry.name),
-              h.span.class("mono-muted").children(entry.outcome._tag.toLowerCase()),
+              h.span.class("mono muted text-xs").children(entry.outcome._tag.toLowerCase()),
             ),
           clippedBlock(h, "Input", entry.input),
           Match.value(entry.outcome).pipe(
@@ -191,7 +191,7 @@ const toolTrace = (h: H, model: ControlPlaneModel, task: TaskRecord) => {
   if (Predicate.isUndefined(trace)) {
     return (
       task.toolCount !== 0 &&
-      h.div.class("tool-trace-section").children(toggle(countLabel(task.toolCount), false))
+      h.div.class("stack gap-6").children(toggle(countLabel(task.toolCount), false))
     );
   }
   const { entries, loadStatus, open } = trace;
@@ -205,21 +205,21 @@ const toolTrace = (h: H, model: ControlPlaneModel, task: TaskRecord) => {
         ? `Show all ${countLabel(known)}`
         : countLabel(known);
   return h.div
-    .class("tool-trace-section")
+    .class("stack gap-6")
     .children(
       (loadStatus !== "idle" || !open || moreToLoad) && toggle(label, open && !moreToLoad),
       open && entries.length > 0 && toolCalls(h, model, task.id, entries),
       open &&
         loadStatus === "loaded" &&
         entries.length === 0 &&
-        h.p.class("muted-text").children("No tool calls."),
+        h.p.class("flush muted").children("No tool calls."),
     );
 };
 
 const subagentChips = (h: H, subagents: ReadonlyArray<Subagent>) =>
   subagents.length > 0 &&
   h.div
-    .class("tool-chips")
+    .class("wrap gap-5")
     .attr("aria-label", "Subagents")
     .children(
       subagents.map(({ id, status, description, totalTokens }) => {
@@ -243,7 +243,7 @@ const contextMeter = (h: H, usage: ContextUsage | undefined) => {
   const label = `Context ${text(formatTokens)}${share || " tokens"}`;
   return h.div
     .class(
-      "context-meter",
+      "box context-meter",
       (pct ?? 0) >= 90 ? "context-meter-danger" : (pct ?? 0) >= 70 && "context-meter-warn",
     )
     .attr("role", "status")
@@ -271,7 +271,7 @@ const turn = (h: H, model: ControlPlaneModel) => {
     const streamed = model.deltas[task.id] ?? "";
     const body = (text: string, ...end: ReadonlyArray<ReturnType<typeof cancel> | false>) =>
       h.div
-        .class("turn-body")
+        .class("stack gap-8")
         .children(
           text.length > 0 && h.p.class("turn-text").children(text),
           toolTrace(h, model, task),
@@ -280,11 +280,11 @@ const turn = (h: H, model: ControlPlaneModel) => {
             state.approvals.map((request) => requestCard(h, model, request)),
           state._tag === "Failed" &&
             h.p.attr("role", "alert").class("alert-inline").children(state.error),
-          state._tag === "Cancelled" && h.p.class("muted-text").children("Cancelled"),
+          state._tag === "Cancelled" && h.p.class("flush muted").children("Cancelled"),
           ...end,
         );
     const cancel = () =>
-      h.div.class("turn-actions").children(
+      h.div.class("split gap-8").children(
         Button(h)
           .class("btn btn-danger")
           .disabled(h.isRunning(CancelTask))
@@ -293,14 +293,14 @@ const turn = (h: H, model: ControlPlaneModel) => {
       );
     const card = (cls: string, label: string, cost?: number) =>
       h.div
-        .class("turn-card")
+        .class("split gap-8 box turn-card")
         .children(
           h.div
-            .class("turn-card-meta")
+            .class("row gap-8")
             .children(
               h.span.class("badge", cls).children(label),
               Predicate.isNotUndefined(cost) &&
-                h.span.class("mono-muted").children(`$${cost.toFixed(4)}`),
+                h.span.class("mono muted text-xs").children(`$${cost.toFixed(4)}`),
             ),
         );
     return Match.value(state).pipe(
@@ -318,7 +318,7 @@ const turn = (h: H, model: ControlPlaneModel) => {
     const origin = origins.get(task.id);
     if (Predicate.isUndefined(origin)) {
       return h.div
-        .class("msg msg-user")
+        .class("stack gap-4 msg-user")
         .children(
           task.inheritedFrom &&
             h.div
@@ -331,7 +331,7 @@ const turn = (h: H, model: ControlPlaneModel) => {
     }
     const { workTask, actor } = origin;
     const sessionId = task.owner.chatSessionId;
-    return h.div.class("msg msg-user").children(
+    return h.div.class("stack gap-4 msg-user").children(
       h.div
         .class("msg-sender")
         .children(
@@ -344,11 +344,11 @@ const turn = (h: H, model: ControlPlaneModel) => {
               .children("worker"),
         ),
       Button(h)
-        .class("task-origin")
+        .class("gap-8 card task-origin")
         .on("click", goTo(model, workTask.projectId, { tab: "tasks", task: workTask.id }))
         .children(
           h.span.class("task-origin-icon").attr("aria-hidden", "true").children("📋"),
-          h.span.class("task-origin-title").children(workTask.title),
+          h.span.class("clip bold").children(workTask.title),
           statusBadge(h, workTask.status),
         ),
     );
@@ -358,11 +358,11 @@ const turn = (h: H, model: ControlPlaneModel) => {
     const look = { mood: RUN_MOODS[task.state._tag], size: "sm" } as const;
     return h.article
       .key(task.id)
-      .class("turn-group", task.inheritedFrom && "turn-group-inherited")
+      .class("stack gap-10", task.inheritedFrom && "turn-group-inherited")
       .children(
         request(task),
         h.div
-          .class("msg msg-bot")
+          .class("stack gap-4 msg-bot")
           .children(
             h.div
               .class("msg-sender msg-sender-bot")
@@ -410,7 +410,7 @@ const forkBanner = (h: H, model: ControlPlaneModel, origin: ForkOrigin) => {
     }),
   );
   return h.div
-    .class("fork-banner")
+    .class("row wrap gap-8 box fork-banner")
     .attr("role", "note")
     .children(
       h.span.children(
@@ -423,7 +423,7 @@ const forkBanner = (h: H, model: ControlPlaneModel, origin: ForkOrigin) => {
           : h.strong.children(origin.sourceName),
         ".",
       ),
-      h.span.class("muted-text").children("Both conversations share the same project files."),
+      h.span.class("flush muted").children("Both conversations share the same project files."),
     );
 };
 
@@ -448,7 +448,7 @@ const itemEditPanel = (
           ControlPlaneMessage.ChangedItemEdit({ edit: { ...editing, ...next } });
         const { name, target, notes } = editing;
         return h.form
-          .class("item-edit")
+          .class("row wrap gap-8 item-edit")
           .attr("aria-label", `Edit ${label}`)
           .on("submit", ControlPlaneMessage.SubmittedEdit())
           .children(
@@ -475,7 +475,7 @@ const itemEditPanel = (
               .children("Save"),
             cancel("Cancel"),
             notes &&
-              h.label.class("item-edit-notes").children(
+              h.label.class("stack gap-4 item-edit-notes").children(
                 "Notes: what it remembers after a reset. It updates them too.",
                 h.textarea
                   .attr("aria-label", "Notes")
@@ -490,7 +490,7 @@ const itemEditPanel = (
       },
       ConfirmingDelete: ({ item }) =>
         h.div
-          .class("item-edit item-delete")
+          .class("row wrap gap-8 item-edit item-delete")
           .attr("role", "group")
           .attr("aria-label", `Delete ${label}?`)
           .children(
@@ -575,12 +575,12 @@ export const chatView = (h: H, model: ControlPlaneModel, { project, bot, chat }:
   const header = () => {
     if (!shown) {
       return h.div
-        .class("chat-header-row")
-        .children(h.span.class("muted-text").children("Select a bot or start a one-off chat"));
+        .class("split wrap gap-10")
+        .children(h.span.class("flush muted").children("Select a bot or start a one-off chat"));
     }
     const { target, name, conversation } = shown;
-    return h.div.class("chat-header-row").children(
-      h.div.class("row-gap").children(
+    return h.div.class("split wrap gap-10").children(
+      h.div.class("row wrap gap-8").children(
         !chat && bot && botAvatar(h, model, bot.id, { mood: status.mood, size: "lg" }),
         h.strong.class("chat-title").children(name),
         !chat && h.span.class(badge.cls).children(badge.text),
@@ -598,7 +598,7 @@ export const chatView = (h: H, model: ControlPlaneModel, { project, bot, chat }:
           h.span.class("badge badge-warn").children("Model no longer offered"),
         chat && h.span.class(badge.cls).children(badge.text),
       ),
-      h.div.class("row-gap").children(
+      h.div.class("row wrap gap-8").children(
         contextMeter(h, conversation?.contextUsage),
         forkButton(
           h,
@@ -628,7 +628,7 @@ export const chatView = (h: H, model: ControlPlaneModel, { project, bot, chat }:
 
   const empty = () =>
     h.div
-      .class("empty-chat")
+      .class("stack gap-12 empty-chat")
       .children(
         !chat && bot
           ? botAvatar(h, model, bot.id, { mood: status.mood, size: "xl" })
@@ -663,13 +663,13 @@ export const chatView = (h: H, model: ControlPlaneModel, { project, bot, chat }:
         .key(shown?.id ?? "none")
         .class("messages")
         .children(
-          h.div.class("messages-inner").children(
+          h.div.class("stack gap-16 messages-inner").children(
             turns.length === 0 && empty(),
             inherited.map(renderTurn),
             forkedFrom &&
               inherited.length > 0 &&
               h.div
-                .class("fork-divider")
+                .class("row gap-10 fork-divider")
                 .attr("role", "separator")
                 .attr("aria-label", `Forked from ${forkedFrom.sourceName}`)
                 .children(

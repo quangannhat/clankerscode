@@ -266,16 +266,16 @@ export const RoutinesPage = Html.component({
       return Button(h)
         .key(routine.id)
         .attr("aria-pressed", routine.id === shown?.id ? "true" : "false")
-        .class("bot-item", routine.id === shown?.id && "bot-item-active")
+        .class("stack gap-3 bot-item", routine.id === shown?.id && "bot-item-active")
         .on("click", RoutinesPageMessage.PickedRoutine({ routineId: routine.id }))
         .children(
           h.div
-            .class("bot-row")
+            .class("split gap-6")
             .children(
-              h.span.class("bot-name").children(routine.name),
+              h.span.class("clip bot-name").children(routine.name),
               h.span.class(badge.cls).children(badge.label),
             ),
-          h.div.class("bot-meta routine-schedule-lines").children(
+          h.div.class("mono muted text-xs routine-schedule-lines").children(
             h.span.class("chip").attr("title", routine.cron).children(describeCron(routine.cron)),
             !routine.paused &&
               Predicate.isNotNull(routine.nextRunAt) &&
@@ -291,9 +291,9 @@ export const RoutinesPage = Html.component({
       .attr("aria-label", "Routines")
       .class("sidebar")
       .children(
-        h.div.class("project-pane").children(
-          h.header.class("project-head").children(
-            h.div.class("routine-head-row").children(
+        h.div.class("stack project-pane").children(
+          h.header.class("stack gap-2 project-head").children(
+            h.div.class("split gap-8").children(
               h.h2.class("project-title").children("Routines"),
               Button(h)
                 .class("btn btn-sm")
@@ -307,7 +307,7 @@ export const RoutinesPage = Html.component({
                 .attr("title", routinesDir)
                 .children(pathText(routinesDir)),
           ),
-          h.div.class("sidebar-list").children(
+          h.div.class("stack gap-10 sidebar-list").children(
             loadErrors.map((err) =>
               h.div
                 .key(err.filePath)
@@ -327,7 +327,7 @@ export const RoutinesPage = Html.component({
         ),
       );
 
-    const page = () => h.section.attr("aria-label", "Routines").class("task-view");
+    const page = () => h.section.attr("aria-label", "Routines").class("stack task-view");
     const banner =
       Predicate.isNotNull(h.props.error) &&
       h.p.attr("role", "alert").class("error-banner").children(h.props.error);
@@ -342,12 +342,12 @@ export const RoutinesPage = Html.component({
               .class("chat-header")
               .children(
                 h.div
-                  .class("chat-header-row")
+                  .class("split wrap gap-10")
                   .children(h.strong.class("chat-title").children("Routines")),
               ),
             banner,
             h.div
-              .class("empty-chat routine-empty")
+              .class("stack gap-12 empty-chat routine-empty")
               .children(
                 h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
                 h.p.children(
@@ -367,8 +367,8 @@ export const RoutinesPage = Html.component({
       const text = textOf(run, model.tab);
       const badge = badgeOf(run, false);
       const hasRawInput = state._tag === "Done" && (state.rawInput ?? "").length > 0;
-      return h.div.class("routine-run-panel").children(
-        h.div.class("routine-run-bar").children(
+      return h.div.class("stack gap-10").children(
+        h.div.class("split wrap gap-8").children(
           TabBar(h, {
             key: "output",
             value: model.tab,
@@ -380,13 +380,13 @@ export const RoutinesPage = Html.component({
               : [["output", "Output"]],
             onSelect: (tab) => RoutinesPageMessage.PickedTab({ tab }),
           }),
-          h.div.class("row-gap").children(
+          h.div.class("row wrap gap-8").children(
             h.span.class(badge.cls).children(badge.label),
             h.span.class("chip").children(run.trigger),
-            h.span.class("muted-text").children(formatTimestamp(state.startedAt)),
+            h.span.class("flush muted").children(formatTimestamp(state.startedAt)),
             state._tag !== "Running" &&
               h.span
-                .class("muted-text")
+                .class("flush muted")
                 .children(formatDurationMs(state.startedAt, state.finishedAt)),
             Predicate.isNotUndefined(text) &&
               Button(h)
@@ -406,9 +406,9 @@ export const RoutinesPage = Html.component({
       sidebar,
       page().children(
         h.header.class("chat-header").children(
-          h.div.class("chat-header-row").children(
+          h.div.class("split wrap gap-10").children(
             h.div
-              .class("routine-header-info")
+              .class("stack gap-4")
               .children(
                 h.strong.class("chat-title").children(shown.name),
                 h.div
@@ -422,13 +422,13 @@ export const RoutinesPage = Html.component({
                       ? h.span.class("badge badge-muted").children("Paused")
                       : Predicate.isNotNull(shown.nextRunAt) &&
                           h.span
-                            .class("muted-text routine-next-line")
+                            .class("flush muted routine-next-line")
                             .children(
                               `Next: ${formatTimeUntil(shown.nextRunAt)} (${formatTimestamp(shown.nextRunAt)})`,
                             ),
                   ),
               ),
-            h.div.class("row-gap").children(
+            h.div.class("row wrap gap-8").children(
               Button(h)
                 .class("btn btn-sm btn-primary")
                 .disabled(isRunning)
@@ -446,31 +446,31 @@ export const RoutinesPage = Html.component({
           ),
         ),
         banner,
-        h.div.class("routine-body").children(
+        h.div.class("stack gap-16 routine-body").children(
           h.div
-            .class("routine-meta-bar")
+            .class("stack gap-4")
             .children(
               shown.description && h.p.class("routine-desc").children(shown.description),
               h.span
-                .class("muted-text routine-file")
+                .class("flush muted routine-file")
                 .attr("title", shown.filePath)
                 .children(shown.filePath),
             ),
           Predicate.isNull(run)
             ? h.div
-                .class("empty-chat")
+                .class("stack gap-12 empty-chat")
                 .children(h.p.children("No runs yet. Click Run now to test this routine."))
             : runPanel(run),
           runs.length > 1 &&
-            h.div.class("routine-history").children(
+            h.div.class("stack gap-8").children(
               h.h3.class("routine-history-title").children("Recent runs"),
-              h.div.class("routine-history-list").children(
+              h.div.class("wrap gap-6").children(
                 runs.map((r) => {
                   const badge = badgeOf(r, false);
                   return Button(h)
                     .key(r.id)
                     .class(
-                      "routine-history-pill",
+                      "gap-6 routine-history-pill",
                       r.id === run?.id && "routine-history-pill-active",
                     )
                     .on("click", RoutinesPageMessage.PickedRun({ runId: r.id }))

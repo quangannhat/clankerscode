@@ -1,25 +1,25 @@
-import { Clock, Context, Deferred, Effect, Exit, Layer, Match, Predicate, Ref } from "effect";
+import { Clock, Context, Deferred, Effect, Layer, Match, Predicate } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import type { AcpSpawnFn } from "./acpConnection.ts";
 import { probeAcpCommands, probeGeminiModels, probeOpenCodeModels } from "./acpInfo.ts";
 import { probeClaudeCommands, probeClaudeModels, probeClaudeUsage } from "./claudeInfo.ts";
 import {
   FALLBACK_MODELS,
-  HarnessCatalog,
   HarnessCommandsReady,
-  HarnessUsageSnapshot,
-  HarnessUsageUnavailable,
   fallbackCatalog,
   mergeUsageWindow,
+  usageUnavailable,
+  type HarnessCatalog,
   type HarnessCommandList,
   type HarnessModelStatus,
+  type HarnessUsageSnapshot,
   type HarnessUsageStatus,
 } from "./controlsSchema.ts";
 import { GEMINI_ACP, spawnAcpProcess } from "./GeminiAdapter.ts";
 import { probeGeminiUsage, runAgyUsageCommand } from "./geminiInfo.ts";
 import { OPENCODE_ACP, spawnOpenCode } from "./OpenCodeAdapter.ts";
 import {
-  NonBlankString,
+  type NonBlankString,
   type HarnessId,
   type ThinkingLevel,
   type UsageHarnessId,
@@ -36,8 +36,8 @@ export interface HarnessInfoProbes {
 }
 
 interface CacheEntry<V> {
-  readonly value?: V;
-  readonly inflight?: Deferred.Deferred<V>;
+  value: V | undefined;
+  inflight: Deferred.Deferred<V> | undefined;
 }
 
 interface CoalescedCacheOptions<V> {
@@ -50,120 +50,51 @@ interface CoalescedCacheOptions<V> {
 /**
  * In-memory cache with in-flight request coalescing.
  * Concurrent reads for the same key share one underlying probe fiber;
- * `refresh: true` forces a new probe once any in-flight read has finished.
+ * `refresh: true` skips the cached value, joining a probe already in flight or starting a new one.
  */
 const makeCoalescedCache = <V>(options?: CoalescedCacheOptions<V>) =>
-  Effect.gen(function* () {
-    const scope = yield* Effect.scope;
-    const mapRef = yield* Ref.make<ReadonlyMap<string, CacheEntry<V>>>(new Map());
-
-    type CacheDecision =
-      | { readonly _tag: "Hit"; readonly value: V }
-      | { readonly _tag: "Join"; readonly deferred: Deferred.Deferred<V> }
-      | { readonly _tag: "Run"; readonly deferred: Deferred.Deferred<V> };
+  Effect.map(Effect.scope, (scope) => {
+    const entries = new Map<string, CacheEntry<V>>();
+    const entryOf = (key: string): CacheEntry<V> => {
+      const entry = entries.get(key) ?? { value: undefined, inflight: undefined };
+      entries.set(key, entry);
+      return entry;
+    };
 
     const get = (key: string, refresh: boolean, load: () => Effect.Effect<V>): Effect.Effect<V> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const decision = yield* Ref.modify(
-            mapRef,
-            (m): readonly [CacheDecision, ReadonlyMap<string, CacheEntry<V>>] => {
-              const existing = m.get(key);
-              if (Predicate.isNotUndefined(existing)) {
-                if (!refresh && Predicate.isNotUndefined(existing.value)) {
-                  return [{ _tag: "Hit", value: existing.value }, m];
-                }
-                if (Predicate.isNotUndefined(existing.inflight)) {
-                  return [{ _tag: "Join", deferred: existing.inflight }, m];
-                }
-              }
-              const deferred = Deferred.makeUnsafe<V>();
-              const next = new Map(m);
-              next.set(
-                key,
-                Predicate.isNotUndefined(existing) && Predicate.isNotUndefined(existing.value)
-                  ? { value: existing.value, inflight: deferred }
-                  : { inflight: deferred },
-              );
-              return [{ _tag: "Run", deferred }, next];
-            },
-          );
-
-          if (decision._tag === "Hit") {
-            return decision.value;
-          }
-          if (decision._tag === "Join") {
-            return yield* restore(Deferred.await(decision.deferred));
-          }
-
-          const deferred = decision.deferred;
           const startedAt = yield* Clock.currentTimeMillis;
+          // No yields until `inflight` is set, so two callers can't both start a probe.
+          const entry = entryOf(key);
+          if (!refresh && Predicate.isNotUndefined(entry.value)) return entry.value;
+          if (Predicate.isNotUndefined(entry.inflight)) {
+            return yield* restore(Deferred.await(entry.inflight));
+          }
+          const inflight = Deferred.makeUnsafe<V>();
+          entry.inflight = inflight;
           yield* load().pipe(
-            Effect.onExit((exit) =>
-              Exit.isSuccess(exit)
-                ? Effect.gen(function* () {
-                    const resolved = yield* Ref.modify(
-                      mapRef,
-                      (m): readonly [V, ReadonlyMap<string, CacheEntry<V>>] => {
-                        const cur = m.get(key);
-                        const merged = Predicate.isNotUndefined(options?.merge)
-                          ? options.merge(cur?.value, exit.value, startedAt)
-                          : exit.value;
-                        const next = new Map(m);
-                        const keep = options?.shouldCache?.(merged) ?? true;
-                        if (keep) {
-                          next.set(key, { value: merged });
-                        } else if (
-                          Predicate.isNotUndefined(cur) &&
-                          Predicate.isNotUndefined(cur.value)
-                        ) {
-                          next.set(key, { value: cur.value });
-                        } else {
-                          next.delete(key);
-                        }
-                        return [merged, next];
-                      },
-                    );
-                    yield* Deferred.succeed(deferred, resolved);
-                  })
-                : Effect.gen(function* () {
-                    yield* Ref.update(mapRef, (m) => {
-                      const cur = m.get(key);
-                      if (Predicate.isUndefined(cur) || cur.inflight !== deferred) return m;
-                      const next = new Map(m);
-                      if (Predicate.isNotUndefined(cur.value)) {
-                        next.set(key, { value: cur.value });
-                      } else {
-                        next.delete(key);
-                      }
-                      return next;
-                    });
-                    yield* Deferred.done(deferred, exit);
-                  }),
-            ),
+            Effect.map((fresh) => {
+              const merged = options?.merge?.(entry.value, fresh, startedAt) ?? fresh;
+              if (options?.shouldCache?.(merged) ?? true) entry.value = merged;
+              return merged;
+            }),
+            Effect.onExit((exit) => {
+              entry.inflight = undefined;
+              return Deferred.done(inflight, exit);
+            }),
             Effect.forkIn(scope),
           );
-
-          return yield* restore(Deferred.await(deferred));
+          return yield* restore(Deferred.await(inflight));
         }),
       );
 
-    const peek = (key: string): Effect.Effect<V | undefined> =>
-      Ref.get(mapRef).pipe(Effect.map((m) => m.get(key)?.value));
+    const peek = (key: string): V | undefined => entries.get(key)?.value;
 
-    const update = (key: string, f: (current: V | undefined) => V): Effect.Effect<void> =>
-      Ref.update(mapRef, (m) => {
-        const existing = m.get(key);
-        const value = f(existing?.value);
-        const next = new Map(m);
-        next.set(
-          key,
-          Predicate.isNotUndefined(existing?.inflight)
-            ? { value, inflight: existing.inflight }
-            : { value },
-        );
-        return next;
-      });
+    const update = (key: string, f: (current: V | undefined) => V): void => {
+      const entry = entryOf(key);
+      entry.value = f(entry.value);
+    };
 
     return { get, peek, update };
   });
@@ -181,14 +112,12 @@ const mergeProbeWithLiveUsage = (
   ) {
     return fresh;
   }
-  if (fresh._tag !== "Available") {
-    return existing;
-  }
-  let merged: HarnessUsageStatus = fresh;
-  for (const win of existing.windows) {
-    merged = mergeUsageWindow(merged, win, Math.max(existing.checkedAt, fresh.checkedAt));
-  }
-  return merged;
+  if (fresh._tag !== "Available") return existing;
+  const checkedAt = Math.max(existing.checkedAt, fresh.checkedAt);
+  return existing.windows.reduce<HarnessUsageStatus>(
+    (merged, window) => mergeUsageWindow(merged, window, checkedAt),
+    fresh,
+  );
 };
 
 /**
@@ -234,11 +163,9 @@ export class HarnessInfo extends Context.Service<
           const refresh = opts?.refresh ?? false;
           const load = (harness: HarnessId) =>
             modelsCache.get(harness, refresh, () => probes.loadModels(harness));
-          return HarnessCatalog.make(
-            yield* Effect.all(
-              { claude: load("claude"), gemini: load("gemini"), opencode: load("opencode") },
-              { concurrency: "unbounded" },
-            ),
+          return yield* Effect.all(
+            { claude: load("claude"), gemini: load("gemini"), opencode: load("opencode") },
+            { concurrency: "unbounded" },
           );
         });
 
@@ -257,14 +184,12 @@ export class HarnessInfo extends Context.Service<
           readonly refresh?: boolean;
         }) {
           const refresh = opts?.refresh ?? false;
-          const [claude, gemini] = yield* Effect.all(
-            [
-              usageCache.get("claude", refresh, () => probes.loadUsage("claude")),
-              usageCache.get("gemini", refresh, () => probes.loadUsage("gemini")),
-            ],
+          const load = (harness: UsageHarnessId) =>
+            usageCache.get(harness, refresh, () => probes.loadUsage(harness));
+          return yield* Effect.all(
+            { claude: load("claude"), gemini: load("gemini") },
             { concurrency: "unbounded" },
           );
-          return HarnessUsageSnapshot.make({ claude, gemini });
         });
 
         const recordRateLimit = Effect.fn("HarnessInfo.recordRateLimit")(function* (
@@ -272,27 +197,16 @@ export class HarnessInfo extends Context.Service<
           window: UsageWindow,
         ) {
           const now = yield* Clock.currentTimeMillis;
-          yield* usageCache.update(harness, (current) =>
-            mergeUsageWindow(
-              current ??
-                HarnessUsageUnavailable.make({
-                  reason: NonBlankString.make("Not checked yet."),
-                  checkedAt: now,
-                }),
-              window,
-              now,
-            ),
+          usageCache.update(harness, (current) =>
+            mergeUsageWindow(current ?? usageUnavailable("Not checked yet.", now), window, now),
           );
         });
 
-        const supportedThinkingLevels = Effect.fnUntraced(function* (
-          harness: HarnessId,
-          modelId: string,
-        ) {
-          const cached = yield* modelsCache.peek(harness);
-          const list = cached?.models ?? FALLBACK_MODELS[harness];
-          return list.find((m) => m.id === modelId)?.supportedThinkingLevels;
-        });
+        const supportedThinkingLevels = (harness: HarnessId, modelId: string) =>
+          Effect.sync(() => {
+            const models = modelsCache.peek(harness)?.models ?? FALLBACK_MODELS[harness];
+            return models.find((m) => m.id === modelId)?.supportedThinkingLevels;
+          });
 
         return HarnessInfo.of({
           getModels,
@@ -340,21 +254,11 @@ export class HarnessInfo extends Context.Service<
     readonly commands?: HarnessCommandList;
     readonly usage?: HarnessUsageSnapshot;
   }): Layer.Layer<HarnessInfo> => {
-    const catalog = overrides?.catalog ?? fallbackCatalog(NonBlankString.make("Test defaults"), 0);
+    const catalog = overrides?.catalog ?? fallbackCatalog("Test defaults");
     const commands =
       overrides?.commands ?? HarnessCommandsReady.make({ commands: [], fetchedAt: 0 });
-    const usage =
-      overrides?.usage ??
-      HarnessUsageSnapshot.make({
-        claude: HarnessUsageUnavailable.make({
-          reason: NonBlankString.make("Not checked in tests."),
-          checkedAt: 0,
-        }),
-        gemini: HarnessUsageUnavailable.make({
-          reason: NonBlankString.make("Not checked in tests."),
-          checkedAt: 0,
-        }),
-      });
+    const notChecked = usageUnavailable("Not checked in tests.", 0);
+    const usage = overrides?.usage ?? { claude: notChecked, gemini: notChecked };
     return HarnessInfo.layerFromProbes({
       loadModels: (harness) => Effect.succeed(catalog[harness]),
       loadCommands: () => Effect.succeed(commands),

@@ -103,7 +103,7 @@ export const ModelPicker = <M>(
   const option = (value: string, label: string) =>
     h.option.key(value).attr("value", value).children(label);
   return h.div.class(options.compact ? "model-picker-inline" : "model-picker-block").children(
-    h.div.class("form-row model-picker-row").children(
+    h.div.class("gap-6 form-row model-picker-row").children(
       h.select
         .attr("aria-label", options.label)
         .value(choiceOf(target._tag, target.model))

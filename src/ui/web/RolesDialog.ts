@@ -221,8 +221,8 @@ export const RolesDialog = Html.component({
       control: C,
     ) =>
       h.div
-        .class("role-field")
-        .children(h.label.class("field-label").attr("for", id).children(label), control);
+        .class("stack gap-4 role-field")
+        .children(h.label.class("eyebrow").attr("for", id).children(label), control);
     const text = (
       label: string,
       id: string,
@@ -252,11 +252,11 @@ export const RolesDialog = Html.component({
     const editor = () =>
       h.form
         .attr("aria-label", "Role")
-        .class("role-editor")
+        .class("stack gap-12 role-editor")
         .on("submit", RolesDialogMessage.Submitted())
         .children(
           h.div
-            .class("role-editor-top")
+            .class("row gap-16")
             .children(
               h.div
                 .class("role-preview")
@@ -264,18 +264,18 @@ export const RolesDialog = Html.component({
                   clankerAvatar(h, { seed: draft.botName || "new-role", gear, size: "xl" }),
                 ),
               h.div
-                .class("role-editor-names")
+                .class("stack gap-8 role-editor-names")
                 .children(
                   text("Name", "role-name", "name", "e.g. Reviewer (Read-Only)"),
                   h.div
-                    .class("form-row")
+                    .class("gap-6 form-row")
                     .children(
                       text("Short name", "role-short", "shortName", "Reviewer"),
                       text("Bot name", "role-bot-name", "botName", "@reviewer"),
                     ),
                 ),
             ),
-          h.div.class("form-row").children(
+          h.div.class("gap-6 form-row").children(
             choice("Mode", "role-mode", draft.mode, MODES, (mode) => ({ mode })),
             choice(
               "Workers load (Claude only)",
@@ -285,9 +285,9 @@ export const RolesDialog = Html.component({
               (workerSetup) => ({ workerSetup }),
             ),
           ),
-          h.fieldset.class("role-gear").children(
-            h.legend.class("field-label").children("Gear"),
-            h.div.class("form-row").children(
+          h.fieldset.class("stack gap-6 role-gear").children(
+            h.legend.class("eyebrow").children("Gear"),
+            h.div.class("gap-6 form-row").children(
               choice("Hat", "role-hat", gear.hat, HATS, (hat) => ({ gear: { ...gear, hat } })),
               choice("Face", "role-face", gear.face, FACES, (face) => ({
                 gear: { ...gear, face },
@@ -310,7 +310,7 @@ export const RolesDialog = Html.component({
           ]),
           // The app's error banner sits behind the dialog; say it here too.
           ErrorNote(h, error),
-          h.footer.class("role-editor-foot").children(
+          h.footer.class("split gap-12 role-editor-foot").children(
             Predicate.isNull(roleId)
               ? h.span.class("role-note").children("Not saved yet")
               : holders.length > 0
@@ -337,7 +337,7 @@ export const RolesDialog = Html.component({
     const list = () =>
       h.nav
         .attr("aria-label", "All roles")
-        .class("roles-list")
+        .class("stack gap-8 roles-list")
         .children(
           h.ul.children(
             roles.map((role) => {
@@ -345,14 +345,14 @@ export const RolesDialog = Html.component({
               return h.li.key(role.id).children(
                 Button(h)
                   .attr("aria-current", role.id === roleId ? "true" : undefined)
-                  .class("role-item", role.id === roleId && "role-item-active")
+                  .class("gap-8 role-item", role.id === roleId && "role-item-active")
                   .on(
                     "click",
                     RolesDialogMessage.Edited({ editing: { roleId: role.id, draft: role } }),
                   )
                   .children(
                     clankerAvatar(h, { seed: role.botName, gear: role.gear, size: "sm" }),
-                    h.span.class("role-item-name").children(role.name),
+                    h.span.class("clip").children(role.name),
                     h.span
                       .class("role-item-count")
                       .children(count === 1 ? "1 bot" : `${count} bots`),

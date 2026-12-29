@@ -1,46 +1,27 @@
 import { DateTime, Match, Option, Predicate, Schema } from "effect";
 import {
   ClaudeModel,
-  ClaudeThinkingLevel,
   DEFAULT_THINKING_LEVEL,
   GeminiThinkingLevel,
   NonBlankString,
   ThinkingLevel,
+  UsageHarnessId,
   UsageWindow,
   type HarnessId,
   type HarnessTarget,
-  type UsageHarnessId,
 } from "./schema.ts";
 
-export const THINKING_LEVEL_ORDER: ReadonlyArray<ThinkingLevel> = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
+export const THINKING_LEVEL_ORDER: ReadonlyArray<ThinkingLevel> = ThinkingLevel.literals;
 
-export const CLAUDE_THINKING_LEVELS: ReadonlyArray<ClaudeThinkingLevel> = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
-
-export const GEMINI_THINKING_LEVELS: ReadonlyArray<GeminiThinkingLevel> = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-];
+export const GEMINI_THINKING_LEVELS: ReadonlyArray<GeminiThinkingLevel> =
+  GeminiThinkingLevel.literals;
 
 export const ModelOption = Schema.Struct({
   id: NonBlankString,
   displayName: NonBlankString,
   /** Thinking levels supported by this model; empty means thinking is not configurable. */
   supportedThinkingLevels: Schema.Array(ThinkingLevel),
-  description: Schema.optionalKey(Schema.String),
+  description: Schema.optional(Schema.String),
 });
 export type ModelOption = typeof ModelOption.Type;
 
@@ -67,64 +48,52 @@ export const HarnessCatalog = Schema.Struct({
 });
 export type HarnessCatalog = typeof HarnessCatalog.Type;
 
-export const CLAUDE_FALLBACK_MODELS: ReadonlyArray<ModelOption> = [
+const builtIn = (
+  id: string,
+  displayName: string,
+  supportedThinkingLevels: ReadonlyArray<ThinkingLevel>,
+): ModelOption =>
   ModelOption.make({
-    id: NonBlankString.make("claude-sonnet-5-6"),
-    displayName: NonBlankString.make("Sonnet 5.6"),
-    supportedThinkingLevels: [...CLAUDE_THINKING_LEVELS],
-  }),
-  ModelOption.make({
-    id: NonBlankString.make("claude-opus-5-6"),
-    displayName: NonBlankString.make("Opus 5.6"),
-    supportedThinkingLevels: [...CLAUDE_THINKING_LEVELS],
-  }),
-];
-
-export const GEMINI_FALLBACK_MODELS: ReadonlyArray<ModelOption> = [
-  ModelOption.make({
-    id: NonBlankString.make("gemini-4-neon"),
-    displayName: NonBlankString.make("Gemini 4 Neon"),
-    supportedThinkingLevels: [...GEMINI_THINKING_LEVELS],
-  }),
-  ModelOption.make({
-    id: NonBlankString.make("gemini-helium"),
-    displayName: NonBlankString.make("Gemini Helium"),
-    supportedThinkingLevels: [...GEMINI_THINKING_LEVELS],
-  }),
-];
+    id: NonBlankString.make(id),
+    displayName: NonBlankString.make(displayName),
+    supportedThinkingLevels,
+  });
 
 /** Uses whichever model OpenCode's own settings pick. */
-export const OPENCODE_DEFAULT_MODEL: ModelOption = ModelOption.make({
-  id: NonBlankString.make("default"),
-  displayName: NonBlankString.make("OpenCode-managed"),
-  supportedThinkingLevels: [...THINKING_LEVEL_ORDER],
-});
+export const OPENCODE_DEFAULT_MODEL = builtIn("default", "OpenCode-managed", THINKING_LEVEL_ORDER);
 
 export const FALLBACK_MODELS: Readonly<Record<HarnessId, ReadonlyArray<ModelOption>>> = {
-  claude: CLAUDE_FALLBACK_MODELS,
-  gemini: GEMINI_FALLBACK_MODELS,
+  claude: [
+    builtIn("claude-sonnet-5-6", "Sonnet 5.6", THINKING_LEVEL_ORDER),
+    builtIn("claude-opus-5-6", "Opus 5.6", THINKING_LEVEL_ORDER),
+  ],
+  gemini: [
+    builtIn("gemini-4-neon", "Gemini 4 Neon", GEMINI_THINKING_LEVELS),
+    builtIn("gemini-helium", "Gemini Helium", GEMINI_THINKING_LEVELS),
+  ],
   opencode: [OPENCODE_DEFAULT_MODEL],
 };
 
 export const DEFAULT_CLAUDE_MODEL: ClaudeModel = ClaudeModel.make("claude-sonnet-5-6");
 
-export const fallbackCatalog = (
-  reason = NonBlankString.make("Built-in defaults"),
-  fetchedAt = 0,
-): HarnessCatalog => {
-  const fallback = (harness: HarnessId) =>
-    HarnessModelsFallback.make({ models: [...FALLBACK_MODELS[harness]], reason, fetchedAt });
-  return HarnessCatalog.make({
-    claude: fallback("claude"),
-    gemini: fallback("gemini"),
-    opencode: fallback("opencode"),
+/** The built-in models, for when the harness can't say what it offers. */
+export const modelsFallback = (harness: HarnessId, reason: string, fetchedAt: number) =>
+  HarnessModelsFallback.make({
+    models: FALLBACK_MODELS[harness],
+    reason: NonBlankString.make(reason),
+    fetchedAt,
   });
-};
+
+export const fallbackCatalog = (reason = "Built-in defaults", fetchedAt = 0): HarnessCatalog => ({
+  claude: modelsFallback("claude", reason, fetchedAt),
+  gemini: modelsFallback("gemini", reason, fetchedAt),
+  opencode: modelsFallback("opencode", reason, fetchedAt),
+});
 
 export const SlashCommandOption = Schema.Struct({
   name: NonBlankString,
   description: Schema.String,
-  argumentHint: Schema.optionalKey(Schema.String),
+  argumentHint: Schema.optional(Schema.String),
 });
 export type SlashCommandOption = typeof SlashCommandOption.Type;
 
@@ -140,12 +109,15 @@ export const HarnessCommandsUnavailable = Schema.TaggedStruct("Unavailable", {
 });
 export type HarnessCommandsUnavailable = typeof HarnessCommandsUnavailable.Type;
 
+export const commandsUnavailable = (reason: string, fetchedAt: number) =>
+  HarnessCommandsUnavailable.make({ reason: NonBlankString.make(reason), fetchedAt });
+
 export const HarnessCommandList = Schema.Union([HarnessCommandsReady, HarnessCommandsUnavailable]);
 export type HarnessCommandList = typeof HarnessCommandList.Type;
 
 export const HarnessUsageAvailable = Schema.TaggedStruct("Available", {
   windows: Schema.Array(UsageWindow),
-  plan: Schema.optionalKey(NonBlankString),
+  plan: Schema.optional(NonBlankString),
   checkedAt: Schema.Finite,
 });
 export type HarnessUsageAvailable = typeof HarnessUsageAvailable.Type;
@@ -155,6 +127,9 @@ export const HarnessUsageUnavailable = Schema.TaggedStruct("Unavailable", {
   checkedAt: Schema.Finite,
 });
 export type HarnessUsageUnavailable = typeof HarnessUsageUnavailable.Type;
+
+export const usageUnavailable = (reason: string, checkedAt: number) =>
+  HarnessUsageUnavailable.make({ reason: NonBlankString.make(reason), checkedAt });
 
 export const HarnessUsageStatus = Schema.Union([HarnessUsageAvailable, HarnessUsageUnavailable]);
 export type HarnessUsageStatus = typeof HarnessUsageStatus.Type;
@@ -174,11 +149,6 @@ export const isThoughtLevelOption = (opt: {
   opt.id === "thought_level" ||
   opt.id === "thinking_level" ||
   opt.id === "effort";
-
-export const clampPercent = (value: number): number => {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(100, Math.round(value * 10) / 10));
-};
 
 /**
  * `agy` offers the same levels for every model but also lists each model and level pair it really
@@ -206,23 +176,9 @@ export const clampThinkingLevel = <T extends ThinkingLevel>(
   requested: ThinkingLevel,
   supported: ReadonlyArray<T>,
 ): T | undefined => {
-  if (supported.length === 0) return undefined;
-  const exact = supported.find((level) => level === requested);
-  if (Predicate.isNotUndefined(exact)) return exact;
-  const reqIdx = THINKING_LEVEL_ORDER.indexOf(requested);
-  let best: T | undefined;
-  let bestDist = Number.POSITIVE_INFINITY;
-  let bestIdx = Number.POSITIVE_INFINITY;
-  for (const candidate of supported) {
-    const idx = THINKING_LEVEL_ORDER.indexOf(candidate);
-    const dist = Math.abs(idx - reqIdx);
-    if (dist < bestDist || (dist === bestDist && idx < bestIdx)) {
-      best = candidate;
-      bestDist = dist;
-      bestIdx = idx;
-    }
-  }
-  return best;
+  const rank = (level: ThinkingLevel) => THINKING_LEVEL_ORDER.indexOf(level);
+  const distance = (level: T) => Math.abs(rank(level) - rank(requested));
+  return [...supported].sort((a, b) => distance(a) - distance(b) || rank(a) - rank(b))[0];
 };
 
 export const harnessIdOfTarget = (target: HarnessTarget): HarnessId =>
@@ -234,10 +190,7 @@ export const harnessIdOfTarget = (target: HarnessTarget): HarnessId =>
     }),
   )(target);
 
-export const findModelOption = (
-  catalog: HarnessCatalog,
-  target: HarnessTarget,
-): ModelOption | undefined =>
+const findModelOption = (catalog: HarnessCatalog, target: HarnessTarget): ModelOption | undefined =>
   catalog[harnessIdOfTarget(target)].models.find((m) => m.id === target.model);
 
 /**
@@ -245,21 +198,16 @@ export const findModelOption = (
  * is absent from it. While in `Fallback` (missing CLI / signed out), we cannot claim
  * a saved model was retired.
  */
-export const isSavedModelMissing = (catalog: HarnessCatalog, target: HarnessTarget): boolean => {
-  const status = catalog[harnessIdOfTarget(target)];
-  return status._tag === "Ready" && !status.models.some((m) => m.id === target.model);
-};
+export const isSavedModelMissing = (catalog: HarnessCatalog, target: HarnessTarget): boolean =>
+  catalog[harnessIdOfTarget(target)]._tag === "Ready" &&
+  Predicate.isUndefined(findModelOption(catalog, target));
 
 export const supportedThinkingForTarget = (
   catalog: HarnessCatalog,
   target: HarnessTarget,
-): ReadonlyArray<ThinkingLevel> => {
-  const entry = findModelOption(catalog, target);
-  if (Predicate.isNotUndefined(entry)) {
-    return entry.supportedThinkingLevels;
-  }
-  return target._tag === "Gemini" ? GEMINI_THINKING_LEVELS : THINKING_LEVEL_ORDER;
-};
+): ReadonlyArray<ThinkingLevel> =>
+  findModelOption(catalog, target)?.supportedThinkingLevels ??
+  (target._tag === "Gemini" ? GEMINI_THINKING_LEVELS : THINKING_LEVEL_ORDER);
 
 export interface EffectiveThinking {
   readonly saved: ThinkingLevel;
@@ -291,12 +239,8 @@ export const displayNameForTarget = (catalog: HarnessCatalog, target: HarnessTar
  * Active slash-command filter query at the start of the composer.
  * Returns `None` for ordinary text or once whitespace completes the command token.
  */
-export const slashQueryOf = (prompt: string): Option.Option<string> => {
-  if (!prompt.startsWith("/")) return Option.none();
-  const rest = prompt.slice(1);
-  if (/\s/.test(rest)) return Option.none();
-  return Option.some(rest);
-};
+export const slashQueryOf = (prompt: string): Option.Option<string> =>
+  Option.fromNullishOr(/^\/(\S*)$/.exec(prompt)?.[1]);
 
 /** Filters slash commands case-insensitively: an exact name first, then prefix, then substring matches. */
 export const filterSlashCommands = (
@@ -305,24 +249,16 @@ export const filterSlashCommands = (
 ): ReadonlyArray<SlashCommandOption> => {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return commands;
-  const exact: Array<SlashCommandOption> = [];
-  const prefix: Array<SlashCommandOption> = [];
-  const contains: Array<SlashCommandOption> = [];
-  for (const cmd of commands) {
-    const name = cmd.name.toLowerCase();
-    const desc = cmd.description.toLowerCase();
-    if (name === needle) {
-      exact.push(cmd);
-    } else if (name.startsWith(needle)) {
-      prefix.push(cmd);
-    } else if (name.includes(needle) || desc.includes(needle)) {
-      contains.push(cmd);
-    }
-  }
-  return [...exact, ...prefix, ...contains];
+  const rankOf = ({ name, description }: SlashCommandOption) => {
+    const lower = name.toLowerCase();
+    if (lower === needle) return 0;
+    if (lower.startsWith(needle)) return 1;
+    return lower.includes(needle) || description.toLowerCase().includes(needle) ? 2 : 3;
+  };
+  return [0, 1, 2].flatMap((rank) => commands.filter((command) => rankOf(command) === rank));
 };
 
-export const USAGE_WARNING_THRESHOLD = 80;
+const USAGE_WARNING_THRESHOLD = 80;
 
 export interface UsageWarning {
   readonly harness: UsageHarnessId;
@@ -333,21 +269,19 @@ export const usageWarningsOf = (
   usage: HarnessUsageSnapshot | null,
 ): ReadonlyArray<UsageWarning> => {
   if (Predicate.isNull(usage)) return [];
-  const warnings: Array<UsageWarning> = [];
-  const collect = (harness: UsageHarnessId, status: HarnessUsageStatus) => {
-    if (status._tag !== "Available") return;
-    for (const window of status.windows) {
-      if (window.limitHit || window.usedPercent >= USAGE_WARNING_THRESHOLD) {
-        warnings.push({ harness, window });
-      }
-    }
-  };
-  collect("claude", usage.claude);
-  collect("gemini", usage.gemini);
-  return warnings.sort((a, b) => {
-    if (a.window.limitHit !== b.window.limitHit) return a.window.limitHit ? -1 : 1;
-    return b.window.usedPercent - a.window.usedPercent;
-  });
+  return UsageHarnessId.literals
+    .flatMap((harness) => {
+      const status = usage[harness];
+      return status._tag === "Available"
+        ? status.windows.map((window) => ({ harness, window }))
+        : [];
+    })
+    .filter(({ window }) => window.limitHit || window.usedPercent >= USAGE_WARNING_THRESHOLD)
+    .sort(
+      (a, b) =>
+        Number(b.window.limitHit) - Number(a.window.limitHit) ||
+        b.window.usedPercent - a.window.usedPercent,
+    );
 };
 
 /** Merges a single live `UsageWindow` update into an existing `HarnessUsageStatus`. */
@@ -356,29 +290,25 @@ export const mergeUsageWindow = (
   window: UsageWindow,
   observedAt: number,
 ): HarnessUsageStatus => {
-  if (current._tag !== "Available") {
-    return HarnessUsageAvailable.make({ windows: [window], checkedAt: observedAt });
-  }
-  const idx = current.windows.findIndex((w) => w.id === window.id);
-  const windows =
-    idx === -1
-      ? [...current.windows, window]
-      : current.windows.map((w, i) => (i === idx ? window : w));
-  return Predicate.isNotUndefined(current.plan)
-    ? HarnessUsageAvailable.make({ windows, plan: current.plan, checkedAt: observedAt })
-    : HarnessUsageAvailable.make({ windows, checkedAt: observedAt });
+  const { windows, plan } =
+    current._tag === "Available" ? current : { windows: [], plan: undefined };
+  return HarnessUsageAvailable.make({
+    windows: windows.some((known) => known.id === window.id)
+      ? windows.map((known) => (known.id === window.id ? window : known))
+      : [...windows, window],
+    plan,
+    checkedAt: observedAt,
+  });
 };
 
 /** Formats an epoch-ms reset time concisely for UI and plain-word error messages. */
-export const formatResetTime = (resetsAtMs: number): string => {
-  const d = new Date(resetsAtMs);
-  return d.toLocaleString(undefined, {
+export const formatResetTime = (resetsAtMs: number): string =>
+  new Date(resetsAtMs).toLocaleString(undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
-};
 
 export const SUBSCRIPTION_LABELS: Readonly<Record<HarnessId, string>> = {
   claude: "Claude subscription",
@@ -392,61 +322,35 @@ const LIMIT_OWNERS: Readonly<Record<HarnessId, string>> = {
   opencode: "OpenCode",
 };
 
-/**
- * Formats a usage-limit turn failure in plain words, including the reset time when known.
- */
-export const formatUsageLimitError = (
-  harness: HarnessId,
-  opts?: { readonly label?: string; readonly resetsAt?: number; readonly detail?: string },
-): string => {
-  const who = LIMIT_OWNERS[harness];
-  const scope =
-    Predicate.isNotUndefined(opts?.label) && opts.label.trim().length > 0 ? ` (${opts.label})` : "";
-  if (Predicate.isNotUndefined(opts?.resetsAt) && Number.isFinite(opts.resetsAt)) {
-    return `${who} usage limit reached${scope}. Resets ${formatResetTime(opts.resetsAt)}.`;
-  }
-  return `${who} usage limit reached${scope}. Wait for your usage window to reset before trying again.`;
-};
-
 const USAGE_LIMIT_PATTERN =
   /rate[_ ]limit|usage[_ ]limit|hit your limit|quota exceeded|resource_exhausted|too many requests|\b429\b|out of credits|spend limit reached|weekly limit|5-hour limit/i;
 
 const ISO_TIMESTAMP_PATTERN =
   /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b/;
 
-/** Detects usage/quota limit errors from raw harness error text and extracts any ISO reset time. */
+/** An ISO time as epoch milliseconds, unless it is missing, unreadable or the zero time. */
+export const isoMillis = (value: string | null | undefined): number | undefined => {
+  const ms = Option.match(DateTime.make(value ?? ""), {
+    onNone: () => 0,
+    onSome: DateTime.toEpochMillis,
+  });
+  return ms > 0 ? ms : undefined;
+};
+
+/** Says in plain words that a usage limit ended the turn, or `undefined` when it was something else. */
 export const detectUsageLimitFailure = (
   harness: HarnessId,
   rawMessage: string,
   rejectedWindow?: UsageWindow,
 ): string | undefined => {
-  if (Predicate.isNotUndefined(rejectedWindow)) {
-    return Predicate.isNotUndefined(rejectedWindow.resetsAt)
-      ? formatUsageLimitError(harness, {
-          label: rejectedWindow.label,
-          resetsAt: rejectedWindow.resetsAt,
-        })
-      : formatUsageLimitError(harness, { label: rejectedWindow.label });
-  }
-  if (!USAGE_LIMIT_PATTERN.test(rawMessage)) return undefined;
-  const isoMatch = ISO_TIMESTAMP_PATTERN.exec(rawMessage);
-  if (Predicate.isNotNull(isoMatch)) {
-    const dt = DateTime.make(isoMatch[0]);
-    if (Option.isSome(dt)) {
-      const ms = DateTime.toEpochMillis(dt.value);
-      if (ms > 0) {
-        return formatUsageLimitError(harness, { resetsAt: ms });
-      }
-    }
-  }
-  return formatUsageLimitError(harness);
-};
-
-const MAX_COMMAND_DESC_CHARS = 180;
-
-/** A slash command description, short enough for one menu row. */
-export const clipCommandDescription = (text: string): string => {
-  const trimmed = text.trim();
-  if (trimmed.length <= MAX_COMMAND_DESC_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_COMMAND_DESC_CHARS - 1).trimEnd()}…`;
+  const rejected = Predicate.isNotUndefined(rejectedWindow);
+  if (!rejected && !USAGE_LIMIT_PATTERN.test(rawMessage)) return undefined;
+  const scope = rejected ? ` (${rejectedWindow.label})` : "";
+  const resetsAt = rejected
+    ? rejectedWindow.resetsAt
+    : isoMillis(ISO_TIMESTAMP_PATTERN.exec(rawMessage)?.[0]);
+  const next = Predicate.isNotUndefined(resetsAt)
+    ? `Resets ${formatResetTime(resetsAt)}.`
+    : "Wait for your usage window to reset before trying again.";
+  return `${LIMIT_OWNERS[harness]} usage limit reached${scope}. ${next}`;
 };

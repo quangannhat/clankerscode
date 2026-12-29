@@ -115,7 +115,7 @@ export const Composer = Html.component({
         .id(MENU_ID)
         .attr("role", "listbox")
         .attr("aria-label", "Slash commands")
-        .class("slash-menu-list")
+        .class("stack gap-2 slash-menu-list")
         .children(
           matches.map((command) =>
             h.li
@@ -123,15 +123,15 @@ export const Composer = Html.component({
               .id(optionId(command.name))
               .attr("role", "option")
               .attr("aria-selected", command === active ? "true" : "false")
-              .class("slash-option", command === active && "slash-option-active")
+              .class("stack gap-2 slash-option", command === active && "slash-option-active")
               .on("click", ComposerMessage.PickedCommand({ name: command.name }))
               .children(
                 h.span
-                  .class("slash-option-head")
+                  .class("gap-8 slash-option-head")
                   .children(
                     h.span.class("slash-option-name").children(`/${command.name}`),
                     command.argumentHint &&
-                      h.span.class("slash-option-hint").children(command.argumentHint),
+                      h.span.class("mono muted text-xs").children(command.argumentHint),
                   ),
                 command.description.length > 0 &&
                   h.span.class("slash-option-desc").children(command.description),
@@ -147,10 +147,10 @@ export const Composer = Html.component({
             index: (model.highlighted + delta + matches.length) % matches.length,
           });
 
-    return h.div.class("composer-wrap").children(
+    return h.div.class("stack composer-wrap").children(
       open && h.div.class("slash-menu").children(menu()),
       h.form
-        .class("composer")
+        .class("gap-8 composer")
         .on("submit", ComposerMessage.Submitted())
         .children(
           h.input
@@ -162,7 +162,7 @@ export const Composer = Html.component({
             .attr("aria-controls", active && MENU_ID)
             .attr("aria-activedescendant", active && optionId(active.name))
             .attr("placeholder", placeholder)
-            .class("composer-input")
+            .class("field composer-input")
             .value(prompt)
             .on("input", ({ value }) => ComposerMessage.Typed({ prompt: value }))
             .on(

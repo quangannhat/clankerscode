@@ -33,10 +33,10 @@ const usageWindow = (h: H, title: string, win: UsageWindow) => {
   const high = pct >= 80;
   return h.div
     .key(win.id)
-    .class("usage-window")
+    .class("stack gap-5")
     .children(
       h.div
-        .class("usage-window-head")
+        .class("split gap-8")
         .children(
           h.span.class("usage-window-label").children(win.label),
           h.span
@@ -55,7 +55,7 @@ const usageWindow = (h: H, title: string, win: UsageWindow) => {
         .children(h.span.class("usage-meter-fill").attr("style", `width: ${pct}%`)),
       (Predicate.isNotUndefined(win.resetsAt) || win.usedPercent === 0) &&
         h.span
-          .class("muted-text usage-reset")
+          .class("flush muted usage-reset")
           .children(
             Predicate.isNotUndefined(win.resetsAt)
               ? `Resets ${formatResetTime(win.resetsAt)}`
@@ -68,14 +68,14 @@ const usageCard = (h: H, harness: UsageHarnessId, status: HarnessUsageStatus | u
   const title = SUBSCRIPTION_LABELS[harness];
   return h.article
     .key(harness)
-    .class("usage-card")
+    .class("stack gap-14 card usage-card")
     .attr("aria-label", title)
     .children(
       h.header
-        .class("usage-card-head")
+        .class("split gap-8")
         .children(
           h.div
-            .class("row-gap")
+            .class("row wrap gap-8")
             .children(
               h.h3.class("usage-card-title").children(title),
               status?._tag === "Available" &&
@@ -85,20 +85,20 @@ const usageCard = (h: H, harness: UsageHarnessId, status: HarnessUsageStatus | u
           status &&
             status.checkedAt > 0 &&
             h.span
-              .class("muted-text usage-checked")
+              .class("flush muted usage-checked")
               .children(`Read ${formatTimestamp(status.checkedAt)}`),
         ),
-      !status && h.p.attr("role", "status").class("muted-text").children("Loading usage…"),
+      !status && h.p.attr("role", "status").class("flush muted").children("Loading usage…"),
       status?._tag === "Unavailable" &&
         h.div
-          .class("usage-unavailable")
+          .class("stack gap-6 usage-unavailable")
           .children(
             h.span.class("badge badge-muted").children("Unavailable"),
-            h.p.class("muted-text").children(status.reason),
+            h.p.class("flush muted").children(status.reason),
           ),
       status?._tag === "Available" &&
         h.div
-          .class("usage-windows")
+          .class("stack gap-12")
           .children(status.windows.map((win) => usageWindow(h, title, win))),
     );
 };
@@ -119,22 +119,22 @@ export const usagePage = (h: H, model: ControlPlaneModel) =>
       .attr("aria-label", "Usage & limits")
       .class("sidebar")
       .children(
-        h.div.class("project-pane").children(
+        h.div.class("stack project-pane").children(
           h.header
-            .class("project-head")
+            .class("stack gap-2 project-head")
             .children(
               h.div
-                .class("routine-head-row")
+                .class("split gap-8")
                 .children(h.h2.class("project-title").children("Usage & limits"), refreshButton(h)),
             ),
-          h.div.class("sidebar-list").children(
+          h.div.class("stack gap-10 sidebar-list").children(
             HARNESSES.map((harness) => {
               const [cls, text] = summaryOf(model.harnessUsage?.[harness]);
               return h.div
                 .key(harness)
-                .class("usage-sidebar-row")
+                .class("split gap-8 card usage-sidebar-row")
                 .children(
-                  h.span.class("bot-name").children(SUBSCRIPTION_LABELS[harness]),
+                  h.span.class("clip bot-name").children(SUBSCRIPTION_LABELS[harness]),
                   h.span.class(cls).children(text),
                 );
             }),
@@ -143,19 +143,19 @@ export const usagePage = (h: H, model: ControlPlaneModel) =>
       ),
     h.section
       .attr("aria-label", "Usage & limits")
-      .class("task-view")
+      .class("stack task-view")
       .children(
         h.header
           .class("chat-header")
           .children(
             h.div
-              .class("chat-header-row")
+              .class("split wrap gap-10")
               .children(h.strong.class("chat-title").children("Usage & limits"), refreshButton(h)),
           ),
-        h.div.class("usage-grid").children(
+        h.div.class("gap-16 usage-grid").children(
           HARNESSES.map((harness) => usageCard(h, harness, model.harnessUsage?.[harness])),
           h.p
-            .class("muted-text")
+            .class("flush muted")
             .children(
               "OpenCode doesn't report usage. Check the provider you signed in to OpenCode with.",
             ),
@@ -175,7 +175,7 @@ export const usageWarningBar = (h: H, model: ControlPlaneModel) => {
   return h.div
     .attr("role", "status")
     .attr("aria-label", "Usage limit warning")
-    .class("usage-warn-bar", limitHit && "usage-warn-bar-danger")
+    .class("split gap-12 usage-warn-bar", limitHit && "usage-warn-bar-danger")
     .children(
       h.span.class("usage-warn-text").children(`${who} ${label} ${level}${resets}${others}`),
       Button(h)

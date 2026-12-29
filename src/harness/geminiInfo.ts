@@ -1,17 +1,11 @@
-import { Clock, DateTime, Duration, Effect, Option, Predicate, Schema, Stream } from "effect";
+import { Duration, Effect, Option, Predicate, Schema, Stream } from "effect";
 import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 import { describeAcpError } from "./acpInfo.ts";
-import {
-  HarnessUsageAvailable,
-  HarnessUsageUnavailable,
-  clampPercent,
-  type HarnessUsageStatus,
-} from "./controlsSchema.ts";
-import { NonBlankString, UsageWindow } from "./schema.ts";
+import { isoMillis, usageUnavailable, type HarnessUsageStatus } from "./controlsSchema.ts";
+import { finiteOf, maybe, probeUsage, textOf, usageOf, usageWindow } from "./probing.ts";
+import { NonBlankString } from "./schema.ts";
 
-const DEFAULT_USAGE_PROBE_TIMEOUT = Duration.seconds(25);
-
-const decodeNonBlank = Schema.decodeUnknownOption(NonBlankString);
+const USAGE_PROBE_TIMEOUT = Duration.seconds(25);
 
 const AgyUsageBucketSchema = Schema.Struct({
   id: Schema.String,
@@ -31,8 +25,8 @@ const AgyUsageOutputSchema = Schema.Struct({
   command: Schema.Struct({
     name: Schema.Literal("usage"),
     data: Schema.Struct({
-      plan: Schema.optionalKey(Schema.NullOr(Schema.String)),
-      tier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      plan: maybe(Schema.String),
+      tier: maybe(Schema.String),
       groups: Schema.Array(AgyUsageGroupSchema),
     }),
   }),
@@ -45,9 +39,9 @@ const AGY_WINDOW_LABELS: Readonly<Record<string, string>> = {
 };
 
 const formatGroupFamily = (groupName: string | undefined, bucketId: string): string => {
-  const trimmed = groupName?.trim();
-  if (Predicate.isNotUndefined(trimmed) && trimmed.length > 0) {
-    return trimmed.replace(/\s+models$/i, "").replace(/^claude and gpt$/i, "Claude & GPT");
+  const name = textOf(groupName);
+  if (Predicate.isNotUndefined(name)) {
+    return name.replace(/\s+models$/i, "").replace(/^claude and gpt$/i, "Claude & GPT");
   }
   if (bucketId.startsWith("gemini-")) return "Gemini";
   if (bucketId.startsWith("3p-")) return "Claude & GPT";
@@ -58,55 +52,30 @@ const formatGroupFamily = (groupName: string | undefined, bucketId: string): str
 export const decodeGeminiUsage = (stdout: string, checkedAt: number): HarnessUsageStatus => {
   const decoded = decodeAgyUsageJson(stdout.trim());
   if (Option.isNone(decoded) || decoded.value.status !== "SUCCESS") {
-    return HarnessUsageUnavailable.make({
-      reason: NonBlankString.make("Could not decode Antigravity usage output."),
-      checkedAt,
-    });
+    return usageUnavailable("Could not decode Antigravity usage output.", checkedAt);
   }
-  const data = decoded.value.command.data;
-  const windows: Array<UsageWindow> = [];
-  for (const group of data.groups) {
-    for (const bucket of group.buckets ?? []) {
-      const remaining = bucket.remaining_fraction;
-      if (!Predicate.isNumber(remaining) || !Number.isFinite(remaining)) continue;
-      const idOpt = decodeNonBlank(bucket.id.trim());
-      if (Option.isNone(idOpt)) continue;
-      const family = formatGroupFamily(group.name, idOpt.value);
-      const windowLabel =
-        (Predicate.isString(bucket.window) ? AGY_WINDOW_LABELS[bucket.window] : undefined) ??
-        bucket.name?.trim() ??
-        "quota";
-      const labelOpt = decodeNonBlank(`${family} · ${windowLabel}`);
-      const label = Option.isSome(labelOpt) ? labelOpt.value : idOpt.value;
-      const usedPercent = clampPercent((1 - remaining) * 100);
-      const limitHit = remaining <= 0 || usedPercent >= 100;
-      const resetOpt = Predicate.isString(bucket.reset_time)
-        ? DateTime.make(bucket.reset_time)
-        : Option.none();
-      const resetsAt =
-        Option.isSome(resetOpt) && DateTime.toEpochMillis(resetOpt.value) > 0
-          ? DateTime.toEpochMillis(resetOpt.value)
-          : undefined;
-      windows.push(
-        Predicate.isNotUndefined(resetsAt)
-          ? UsageWindow.make({ id: idOpt.value, label, usedPercent, resetsAt, limitHit })
-          : UsageWindow.make({ id: idOpt.value, label, usedPercent, limitHit }),
-      );
-    }
-  }
-  if (windows.length === 0) {
-    return HarnessUsageUnavailable.make({
-      reason: NonBlankString.make("Antigravity did not return any quota windows."),
-      checkedAt,
-    });
-  }
-  const rawPlan = data.plan?.trim() || data.tier?.trim();
-  const plan = Predicate.isNotUndefined(rawPlan)
-    ? Option.getOrUndefined(decodeNonBlank(rawPlan))
-    : undefined;
-  return Predicate.isNotUndefined(plan)
-    ? HarnessUsageAvailable.make({ windows, plan, checkedAt })
-    : HarnessUsageAvailable.make({ windows, checkedAt });
+  const { groups, plan, tier } = decoded.value.command.data;
+  const windows = groups.flatMap((group) =>
+    (group.buckets ?? []).flatMap((bucket) => {
+      const id = textOf(bucket.id);
+      const remaining = finiteOf(bucket.remaining_fraction);
+      if (Predicate.isUndefined(id) || Predicate.isUndefined(remaining)) return [];
+      const quota = AGY_WINDOW_LABELS[bucket.window ?? ""] ?? textOf(bucket.name) ?? "quota";
+      return usageWindow({
+        id,
+        label: `${formatGroupFamily(group.name, id)} · ${quota}`,
+        percent: (1 - remaining) * 100,
+        resetsAt: isoMillis(bucket.reset_time),
+        rejected: remaining <= 0,
+      });
+    }),
+  );
+  return usageOf(
+    windows,
+    textOf(plan) ?? textOf(tier),
+    "Antigravity did not return any quota windows.",
+    checkedAt,
+  );
 };
 
 export interface UsageCommandOutput {
@@ -142,31 +111,24 @@ export const runAgyUsageCommand = (
     ),
   );
 
-export const probeGeminiUsage = Effect.fn("geminiInfo.probeGeminiUsage")(function* (
-  runner: AgyUsageRunner,
-  timeout: Duration.Input = DEFAULT_USAGE_PROBE_TIMEOUT,
-): Effect.fn.Return<HarnessUsageStatus> {
-  const now = yield* Clock.currentTimeMillis;
-  return yield* runner.pipe(
-    Effect.timeoutOrElse({
-      duration: timeout,
-      orElse: () => Effect.fail(NonBlankString.make("Timed out waiting for agy usage.")),
-    }),
-    Effect.map(({ stdout, stderr, exitCode }) => {
-      if (exitCode !== 0) {
-        return HarnessUsageUnavailable.make({
-          reason: describeAcpError(
-            "gemini",
-            stderr.trim() || stdout.trim() || `agy usage exited with code ${exitCode}`,
-            "Could not read Antigravity usage.",
-          ),
-          checkedAt: now,
-        });
-      }
-      return decodeGeminiUsage(stdout, now);
-    }),
-    Effect.catch((reason) =>
-      Effect.succeed(HarnessUsageUnavailable.make({ reason, checkedAt: now })),
+export const probeGeminiUsage = (runner: AgyUsageRunner): Effect.Effect<HarnessUsageStatus> =>
+  probeUsage((now) =>
+    runner.pipe(
+      Effect.timeoutOrElse({
+        duration: USAGE_PROBE_TIMEOUT,
+        orElse: () => Effect.fail(NonBlankString.make("Timed out waiting for agy usage.")),
+      }),
+      Effect.map(({ stdout, stderr, exitCode }) =>
+        exitCode === 0
+          ? decodeGeminiUsage(stdout, now)
+          : usageUnavailable(
+              describeAcpError(
+                "gemini",
+                stderr.trim() || stdout.trim() || `agy usage exited with code ${exitCode}`,
+                "Could not read Antigravity usage.",
+              ),
+              now,
+            ),
+      ),
     ),
-  );
-});
+  ).pipe(Effect.withSpan("geminiInfo.probeGeminiUsage"));

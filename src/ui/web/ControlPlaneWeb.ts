@@ -60,7 +60,7 @@ const sidebar = (h: H, model: ControlPlaneModel, shown: Shown) => {
   }
   return shown.project
     ? projectSidebar(h, model, shown.project, shown)
-    : h.div.class("empty-chat").children(
+    : h.div.class("stack gap-12 empty-chat").children(
         mascot(h),
         h.p.children("No projects yet. Pick a folder to start one."),
         Button(h)
@@ -90,18 +90,18 @@ const tasksView = (h: H, model: ControlPlaneModel, { workTask }: Shown) =>
       })
     : h.section
         .attr("aria-label", "Tasks")
-        .class("task-view")
+        .class("stack task-view")
         .children(
           h.header
             .class("chat-header")
             .children(
               h.div
-                .class("chat-header-row")
+                .class("split wrap gap-10")
                 .children(h.strong.class("chat-title").children("Tasks")),
             ),
           ErrorNote(h, model.error, "error-banner"),
           h.div
-            .class("empty-chat")
+            .class("stack gap-12 empty-chat")
             .children(
               mascot(h),
               "Create a task with + Task and hand it to a bot. Review its report here, accept it, or send it back with a comment. Select a task in the sidebar to inspect it.",
@@ -192,7 +192,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const shown = shownIn(model);
     const isUsage = model.route._tag === "Usage";
     return h.div
-      .class("app-root")
+      .class("stack app-root")
       .children(
         needsYouBanner(h, model),
         !isUsage && usageWarningBar(h, model),

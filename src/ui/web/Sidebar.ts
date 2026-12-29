@@ -79,7 +79,7 @@ export const projectRail = (h: H, model: ControlPlaneModel, shown: Shown) => {
 
   return h.nav
     .attr("aria-label", "Projects")
-    .class("project-rail")
+    .class("stack gap-8 project-rail")
     .children(
       h.img.class("rail-logo").attrs({ src: "/assets/favicon.svg", alt: "clankerscode" }),
       tile(
@@ -137,20 +137,24 @@ const botCard =
       .attr("aria-label", `${bot.name} (${target._tag})`)
       .attr("aria-pressed", bot.id === selected?.id ? "true" : "false")
       .attr("aria-describedby", `${descId("meta")} ${descId("status")}`)
-      .class("bot-card", `bot-card-${status.mood}`, bot.id === selected?.id && "bot-card-active")
+      .class(
+        "row bot-card",
+        `bot-card-${status.mood}`,
+        bot.id === selected?.id && "bot-card-active",
+      )
       .on("click", goTo(model, bot.projectId, { bot: bot.id, chat: undefined }))
       .children(
         botAvatar(h, model, bot.id, { mood: status.mood, size: "md" }),
-        h.div.class("bot-card-title").children(
-          h.span.class("bot-name").children(bot.name),
+        h.div.class("stack bot-card-title").children(
+          h.span.class("clip bot-name").children(bot.name),
           h.span
             .id(descId("meta"))
-            .class("bot-card-meta")
+            .class("gap-6 bot-card-meta")
             .children(
               // Only a shared role is worth naming; a bot with its own settings shows none.
               role._tag === "Shared" &&
                 h.span
-                  .class("bot-role")
+                  .class("eyebrow bot-role")
                   .children(
                     model.roles.find((r) => r.id === role.roleId)?.shortName ?? "Missing role",
                   ),
@@ -175,17 +179,17 @@ const chatCard =
       .key(chat.id)
       .attr("aria-label", `${chatTitle(chat)} (one-off ${target._tag})`)
       .attr("aria-pressed", chat.id === selected?.id ? "true" : "false")
-      .class("bot-item", chat.id === selected?.id && "bot-item-active")
+      .class("stack gap-3 bot-item", chat.id === selected?.id && "bot-item-active")
       .on("click", goTo(model, chat.projectId, { chat: chat.id, bot: undefined, tab: "sessions" }))
       .children(
         h.div
-          .class("bot-row")
+          .class("split gap-6")
           .children(
-            h.span.class("bot-name").children(chatTitle(chat)),
+            h.span.class("clip bot-name").children(chatTitle(chat)),
             h.span.class(badge.cls).children(badge.text),
           ),
         h.div
-          .class("bot-card-chips")
+          .class("wrap gap-4")
           .children(
             h.span.class("chip").children("one-off"),
             chat.forkedFrom && h.span.class("chip chip-fork").children("fork"),
@@ -209,15 +213,15 @@ const workTaskItem =
     return Button(h)
       .key(id)
       .attr("aria-pressed", id === selected?.id ? "true" : "false")
-      .class("bot-item", id === selected?.id && "bot-item-active")
+      .class("stack gap-3 bot-item", id === selected?.id && "bot-item-active")
       .on("click", goTo(model, workTask.projectId, { tab: "tasks", task: id }))
       .children(
         h.div
-          .class("bot-row")
-          .children(h.span.class("bot-name").children(title), statusBadge(h, status)),
+          .class("split gap-6")
+          .children(h.span.class("clip bot-name").children(title), statusBadge(h, status)),
         (Predicate.isNotUndefined(assignedBotId) || source) &&
           h.div
-            .class("bot-meta bot-meta-assignee")
+            .class("mono muted text-xs bot-meta-assignee")
             .children(
               assignedBotId && botAvatar(h, model, assignedBotId, { size: "sm" }),
               assignedBotId &&
@@ -245,15 +249,15 @@ export const projectSidebar = (
     if (items.length === 0) return null;
     const collapsed = model.collapsedSidebarGroups.includes(id);
     return h.section
-      .class("sidebar-group")
+      .class("stack gap-6 sidebar-group")
       .attr("aria-label", label)
       .children(
         Button(h)
-          .class("sidebar-group-head")
+          .class("split sidebar-group-head")
           .attr("aria-expanded", collapsed ? "false" : "true")
           .on("click", ControlPlaneMessage.ToggledSidebarGroup({ group: id }))
           .children(
-            h.span.class("sidebar-group-label").children(
+            h.span.class("gap-5 sidebar-group-label").children(
               h.span
                 .class("sidebar-group-chevron")
                 .attr("aria-hidden", "true")
@@ -262,7 +266,7 @@ export const projectSidebar = (
             ),
             h.span.class("sidebar-group-count").children(String(items.length)),
           ),
-        !collapsed && h.div.class("sidebar-group-items").children(items),
+        !collapsed && h.div.class("stack gap-6").children(items),
       );
   };
 
@@ -293,14 +297,14 @@ export const projectSidebar = (
     ...[...workTasks].reverse().map(workTaskItem(h, model, shown.workTask)),
   ];
 
-  return h.div.class("project-pane").children(
+  return h.div.class("stack project-pane").children(
     h.header
-      .class("project-head")
+      .class("stack gap-2 project-head")
       .children(
         h.h2.class("project-title").children(project.name),
         h.span.class("project-path").attr("title", project.cwd).children(pathText(project.cwd)),
       ),
-    h.div.class("sidebar-header").children(
+    h.div.class("split gap-6 sidebar-header").children(
       TabBar(h, {
         key: "sidebar",
         value: tab,
@@ -338,6 +342,6 @@ export const projectSidebar = (
           onPress: ControlPlaneMessage.OpenedJiraImport({ projectId: project.id }),
         }).children("Jira"),
     ),
-    h.div.class("sidebar-list").children(tab === "sessions" ? sessions() : tasks()),
+    h.div.class("stack gap-10 sidebar-list").children(tab === "sessions" ? sessions() : tasks()),
   );
 };

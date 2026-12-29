@@ -111,10 +111,10 @@ export const NewProjectForm = Html.component({
       h.div
         .attr("role", "group")
         .attr("aria-label", "Folder browser")
-        .class("folder-browser")
+        .class("stack gap-8 card folder-browser")
         .children(
           h.div
-            .class("folder-here")
+            .class("row gap-6 folder-here")
             .children(
               h.span
                 .class("folder-path")
@@ -122,7 +122,7 @@ export const NewProjectForm = Html.component({
                 .children(pathText(folder.path)),
               folder.isGitRepo && chip(),
             ),
-          h.div.class("row-gap").children(
+          h.div.class("row wrap gap-8").children(
             Button(h)
               .class("btn btn-sm")
               .disabled(Predicate.isNull(folder.parent))
@@ -136,7 +136,7 @@ export const NewProjectForm = Html.component({
           ),
           h.ul
             .attr("aria-label", "Folders")
-            .class("folder-list")
+            .class("plain folder-list")
             .children(
               folder.entries.length === 0 &&
                 h.li.class("folder-browser-note").children("No folders here"),
@@ -147,13 +147,13 @@ export const NewProjectForm = Html.component({
               folder.entries.map((entry) =>
                 h.li
                   .key(entry.path)
-                  .class("folder-row")
+                  .class("row gap-4")
                   .children(
                     Button(h)
-                      .class("folder-open")
+                      .class("row gap-6 clip folder-open")
                       .on("click", go(entry.path))
                       .children(
-                        h.span.class("folder-icon").attr("aria-hidden", "true").children("▸"),
+                        h.span.class("muted").attr("aria-hidden", "true").children("▸"),
                         entry.name,
                         entry.isGitRepo && chip(),
                       ),
@@ -170,12 +170,12 @@ export const NewProjectForm = Html.component({
 
     return h.form
       .attr("aria-label", "New project")
-      .class("project-form")
+      .class("stack gap-8 project-form")
       .on("submit", NewProjectFormMessage.Submitted())
       .children(
         h.h2.class("project-title").children("New project"),
-        h.label.class("field-label").attr("for", "new-project-dir").children("Folder"),
-        h.div.class("folder-field").children(
+        h.label.class("eyebrow").attr("for", "new-project-dir").children("Folder"),
+        h.div.class("gap-6 folder-field").children(
           h.input
             .id("new-project-dir")
             .attr("placeholder", "/path/to/repo")
@@ -196,10 +196,10 @@ export const NewProjectForm = Html.component({
             onWaiting: () =>
               h.div
                 .attr("role", "status")
-                .class("folder-browser folder-browser-note")
+                .class("stack gap-8 card folder-browser folder-browser-note")
                 .children("Looking…"),
             onError: (message) =>
-              h.div.class("folder-browser").children(
+              h.div.class("stack gap-8 card folder-browser").children(
                 h.p
                   .attr("role", "alert")
                   .class("folder-error")
@@ -209,14 +209,14 @@ export const NewProjectForm = Html.component({
             onDefect: () => null,
             onSuccess: ({ value }) => listing(value),
           }),
-        h.label.class("field-label").attr("for", "new-project-name").children("Name"),
+        h.label.class("eyebrow").attr("for", "new-project-name").children("Name"),
         h.input
           .id("new-project-name")
           .attr("placeholder", "Defaults to the folder name")
           .value(model.name)
           .on("input", ({ value }) => NewProjectFormMessage.TypedName({ name: value })),
         h.div
-          .class("row-gap")
+          .class("row wrap gap-8")
           .children(
             h.button
               .attr("type", "submit")
