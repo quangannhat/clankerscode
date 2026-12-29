@@ -56,6 +56,7 @@ import {
   QuestionItem,
   QuestionOption,
   QuestionPrompt,
+  trimmedText,
   type SessionGrant,
 } from "./userRequests.ts";
 
@@ -319,7 +320,6 @@ const decodePositiveFinite = Schema.decodeUnknownOption(PositiveFinite);
 const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
 const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
-const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
 
 export type AcpHarness =
   | { readonly tag: "Gemini"; readonly id: "gemini"; readonly command: "agy acp" }
@@ -563,7 +563,7 @@ const commandOf = Schema.decodeUnknownOption(
 const callGrantOf = (params: unknown): Option.Option<AcpAllowCallGrant> => {
   if (!Predicate.isObject(params)) return Option.none();
   const toolCall = Predicate.isObject(params.toolCall) ? params.toolCall : params;
-  const kind = decodeNonBlankOption(toolCall.kind ?? "other");
+  const kind = trimmedText(Predicate.isString(toolCall.kind) ? toolCall.kind : "other");
   const subject =
     toolCall.kind === "execute"
       ? Option.map(commandOf(toolCall.rawInput), (input) =>
@@ -572,7 +572,7 @@ const callGrantOf = (params: unknown): Option.Option<AcpAllowCallGrant> => {
       : Option.liftPredicate(toolCall.title, Predicate.isString);
   return Option.all({
     kind,
-    subject: Option.flatMap(subject, (text) => decodeNonBlankOption(text.trim())),
+    subject: Option.flatMap(subject, trimmedText),
   }).pipe(Option.map((fields) => AcpAllowCallGrant.make(fields)));
 };
 
@@ -650,14 +650,12 @@ const replyInteractionQuestion = Effect.fnUntraced(function* (
       }
     }
     usedLabels.add(display);
-    const label = Option.getOrElse(decodeNonBlankOption(display), () =>
-      NonBlankString.make(entry.optionId),
-    );
+    const label = Option.getOrElse(trimmedText(display), () => NonBlankString.make(entry.optionId));
     validOptions.push({ optionId: entry.optionId, label });
   }
 
   const questionId = yield* decodeNonBlank(toolCallId).pipe(Effect.orDie);
-  const questionText = Option.getOrElse(decodeNonBlankOption(title ?? ""), () =>
+  const questionText = Option.getOrElse(trimmedText(title ?? ""), () =>
     NonBlankString.make("Choose an option."),
   );
   const item = QuestionItem.make({

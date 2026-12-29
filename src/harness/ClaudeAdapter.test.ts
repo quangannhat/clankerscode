@@ -1149,7 +1149,8 @@ describe("ClaudeAdapter", () => {
   });
 
   it("handles ExitPlanMode approval, keep planning feedback, and read-only role finish", async () => {
-    const planInput = { plan: "1. Edit a.ts\n2. Run tests" };
+    // Claude reads the plan from a file, so it ends with a newline.
+    const planInput = { plan: "1. Edit a.ts\n2. Run tests\n" };
     const seenPrompts: Array<HarnessPrompt> = [];
     const results: Array<PermissionResult | null | undefined> = [];
 

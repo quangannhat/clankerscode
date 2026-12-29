@@ -1603,7 +1603,7 @@ describe("ControlPlaneWeb", () => {
         });
         s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
 
-        s.type(HtmlLocator.role("textbox", { name: "Deny reason" }), "Not that file")
+        s.type(HtmlLocator.role("textbox", { name: "Deny reason" }), "Not that file ")
           .click(HtmlLocator.role("button", { name: "Deny" }))
           .expectExact(ResolveApproval);
         expect(s.pending[0]?.command.args).toEqual({

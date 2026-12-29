@@ -67,6 +67,7 @@ import {
   QuestionItem,
   QuestionOption,
   QuestionPrompt,
+  trimmedText,
   type QuestionAnswer,
   type SessionGrant,
 } from "./userRequests.ts";
@@ -144,7 +145,7 @@ const ClaudeAskInputSchema = Schema.Struct({
   questions: Schema.Array(ClaudeAskQuestionEntrySchema),
 });
 const decodeClaudeAskInput = Schema.decodeUnknownOption(ClaudeAskInputSchema);
-const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
+const isNonBlankString = Schema.is(NonBlankString);
 
 const formatClaudeRule = (rule: ClaudePermissionRule): string =>
   Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
@@ -173,7 +174,7 @@ const extractClaudeAlwaysAllow = (
     if (suggestion.type === "addRules" && suggestion.behavior === "allow") {
       const rules: Array<ClaudePermissionRule> = [];
       for (const r of suggestion.rules) {
-        const nameOpt = decodeNonBlankOption(r.toolName);
+        const nameOpt = trimmedText(r.toolName);
         if (Option.isNone(nameOpt)) continue;
         rules.push(
           Predicate.isString(r.ruleContent) && r.ruleContent.length > 0
@@ -189,8 +190,7 @@ const extractClaudeAlwaysAllow = (
     } else if (suggestion.type === "addDirectories") {
       const dirs: Array<NonBlankString> = [];
       for (const dir of suggestion.directories) {
-        const dirOpt = decodeNonBlankOption(dir);
-        if (Option.isSome(dirOpt)) dirs.push(dirOpt.value);
+        if (isNonBlankString(dir)) dirs.push(dir);
       }
       if (Arr.isReadonlyArrayNonEmpty(dirs)) {
         grants.push(ClaudeAddDirectoriesGrant.make({ directories: dirs }));
@@ -206,7 +206,7 @@ const extractClaudeAlwaysAllow = (
 
   if (!Arr.isReadonlyArrayNonEmpty(grants)) return Option.none();
   const labelText = `Allow ${parts.join("; ")} for this conversation`;
-  const label = Option.getOrElse(decodeNonBlankOption(labelText), () =>
+  const label = Option.getOrElse(trimmedText(labelText), () =>
     NonBlankString.make("Allow for this conversation"),
   );
   return Option.some({
@@ -230,14 +230,14 @@ const parseClaudeQuestions = (
   const labelMaps: Array<ReadonlyMap<string, string>> = [];
   for (let i = 0; i < decoded.value.questions.length; i += 1) {
     const entry = decoded.value.questions[i]!;
-    const questionOpt = decodeNonBlankOption(entry.question);
+    const questionOpt = trimmedText(entry.question);
     if (Option.isNone(questionOpt)) continue;
     const id = NonBlankString.make(`q${i + 1}`);
     const header = Predicate.isNotUndefined(entry.header)
-      ? Option.getOrUndefined(decodeNonBlankOption(entry.header))
+      ? Option.getOrUndefined(trimmedText(entry.header))
       : undefined;
     const rawOpts = (entry.options ?? []).flatMap((opt) => {
-      const labelOpt = decodeNonBlankOption(opt.label);
+      const labelOpt = trimmedText(opt.label);
       return Option.isSome(labelOpt) ? [{ opt, baseLabel: labelOpt.value }] : [];
     });
     const counts = new Map<string, number>();
@@ -260,7 +260,7 @@ const parseClaudeQuestions = (
           suffix += 1;
           candidate = `${baseLabel} (${suffix})`;
         }
-        display = Option.getOrElse(decodeNonBlankOption(candidate), () => baseLabel);
+        display = Option.getOrElse(trimmedText(candidate), () => baseLabel);
       }
       used.add(display);
       labelMap.set(display, opt.label);
@@ -322,7 +322,7 @@ const formatClaudeQuestionAnswers = (
 
 const extractPlanMarkdown = (input: Record<string, unknown>): NonBlankString => {
   const raw = Predicate.isString(input.plan) ? input.plan : "";
-  return Option.getOrElse(decodeNonBlankOption(raw), () =>
+  return Option.getOrElse(trimmedText(raw), () =>
     NonBlankString.make("Proposed plan (no details provided)."),
   );
 };

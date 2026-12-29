@@ -1,8 +1,15 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 export const NonBlankString = Schema.Trimmed.check(Schema.isNonEmpty());
 export type NonBlankString = typeof NonBlankString.Type;
+
+const decodeNonBlank = Schema.decodeUnknownOption(NonBlankString);
+
+/** `text` without surrounding whitespace, or none when nothing is left. */
+export const trimmedText = (text: string): Option.Option<NonBlankString> =>
+  decodeNonBlank(text.trim());
 
 export const ClaudePermissionRule = Schema.Struct({
   toolName: NonBlankString,

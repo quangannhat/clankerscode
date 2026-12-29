@@ -49,6 +49,7 @@ import {
   QuestionAnswer,
   QuestionAnswered,
   UserResponse,
+  trimmedText,
 } from "../harness/userRequests.ts";
 import {
   ApprovalId,
@@ -313,7 +314,6 @@ export const itemEditFor = (edit: ItemEdit, item: EditedItem): ItemEdit =>
 /** A model select's value, e.g. "Claude/claude-sonnet-5-6". */
 export const targetChoice = (target: HarnessTarget): string => `${target._tag}/${target.model}`;
 const decodeTarget = Schema.decodeUnknownOption(HarnessTarget);
-const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
 const decodeThinkingLevel = Schema.decodeUnknownOption(ThinkingLevel);
 
 /** `target` with another thinking level, or none; the harness's nearest level if it lacks that one. */
@@ -3131,7 +3131,7 @@ export const ControlPlaneLogic = Component.define({
     SubmittedEdit: ($) => {
       const edit = $.model.itemEdit;
       if (edit._tag !== "Editing") return $.model;
-      return Option.match(decodeNonBlankOption(edit.name.trim()), {
+      return Option.match(trimmedText(edit.name), {
         onNone: () => $.evolve({ error: "Give it a name." }),
         onSome: (name) =>
           Match.value(edit.item).pipe(
@@ -3743,7 +3743,7 @@ export const ControlPlaneLogic = Component.define({
       ) {
         return $.model;
       }
-      const commentOpt = decodeNonBlankOption($.model.sendBackComment.trim());
+      const commentOpt = trimmedText($.model.sendBackComment);
       if (Option.isNone(commentOpt)) {
         return $.evolve({ error: "Add a comment before sending this task back." });
       }
@@ -3877,7 +3877,7 @@ export const ControlPlaneLogic = Component.define({
     },
     SlashCommandsLoadFailed: ($, { harness, cwd, message }) => {
       const key = slashCommandsKey(harness, cwd);
-      const reason = Option.getOrElse(decodeNonBlankOption(message.trim()), () =>
+      const reason = Option.getOrElse(trimmedText(message), () =>
         NonBlankString.make("Failed to load slash commands."),
       );
       return $.evolve({
@@ -3898,7 +3898,7 @@ export const ControlPlaneLogic = Component.define({
     RequestedRefreshUsage: ($) => $.run(LoadHarnessUsage.make({ refresh: true })),
     LoadedHarnessUsage: ($, { usage }) => $.evolve({ harnessUsage: usage }),
     HarnessUsageLoadFailed: ($, { message }) => {
-      const reason = Option.getOrElse(decodeNonBlankOption(message.trim()), () =>
+      const reason = Option.getOrElse(trimmedText(message), () =>
         NonBlankString.make("Usage unavailable."),
       );
       return $.evolve({
@@ -3911,7 +3911,7 @@ export const ControlPlaneLogic = Component.define({
       });
     },
     SubmittedPrompt: ($) => {
-      const promptOpt = decodeNonBlankOption($.model.prompt.trim());
+      const promptOpt = trimmedText($.model.prompt);
       if (Option.isNone(promptOpt)) {
         return $.model;
       }
@@ -3949,7 +3949,7 @@ export const ControlPlaneLogic = Component.define({
       const draft = $.model.requestDrafts[approvalId];
       const reason =
         Predicate.isNotUndefined(draft) && draft._tag === "ApprovalDraft"
-          ? Option.getOrUndefined(decodeNonBlankOption(draft.denyReason))
+          ? Option.getOrUndefined(trimmedText(draft.denyReason))
           : undefined;
       const response = Predicate.isNotUndefined(reason)
         ? ApprovalDeny.make({ reason })
@@ -4041,7 +4041,7 @@ export const ControlPlaneLogic = Component.define({
       const draft = $.model.requestDrafts[approvalId];
       const feedback =
         Predicate.isNotUndefined(draft) && draft._tag === "PlanDraft"
-          ? Option.getOrUndefined(decodeNonBlankOption(draft.feedback))
+          ? Option.getOrUndefined(trimmedText(draft.feedback))
           : undefined;
       const response = Predicate.isNotUndefined(feedback)
         ? PlanKeepPlanning.make({ feedback })
