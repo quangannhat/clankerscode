@@ -2518,6 +2518,15 @@ button.tool-chip:focus-visible {
   align-items: center;
   gap: 6px;
 }
+/* Long model names shrink instead of pushing the rest of the row out of the dialog. */
+.model-picker-row select:first-child {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.model-picker-row select:not(:first-child) {
+  flex: none;
+  width: auto;
+}
 .model-warn-note {
   margin: 0;
   font-size: 12px;
