@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
-import { Config, Console, Effect, Path, Predicate, Schema, Stream } from "effect";
+import { Config, Console, Effect, Path, Predicate, Runtime, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { DEFAULT_ROUTINES_DIR, loadRoutinesFromDir, type LoadedRoutine } from "./loader.ts";
 
@@ -9,7 +9,10 @@ export const CRONTAB_END = "# END clankerscode routines";
 
 class CrontabInstallError extends Schema.TaggedError<CrontabInstallError>()("CrontabInstallError", {
   message: Schema.String,
-}) {}
+}) {
+  // Already printed to stderr, so `runMain` only needs to set the exit code.
+  readonly [Runtime.errorReported] = false;
+}
 
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
