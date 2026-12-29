@@ -1,10 +1,72 @@
-import { Option } from "effect";
+import { Option, Predicate } from "effect";
 import type { View } from "effect/ui";
 import type { Html } from "effect/ui/html";
 import { Dialog, Tabs } from "effect/ui/kit";
+import { botGear } from "../../orchestrator/roles.ts";
+import type { BotConfig, BotId, Role } from "../../orchestrator/schema.ts";
+import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
+
+export const MODES = [
+  ["default", "Default"],
+  ["auto", "Auto"],
+  ["plan", "Plan"],
+] as const;
+export const WORKER_SETUPS = [
+  ["slim", "Core tools"],
+  ["full", "All tools and connectors"],
+] as const;
 
 /** A button that never submits the form around it. */
 export const Button = <M>(h: Html.H<M>) => h.button.attr("type", "button");
+
+/** A bot's face, dressed by its role: the one picked at creation, else one seeded by its id. */
+export const botAvatar = <M>(
+  h: Html.H<M>,
+  known: { readonly bots: ReadonlyArray<BotConfig>; readonly roles: ReadonlyArray<Role> },
+  botId: BotId,
+  look: { readonly mood?: ClankerMood; readonly size: "sm" | "md" | "lg" | "xl" },
+) => {
+  const bot = known.bots.find((b) => b.id === botId);
+  return clankerAvatar(h, {
+    ...look,
+    seed: bot?.avatarSeed ?? botId,
+    gear: bot && botGear(bot, new Map(known.roles.map((r) => [r.id, r]))),
+  });
+};
+
+/** What went wrong, where the reader is looking; nothing when all is well. */
+export const ErrorNote = <M>(h: Html.H<M>, error: string | null, style = "jira-error") =>
+  Predicate.isNotNull(error) && h.p.attr("role", "alert").class(style).children(error);
+
+/** A native select over known values. */
+export const Select = <M, V extends string>(
+  h: Html.H<M>,
+  options: {
+    readonly id?: string;
+    /** Names it when no `<label>` does. */
+    readonly label?: string;
+    readonly class?: string;
+    readonly disabled?: boolean;
+    readonly value: V;
+    readonly options: ReadonlyArray<readonly [V, string]>;
+    readonly onPick: (value: V) => M;
+  },
+) =>
+  h.select
+    .attr("id", options.id)
+    .attr("aria-label", options.label)
+    .class(options.class)
+    .disabled(options.disabled ?? false)
+    .value(options.value)
+    .on("change", ({ value }) => {
+      const picked = options.options.find(([known]) => known === value);
+      return picked && options.onPick(picked[0]);
+    })
+    .children(
+      options.options.map(([value, label]) =>
+        h.option.key(value).attr("value", value).children(label),
+      ),
+    );
 
 /** The frame every dialog shares: backdrop, title, a line above and under it, a close button. */
 export const DialogFrame = <M, C extends View.Children<M>>(

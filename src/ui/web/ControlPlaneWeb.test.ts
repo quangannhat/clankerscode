@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
-import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
+import { Router } from "effect/ui";
+import { HtmlLocator } from "effect/ui/html/testing";
+import { Tabs, TabsEvents } from "effect/ui/kit";
 import { Locator } from "effect/ui/testing";
+import { describe, expect, it } from "vitest";
 import {
   HarnessCatalog,
   HarnessModelsFallback,
@@ -11,343 +13,127 @@ import {
   HarnessUsageUnavailable,
   ModelOption,
 } from "../../harness/controlsSchema.ts";
-import {
-  ClaudeModel,
-  NonBlankString,
-  SessionId,
-  ToolCallId,
-  UsageWindow,
-} from "../../harness/schema.ts";
-import {
-  AlwaysAllowOffer,
-  ApprovalAllow,
-  ApprovalAllowAlways,
-  ApprovalDeny,
-  ClaudeAcceptEditsGrant,
-  PlanApprove,
-  PlanFinishReadOnly,
-  PlanKeepPlanning,
-  QuestionAnswer,
-  QuestionAnswered,
-  QuestionDismissed,
-  QuestionItem,
-  QuestionOption,
-} from "../../harness/userRequests.ts";
-import { JiraKey } from "../../rpc/jira.ts";
+import { type ThinkingLevel, ToolCallId, UsageWindow } from "../../harness/schema.ts";
 import { STARTER_ROLES } from "../../orchestrator/roles.ts";
 import {
-  ApprovalId,
-  BotConfig,
+  BotSessionOwner,
   ChatSession,
-  ChatSessionId,
-  LocalTaskSource,
-  PendingApprovalRequest,
-  PendingPlanRequest,
-  PendingQuestionRequest,
-  ProjectConfig,
-  TaskId,
-  TaskRecord,
+  OneOffSessionOwner,
+  TaskCancelled,
+  TaskFailed,
   ToolCallFailed,
   ToolCallSucceeded,
   ToolCallTrace,
-  UserActor,
-  WorkTask,
-  WorkTaskCreatedActivity,
-  WorkTaskDispatchedActivity,
-  WorkTaskId,
+  WorkTaskSessionOwner,
 } from "../../orchestrator/schema.ts";
+import { JiraKey } from "../../rpc/jira.ts";
+import { RoutineId } from "../../routines/schema.ts";
+import {
+  botOf,
+  button,
+  chatOf,
+  claudeBot,
+  dispatchedTo,
+  done,
+  geminiBot,
+  mainProject,
+  openPage,
+  runOf,
+  running,
+  text,
+  textWithin,
+  workTaskOf,
+} from "../../testing/controlPlane.ts";
 import {
   ArchiveChatSession,
   ControlPlaneMessage,
-  CreateChatSession,
   DelegateTask,
   DeleteChatSession,
-  DispatchWorkTask,
-  RemoveBot,
-  UpdateBot,
-  UpdateChatSession,
-  UpdateWorkTask,
   ImportJiraIssues,
   LoadHarnessModels,
   LoadHarnessUsage,
-  LoadSnapshot,
   LoadTaskTrace,
-  RegisterBot,
+  RemoveBot,
   ResetBotSession,
-  ResolveApproval,
   SendToChatSession,
-  UpdateRole,
+  UpdateBot,
+  UpdateChatSession,
 } from "../ControlPlaneLogic.ts";
-import { Tabs, TabsEvents } from "effect/ui/kit";
+import { AppRoute } from "../routes.ts";
 import { Composer, ComposerEvents } from "./Composer.ts";
-import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
+import { CreateDialog, CreateDialogEvents } from "./CreateDialog.ts";
 import { JiraPanel, JiraPanelEvents } from "./JiraPanel.ts";
+import { RolesDialog, RolesDialogEvents } from "./RolesDialog.ts";
 import { RoutinesPage, RoutinesPageEvents } from "./RoutinesPage.ts";
+import { WorkTaskEvents, WorkTaskView } from "./WorkTasks.ts";
 
-const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
-const decodeBot = Schema.decodeUnknownSync(BotConfig);
-const decodeTaskId = Schema.decodeUnknownSync(TaskId);
-const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
-const decodeSessionId = Schema.decodeUnknownSync(SessionId);
-const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
-const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
-const decodeKeyed = Schema.decodeUnknownSync(Schema.Struct({ elementKey: Schema.String }));
-const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
-
-const mainProject = decodeProject({
-  id: "proj-main",
-  name: "clankerscode",
-  cwd: "/tmp/project",
-});
-
-const claudeBot = decodeBot({
-  id: "bot-claude",
-  projectId: mainProject.id,
-  name: "Claude Bot",
-  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
-});
-
-const geminiBot = decodeBot({
-  id: "bot-gemini",
-  projectId: mainProject.id,
-  name: "Gemini Bot",
-  target: { _tag: "Gemini", model: "gemini-4-neon" },
-  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
-});
+const { role } = HtmlLocator;
+const alert = role("alert");
+const conversation = role("region", { name: "Tasks" });
+const field = (name: string) => role("textbox", { name });
+const isKeyed = Schema.is(Schema.Struct({ elementKey: Schema.String }));
 
 /** Every class name used anywhere under a rendered node. */
 const classesWithin = (node: Locator.Node): ReadonlyArray<string> => [
   ...(node.attrs?.["class"]?.split(" ") ?? []),
   ...(node.children ?? []).flatMap(classesWithin),
 ];
-
 const pickTab = (value: string) => TabsEvents.Selected({ value, activationDirection: "none" });
 
-/** All text under a rendered node. */
-const textWithin = (node: Locator.Node): string =>
-  (node.text ?? "") + (node.children ?? []).map(textWithin).join("");
-
 describe("ControlPlaneWeb", () => {
-  it("renders bots, switches active bot, and submits prompt via HtmlScene", async () => {
-    await Effect.runPromise(
+  it("switches bots, each with its own message list, and sends the prompt", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const { s, visit } = yield* openPage({ bots: [claudeBot, geminiBot] });
+        // Its own list, so none inherits another's scroll
+        const listKey = () => {
+          const list = Locator.elements(s.root).find((n) => n.attrs?.["class"] === "messages");
+          return isKeyed(list) ? list.elementKey : undefined;
+        };
+        expect(listKey()).toBe(claudeBot.id);
+        visit(button("Gemini Bot (Gemini)"));
+        expect(listKey()).toBe(geminiBot.id);
 
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot, geminiBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-
-        const geminiBtn = HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" });
-
-        s.click(geminiBtn)
-          .childEmit(Composer, geminiBot.id, ComposerEvents.Changed({ prompt: "Audit module" }))
+        s.childEmit(Composer, geminiBot.id, ComposerEvents.Changed({ prompt: "Audit module" }))
           .childEmit(Composer, geminiBot.id, ComposerEvents.Submitted())
-          .expectExact(DelegateTask);
-
-        expect(s.pending[0]?.command.args).toEqual({
-          botId: geminiBot.id,
-          prompt: "Audit module",
-        });
-        s.resolve(DelegateTask, ControlPlaneMessage.CommandFailed({ message: "Offline" }));
-        s.expect(HtmlLocator.role("alert")).toHaveText("Offline");
+          .expectExact(DelegateTask.make({ botId: geminiBot.id, prompt: text("Audit module") }))
+          .resolve(DelegateTask, ControlPlaneMessage.CommandFailed({ message: "Offline" }))
+          .expect(alert)
+          .toHaveText("Offline");
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("gives each conversation its own message list, so none inherits another's scroll", async () => {
-    await Effect.runPromise(
+  it("adds a bot to the sidebar and selects it; its group folds away", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot, geminiBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-        const messageListKey = () =>
-          decodeKeyed(Locator.elements(s.root).find((node) => node.attrs?.["class"] === "messages"))
-            .elementKey;
-
-        s.click(HtmlLocator.role("button", { name: "Claude Bot (Claude)" }));
-        expect(messageListKey()).toBe(claudeBot.id);
-        s.click(HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" }));
-        expect(messageListKey()).toBe(geminiBot.id);
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("renders WaitingApproval actions and dispatches ResolveApproval", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const taskId = decodeTaskId("task-1");
-        const approvalId = decodeApprovalId("approval-1");
-
-        const waitingTask = TaskRecord.make({
-          id: taskId,
-          owner: { _tag: "Bot", botId: claudeBot.id },
-          state: {
-            _tag: "WaitingApproval",
-            prompt: "Edit file",
-            approvals: [
-              {
-                id: approvalId,
-                taskId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                toolName: "Edit",
-                input: {},
-              },
-            ],
-          },
-        });
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [waitingTask],
-          }),
-        );
-
-        s.click(HtmlLocator.role("button", { name: "Allow" }))
-          .expectExact(ResolveApproval)
-          .resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("switches to Tasks tab, opens and closes Task Details drawer, and creates a bot", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const taskId = decodeTaskId("task-99");
-        const doneTask = TaskRecord.make({
-          id: taskId,
-          owner: { _tag: "Bot", botId: claudeBot.id },
-          state: {
-            _tag: "Done",
-            prompt: "Build MCP server",
-            output: "Implemented MCP server successfully.",
-            answerStart: 0,
-            sessionId: decodeSessionId("sess-99"),
-          },
-        });
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [doneTask],
-          }),
-        );
-
-        s.expect(HtmlLocator.role("button", { name: "View details →" })).toBeAbsent();
-        s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toBeAbsent();
-
+        const { s, land } = yield* openPage();
         s.childEmit(Tabs, "sidebar", pickTab("tasks"));
-        s.expect(HtmlLocator.role("textbox", { name: "Prompt" })).toBeAbsent();
+        land().expect(field("Prompt")).toBeAbsent();
+        s.childEmit(Tabs, "sidebar", pickTab("sessions"));
+        land().click(button("+ New in clankerscode"));
 
-        s.childEmit(Tabs, "sidebar", pickTab("sessions"))
-          .click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
-          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }))
-          .click(HtmlLocator.role("button", { name: "← Back" }))
-          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }));
-        // A shared role: named after it, its settings shown rather than edited here
-        s.change(HtmlLocator.role("combobox", { name: "Role" }), "reviewer");
-        expect(HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Bot name" })))).toBe(
-          "@reviewer",
-        );
-        expect(
-          textWithin(s.get(HtmlLocator.role("paragraph", { name: "Role summary" }))),
-        ).toContain("Read-only");
-        s.expect(HtmlLocator.role("textbox", { name: "Role instructions" })).toBeAbsent();
-
-        // Pick a face, shuffle (which drops the pick from the old batch), pick again
-        const checkedOf = (name: string) =>
-          HtmlLocator.checked(s.get(HtmlLocator.role("radio", { name })));
-        expect(checkedOf("Automatic face")).toBe(true);
-        s.click(HtmlLocator.role("radio", { name: "Face 2" }));
-        expect(checkedOf("Face 2")).toBe(true);
-        expect(checkedOf("Automatic face")).toBe(false);
-        s.click(HtmlLocator.role("button", { name: "Shuffle faces" }));
-        expect(checkedOf("Automatic face")).toBe(true);
-        s.click(HtmlLocator.role("radio", { name: "Face 1" }))
-          .click(HtmlLocator.role("button", { name: "Create Bot" }))
-          .expectExact(RegisterBot);
-
-        const createdBot = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
-        // Faces are unique to this form (project + bot count), one shuffle in: round 1
-        expect(createdBot.avatarSeed).toBe("face.proj-main.1.1.0");
-        expect(String(createdBot.id)).toBe("proj-main-reviewer");
-        expect(createdBot.projectId).toBe(mainProject.id);
-        expect(createdBot.role).toEqual({ _tag: "Shared", roleId: "reviewer" });
-        s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
-        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
-        s.expect(HtmlLocator.role("region", { name: "Bots" })).toExist();
-
-        // Collapsing and re-expanding a sidebar group hides and restores its cards
-        s.click(HtmlLocator.role("button", { name: /^▾?▸?\s*Bots(?! \()/ }));
-        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toBeAbsent();
-        s.click(HtmlLocator.role("button", { name: /^▾?▸?\s*Bots(?! \()/ }));
-        s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
-
-        // A new bot starts in the first role
-        s.click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
-          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }))
-          .click(HtmlLocator.role("button", { name: "Create Bot" }))
-          .expectExact(RegisterBot);
-        const createdLead = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
-        expect(createdLead.role).toEqual({ _tag: "Shared", roleId: "lead" });
-        s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdLead }));
-        s.expect(HtmlLocator.role("button", { name: "@lead (Claude)" })).toExist();
+        const bot = botOf({ ...claudeBot, id: "proj-main-reviewer", name: "@reviewer" });
+        s.childEmit(CreateDialog, CreateDialogEvents.BotRegistered({ bot }));
+        const card = button("@reviewer (Claude)");
+        land().expect(card).toHaveAttribute("aria-pressed", "true");
+        const group = button(/^▾?▸?\s*Bots(?! \()/);
+        s.click(group).expect(card).toBeAbsent();
+        s.click(group).expect(card).toExist();
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("opens the Jira panel for a project, and keeps it open while there's more to say", async () => {
-    await Effect.runPromise(
+  it("opens the Jira panel for a project, and keeps it open while there's more to say", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const picked = Schema.decodeUnknownSync(JiraKey)("ABC-2");
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-        const dialog = HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" });
-        const open = HtmlLocator.role("button", { name: "Find Jira work for clankerscode" });
-        s.childEmit(Tabs, "sidebar", pickTab("tasks")).click(open);
-        s.expect(dialog).toExist();
-        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Cancelled());
-        s.expect(dialog).toBeAbsent();
+        const { s, land } = yield* openPage();
+        const picked = JiraKey.make("ABC-2");
+        const dialog = role("dialog", { name: "Find Jira work for clankerscode" });
+        const open = button("Find Jira work for clankerscode");
+        s.childEmit(Tabs, "sidebar", pickTab("tasks"));
+        land().click(open).expect(dialog).toExist();
+        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Cancelled())
+          .expect(dialog)
+          .toBeAbsent();
 
         s.click(open)
           .childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Picked({ keys: [picked] }))
@@ -358,1064 +144,420 @@ describe("ControlPlaneWeb", () => {
               projectId: mainProject.id,
               result: { imported: [], alreadyImported: [picked] },
             }),
-          );
-        s.expect(dialog).toExist();
-        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Failed({ message: "no links" }));
-        s.expect(Locator.text("no links")).toExist();
+          )
+          .expect(dialog)
+          .toExist();
+        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Failed({ message: "no links" }))
+          .expect(Locator.text("no links"))
+          .toExist();
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("edits shared roles in their own dialog, and keeps roles bots still have", async () => {
-    await Effect.runPromise(
+  it("keeps bot cards to avatar, name, status, role and model, and follows role changes", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const builder = decodeBot({
+        const builder = botOf({
           ...claudeBot,
           name: "@builder",
           role: { _tag: "Shared", roleId: "builder" },
         });
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [builder],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-        s.click(HtmlLocator.role("button", { name: "Roles" }));
-        const dialog = HtmlLocator.role("dialog", { name: "Roles" });
-        s.expect(dialog).toExist();
-        expect(textWithin(s.get(HtmlLocator.role("navigation", { name: "All roles" })))).toContain(
-          "Builder / Implementer1 bot",
-        );
-
-        // A role a bot has can't be deleted; it says who has it
-        s.click(HtmlLocator.role("button", { name: /Builder \/ Implementer/ }));
-        s.expect(HtmlLocator.role("button", { name: "Delete role" })).toBeAbsent();
-        expect(textWithin(s.get(HtmlLocator.role("form", { name: "Role" })))).toContain(
-          "Held by @builder",
-        );
-
-        // Edits are saved as the whole role
-        s.click(HtmlLocator.role("button", { name: /Lead \/ Coordinator/ }));
-        s.expect(HtmlLocator.role("button", { name: "Delete role" })).toExist();
-        s.change(HtmlLocator.role("combobox", { name: "Holds" }), "flask");
-        s.click(HtmlLocator.role("button", { name: "Save role" })).expectExact(UpdateRole);
-        expect(s.pending[0]?.command.args).toMatchObject({
-          role: { id: "lead", gear: { hat: "crown", prop: "flask" } },
-        });
-        s.resolve(UpdateRole, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("keeps bot cards to avatar, name, status, role and model", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const builder = decodeBot({
-          ...claudeBot,
-          name: "@builder",
-          role: { _tag: "Shared", roleId: "builder" },
-        });
-        const tinkerer = decodeBot({
-          ...claudeBot,
-          id: "bot-tinkerer",
-          name: "tinkerer",
-          role: {
-            _tag: "Own",
-            mode: "default",
-            workerSetup: "slim",
-            systemPrompt: "You only fix printers.",
-          },
-        });
-        const runningId = decodeTaskId("task-run");
-        const failedId = decodeTaskId("task-old");
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [builder, geminiBot, tinkerer],
-            chatSessions: [],
-            workTasks: [
-              WorkTask.make({
-                id: decodeWorkTaskId("wt-1"),
-                projectId: mainProject.id,
-                title: "Wire the flux capacitor",
-                description: "",
-                status: "in_progress",
-                source: LocalTaskSource.make({}),
-                details: "",
-                assignedBotId: builder.id,
-                activity: [WorkTaskCreatedActivity.make({ at: 1, actor: UserActor.make({}) })],
-                updatedAt: 1,
-              }),
-            ],
-            tasks: [
-              TaskRecord.make({
-                id: failedId,
-                owner: { _tag: "Bot", botId: builder.id },
-                state: {
-                  _tag: "Failed",
-                  prompt: "Old",
-                  error: "boom",
-                  output: "",
-                },
-              }),
-              TaskRecord.make({
-                id: runningId,
-                owner: { _tag: "Bot", botId: builder.id },
-                state: { _tag: "Running", prompt: "Wire it" },
-              }),
-            ],
-          }),
-        );
-
-        const builderCard = HtmlLocator.role("button", { name: "@builder (Claude)" });
-        s.expect(builderCard).toHaveText(/Builder/);
-        s.expect(builderCard).toHaveText(/working/);
-        s.expect(builderCard).toHaveText(/claude-sonnet-5-6/);
-        // Small cards: no current work, last message or run stats.
-        expect(textWithin(s.get(builderCard))).not.toMatch(
-          /Wire the flux capacitor|Wire it|shipped|per task/i,
-        );
-        // Builders wear the hard hat; bots without a preset role wear nothing.
-        expect(classesWithin(s.get(builderCard))).toContain("clanker-gear-builder");
-
-        const geminiCard = HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" });
-        s.expect(geminiCard).toHaveText(/gemini-4-neon/);
-        expect(textWithin(s.get(geminiCard))).not.toMatch(
-          /read-only|Fresh out of the box|Freelancer/,
-        );
-
-        const tinkererCard = HtmlLocator.role("button", { name: "tinkerer (Claude)" });
-        expect(textWithin(s.get(tinkererCard))).not.toMatch(/Custom role|Freelancer/);
-        expect(classesWithin(s.get(tinkererCard)).some((c) => c.startsWith("clanker-gear"))).toBe(
-          false,
-        );
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("starts a one-off chat session, sends a prompt, closes it, and resets a bot session", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const botSession = ChatSession.make({
-          id: ChatSessionId.make("sess-bot-1"),
-          projectId: mainProject.id,
-          owner: { _tag: "Bot", botId: claudeBot.id },
-          target: claudeBot.target,
-          cwd: mainProject.cwd,
-          mode: "default",
-          contextUsage: { usedTokens: 42_000, maxTokens: 200_000 },
-          archived: false,
-          setup: "full",
-          createdAt: 1,
-          updatedAt: 1,
-        });
-
-        // A worker of the same bot, used more recently than its own conversation
-        const workTask = WorkTask.make({
-          id: decodeWorkTaskId("wt-1"),
-          projectId: mainProject.id,
-          title: "Side job",
-          description: "",
-          status: "done",
-          source: LocalTaskSource.make({}),
-          details: "",
-          assignedBotId: claudeBot.id,
-          activity: [
-            {
-              _tag: "Dispatched",
-              at: 2,
-              actor: UserActor.make({}),
-              botId: claudeBot.id,
-              runId: decodeTaskId("task-worker"),
-            },
+        const tinkerer = botOf({ ...claudeBot, id: "bot-tinkerer", name: "tinkerer" });
+        const { s } = yield* openPage({
+          bots: [builder, tinkerer],
+          workTasks: [workTaskOf("wt-1", "Wire the flux", { assignedBotId: builder.id })],
+          tasks: [
+            runOf(
+              "task-old",
+              builder.id,
+              TaskFailed.make({ prompt: text("Old"), error: "boom", output: "" }),
+            ),
+            runOf("task-run", builder.id, running("Wire it")),
           ],
-          updatedAt: 2,
         });
-        const workerSession = ChatSession.make({
-          ...botSession,
-          id: ChatSessionId.make("sess-worker"),
-          owner: { _tag: "WorkTask", botId: claudeBot.id, workTaskId: workTask.id },
+        const card = button("@builder (Claude)");
+        for (const part of [/Builder/, /working/, /claude-sonnet-5-6/]) {
+          s.expect(card).toHaveText(part);
+        }
+        // Small cards: no current work, last message or run stats.
+        expect(textWithin(s.get(card))).not.toMatch(/Wire|shipped|per task/i);
+        // Builders wear the hard hat; bots without a shared role wear nothing.
+        expect(classesWithin(s.get(card))).toContain("clanker-gear-builder");
+        const plain = s.get(button("tinkerer (Claude)"));
+        expect(textWithin(plain)).not.toMatch(/Custom role|Freelancer/);
+        expect(classesWithin(plain).some((c) => c.startsWith("clanker-gear"))).toBe(false);
+
+        const saved = STARTER_ROLES.find((r) => r.id === "builder");
+        if (!saved) return yield* Effect.die("roles");
+        s.click(button("Roles"))
+          .childEmit(
+            RolesDialog,
+            RolesDialogEvents.Saved({ role: { ...saved, shortName: "Smith" } }),
+          )
+          .expect(card)
+          .toHaveText(/Smith/);
+        s.childEmit(RolesDialog, RolesDialogEvents.Removed({ roleId: saved.id }))
+          .expect(card)
+          .toHaveText(/Missing role/);
+      }).pipe(Effect.scoped),
+    ));
+
+  it("starts, uses and closes a one-off chat, and resets a bot's session but not its worker's", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const own = chatOf("sess-bot-1", "unused", {
+          owner: BotSessionOwner.make({ botId: claudeBot.id }),
+          contextUsage: { usedTokens: 42_000, maxTokens: 200_000 },
+        });
+        // A worker of the same bot, used more recently than its own conversation
+        const workTask = workTaskOf("wt-1", "Side job", {
+          assignedBotId: claudeBot.id,
+          activity: [dispatchedTo(claudeBot.id, "task-worker")],
+        });
+        const worker = chatOf("sess-worker", "unused", {
+          owner: WorkTaskSessionOwner.make({ botId: claudeBot.id, workTaskId: workTask.id }),
           contextUsage: { usedTokens: 9_000, maxTokens: 200_000 },
-          setup: "slim",
           updatedAt: 2,
         });
-        const workerRun = TaskRecord.make({
-          id: decodeTaskId("task-worker"),
-          owner: { _tag: "Bot", botId: claudeBot.id, chatSessionId: workerSession.id },
-          state: { _tag: "Running", prompt: "Side job" },
+        const { s, land } = yield* openPage({
+          chatSessions: [own, worker],
+          workTasks: [workTask],
+          tasks: [
+            runOf(
+              "task-worker",
+              { _tag: "Bot", botId: claudeBot.id, chatSessionId: worker.id },
+              running(),
+            ),
+          ],
         });
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [botSession, workerSession],
-            workTasks: [workTask],
-            tasks: [workerRun],
-          }),
-        );
-
-        // The header meters the bot's own conversation, where a typed message goes, not its worker
-        s.expect(HtmlLocator.role("status", { name: "Context 42k / 200k (21%)" })).toExist();
-        s.expect(HtmlLocator.role("article")).toHaveText(/Delegated by .*worker/);
-
-        // Reset session button appears for bots with an active bot session
-        s.click(HtmlLocator.role("button", { name: "Reset session" }))
-          .expectExact(ResetBotSession)
+        // The header meters the bot's own conversation, where a typed message goes
+        s.expect(role("status", { name: "Context 42k / 200k (21%)" })).toExist();
+        s.expect(role("article")).toHaveText(/Delegated by .*worker/);
+        s.click(button("Reset session"))
+          .expectExact(ResetBotSession.make({ botId: claudeBot.id }))
           .resolve(ResetBotSession, ControlPlaneMessage.CommandSucceeded());
 
-        // Start a one-off chat session via the step-by-step create dialog
-        s.click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
-          .click(HtmlLocator.role("button", { name: /One-off chat/ }))
-          .type(HtmlLocator.role("textbox", { name: "Chat title" }), "Quick triage")
-          .click(HtmlLocator.role("button", { name: "Start Chat" }))
-          .expectExact(CreateChatSession);
+        const chat = chatOf("sess-oneoff-1", "Quick triage", { createdAt: 2, updatedAt: 2 });
+        s.click(button("+ New in clankerscode")).childEmit(
+          CreateDialog,
+          CreateDialogEvents.SessionCreated({ session: chat }),
+        );
+        land()
+          .expect(role("region", { name: "One-off" }))
+          .toExist();
+        s.childEmit(Composer, chat.id, ComposerEvents.Changed({ prompt: "Explain this" }))
+          .childEmit(Composer, chat.id, ComposerEvents.Submitted())
+          .expectExact(
+            SendToChatSession.make({ chatSessionId: chat.id, prompt: text("Explain this") }),
+          )
+          .resolve(SendToChatSession, ControlPlaneMessage.CommandSucceeded());
 
-        const created = ChatSession.make({
-          id: ChatSessionId.make("sess-oneoff-1"),
-          projectId: mainProject.id,
-          owner: { _tag: "OneOff", title: NonBlankString.make("Quick triage") },
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          cwd: mainProject.cwd,
-          mode: "default",
-          archived: false,
-          setup: "full",
-          createdAt: 2,
-          updatedAt: 2,
-        });
-        s.resolve(CreateChatSession, ControlPlaneMessage.ChatSessionCreated({ session: created }));
-        s.expect(HtmlLocator.role("region", { name: "One-off" })).toExist();
-
-        // Sending a prompt dispatches SendToChatSession instead of DelegateTask
-        s.childEmit(
-          Composer,
-          created.id,
-          ComposerEvents.Changed({ prompt: "Explain this stack trace" }),
-        )
-          .childEmit(Composer, created.id, ComposerEvents.Submitted())
-          .expectExact(SendToChatSession);
-        expect(s.pending[0]?.command.args).toEqual({
-          chatSessionId: created.id,
-          prompt: "Explain this stack trace",
-        });
-        s.resolve(SendToChatSession, ControlPlaneMessage.CommandSucceeded());
-
-        // Closing the chat dispatches ArchiveChatSession and immediately falls back to the bot
-        s.click(HtmlLocator.role("button", { name: "Close chat" }))
+        // Closing it falls back to the bot
+        s.click(button("Close chat"))
           .expectExact(ArchiveChatSession)
           .resolve(
             ArchiveChatSession,
             ControlPlaneMessage.ChatSessionArchived({
-              session: ChatSession.make({ ...created, archived: true, updatedAt: 3 }),
+              session: ChatSession.make({ ...chat, archived: true, updatedAt: 3 }),
             }),
-          );
+          )
+          .expect(button("Claude Bot (Claude)"))
+          .toHaveAttribute("aria-pressed", "true");
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("renames, re-models and deletes a bot or chat from its header", async () => {
-    await Effect.runPromise(
+  it("renames, re-models and deletes a bot or chat from its header", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const chat = ChatSession.make({
-          id: ChatSessionId.make("sess-1"),
-          projectId: mainProject.id,
-          owner: { _tag: "OneOff", title: NonBlankString.make("Scratch") },
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          cwd: mainProject.cwd,
-          mode: "default",
-          archived: false,
-          setup: "full",
-          createdAt: 1,
-          updatedAt: 1,
-        });
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            projects: [mainProject],
-            roles: STARTER_ROLES,
-            bots: [claudeBot],
-            chatSessions: [chat],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-
-        s.click(HtmlLocator.role("button", { name: "Claude Bot (Claude)" })).click(
-          HtmlLocator.role("button", { name: "Edit Claude Bot" }),
-        );
-        const form = HtmlLocator.role("form", { name: "Edit Claude Bot" });
-        s.expect(form).toExist();
-        s.type(HtmlLocator.role("textbox", { name: "Name" }), "@renamed").change(
-          HtmlLocator.role("combobox", { name: "Model" }),
-          "Gemini/gemini-helium",
-        );
-        s.expect(form).toHaveText(/Gemini starts a fresh context/);
-        s.type(HtmlLocator.role("textbox", { name: "Notes" }), "Be brief.");
-        s.click(HtmlLocator.role("button", { name: "Save" })).expectExact(UpdateBot);
+        const chat = chatOf("sess-1", "Scratch");
+        const { s, visit } = yield* openPage({ chatSessions: [chat] });
+        const form = role("form", { name: "Edit Claude Bot" });
+        s.click(button("Edit Claude Bot"))
+          .type(field("Name"), "@renamed")
+          .change(role("combobox", { name: "Model" }), "Gemini/gemini-helium")
+          .expect(form)
+          .toHaveText(/Gemini starts a fresh context/);
+        s.type(field("Notes"), "Be brief.").click(button("Save")).expectExact(UpdateBot);
+        const target = { _tag: "Gemini", model: "gemini-helium" };
         expect(s.pending[0]?.command.args).toEqual({
           input: {
             botId: claudeBot.id,
             name: "@renamed",
-            target: { _tag: "Gemini", model: "gemini-helium" },
+            target,
             notes: { before: "", after: "Be brief." },
           },
         });
-        const renamed = decodeBot({
-          ...claudeBot,
-          name: "@renamed",
-          target: { _tag: "Gemini", model: "gemini-helium" },
-        });
-        s.resolve(UpdateBot, ControlPlaneMessage.BotUpdated({ bot: renamed }));
-        s.expect(form).toBeAbsent();
-        s.expect(HtmlLocator.role("button", { name: "@renamed (Gemini)" })).toExist();
+        const bot = botOf({ ...claudeBot, name: "@renamed", target });
+        s.resolve(UpdateBot, ControlPlaneMessage.BotUpdated({ bot })).expect(form).toBeAbsent();
 
-        // Deleting asks first
-        s.click(HtmlLocator.role("button", { name: "Delete @renamed" }));
-        s.expect(HtmlLocator.role("group", { name: "Delete @renamed?" })).toExist();
-        s.click(HtmlLocator.role("button", { name: "Delete" })).expectExact(RemoveBot);
-        s.resolve(RemoveBot, ControlPlaneMessage.BotRemoved({ botId: claudeBot.id }));
-        s.expect(HtmlLocator.role("button", { name: "@renamed (Gemini)" })).toBeAbsent();
+        // Deleting asks first, and leaves nothing selected
+        s.click(button("Delete @renamed"))
+          .expect(role("group", { name: "Delete @renamed?" }))
+          .toExist();
+        s.click(button("Delete"))
+          .expectExact(RemoveBot.make({ botId: bot.id }))
+          .resolve(RemoveBot, ControlPlaneMessage.BotRemoved({ botId: bot.id }))
+          .expect(button("@renamed (Gemini)"))
+          .toBeAbsent();
 
-        s.click(HtmlLocator.role("button", { name: "Scratch (one-off Claude)" }))
-          .click(HtmlLocator.role("button", { name: "Edit Scratch" }))
-          .type(HtmlLocator.role("textbox", { name: "Name" }), "Triage")
-          .click(HtmlLocator.role("button", { name: "Save" }))
-          .expectExact(UpdateChatSession);
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { chatSessionId: chat.id, title: "Triage", target: chat.target },
-        });
-        s.resolve(
-          UpdateChatSession,
-          ControlPlaneMessage.ChatSessionEdited({
-            session: ChatSession.make({
-              ...chat,
-              owner: { _tag: "OneOff", title: NonBlankString.make("Triage") },
+        visit(button("Scratch (one-off Claude)"));
+        s.click(button("Edit Scratch"))
+          .type(field("Name"), "Triage")
+          .click(button("Save"))
+          .expectExact(
+            UpdateChatSession.make({
+              input: { chatSessionId: chat.id, title: text("Triage"), target: chat.target },
             }),
-          }),
-        );
-        s.click(HtmlLocator.role("button", { name: "Delete Triage" }))
-          .click(HtmlLocator.role("button", { name: "Delete" }))
-          .expectExact(DeleteChatSession);
-        s.resolve(
-          DeleteChatSession,
-          ControlPlaneMessage.ChatSessionDeleted({ chatSessionId: chat.id }),
-        );
-        s.expect(HtmlLocator.role("button", { name: "Triage (one-off Claude)" })).toBeAbsent();
+          )
+          .resolve(
+            UpdateChatSession,
+            ControlPlaneMessage.ChatSessionEdited({
+              session: { ...chat, owner: OneOffSessionOwner.make({ title: text("Triage") }) },
+            }),
+          );
+        s.click(button("Delete Triage"))
+          .click(button("Delete"))
+          .expectExact(DeleteChatSession.make({ chatSessionId: chat.id }))
+          .resolve(
+            DeleteChatSession,
+            ControlPlaneMessage.ChatSessionDeleted({ chatSessionId: chat.id }),
+          )
+          .expect(button("Triage (one-off Claude)"))
+          .toBeAbsent();
+        s.expect(conversation).toHaveText(/Select a bot or start a one-off chat/);
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("opens the Routines page from the rail, and shows its errors in the shared banner", async () => {
-    await Effect.runPromise(
+  it("keeps the picked routine in the URL, and hands its errors to the shared banner", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            projects: [mainProject],
-            roles: [],
-            bots: [],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-        const openRoutines = HtmlLocator.role("button", { name: "Routines" });
-        const alert = HtmlLocator.role("alert");
-        s.click(openRoutines).childEmit(
-          RoutinesPage,
-          RoutinesPageEvents.Reported({ error: "exit 1" }),
-        );
-        s.click(HtmlLocator.role("button", { name: /clankerscode/ }));
-        s.expect(alert).toHaveText("exit 1");
-        s.click(openRoutines).childEmit(RoutinesPage, RoutinesPageEvents.Reported({ error: null }));
-        s.click(HtmlLocator.role("button", { name: /clankerscode/ }));
-        s.expect(alert).toBeAbsent();
+        const nightly = RoutineId.make("nightly");
+        const { s, land, visit } = yield* openPage();
+        visit(button("Routines"));
+        // The page picks the first by itself: no step to go back through
+        const route = AppRoute.Routines({ search: { routine: nightly } });
+        s.childEmit(RoutinesPage, RoutinesPageEvents.Selected({ routineId: nightly }))
+          .resolve(Router.Replace, "navigated")
+          .subscription("effect/ui/Router", ControlPlaneMessage.ChangedRoute({ route }));
+        s.childEmit(RoutinesPage, RoutinesPageEvents.Reported({ error: "exit 1" }));
+        // Going elsewhere leaves it behind
+        visit(button(/clankerscode/))
+          .expect(alert)
+          .toBeAbsent();
+        s.click(button("Routines"));
+        expect(s.pending[0]?.command.args).toEqual({ route });
+        land();
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("settles work tasks (accept, send back with comment, reopen, status select) and disables controls while a run is active", async () => {
-    await Effect.runPromise(
+  it("shows the task in the URL, takes its changes, and opens the runs behind it", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const doneRunId = decodeTaskId("task-done");
-        const activeRunId = decodeTaskId("task-active");
-        const reviewTask = WorkTask.make({
-          id: decodeWorkTaskId("wt-rev"),
-          projectId: mainProject.id,
-          title: "Add trace drawer",
-          description: "Show tools",
-          status: "in_review",
-          source: LocalTaskSource.make({}),
-          assignedBotId: claudeBot.id,
-          details: "Implemented",
-          activity: [
-            WorkTaskDispatchedActivity.make({
-              at: 1,
-              actor: UserActor.make({}),
-              botId: claudeBot.id,
-              runId: doneRunId,
-            }),
-          ],
-          updatedAt: 1,
-        });
-        const runningTask = WorkTask.make({
-          id: decodeWorkTaskId("wt-run"),
-          projectId: mainProject.id,
-          title: "Busy work",
-          description: "",
-          status: "in_progress",
-          source: LocalTaskSource.make({}),
-          assignedBotId: claudeBot.id,
-          details: "",
-          activity: [
-            WorkTaskDispatchedActivity.make({
-              at: 2,
-              actor: UserActor.make({}),
-              botId: claudeBot.id,
-              runId: activeRunId,
-            }),
-          ],
-          updatedAt: 2,
-        });
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [reviewTask, runningTask],
-            tasks: [
-              TaskRecord.make({
-                id: doneRunId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: {
-                  _tag: "Done",
-                  prompt: "Do it",
-                  output: "Implemented",
-                  answerStart: 0,
-                  sessionId: decodeSessionId("s-1"),
-                },
-                toolCount: 0,
-              }),
-              TaskRecord.make({
-                id: activeRunId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: { _tag: "Running", prompt: "Busy" },
-              }),
-            ],
-          }),
-        );
-
-        // Open the in_review task
-        s.childEmit(Tabs, "sidebar", pickTab("tasks")).click(
-          HtmlLocator.role("button", { name: /Add trace drawer/ }),
-        );
-
-        // Send back button is disabled while comment is empty
-        expect(
-          s.get(HtmlLocator.role("button", { name: "Send back" })).attrs?.["disabled"],
-        ).toBeDefined();
-
-        // Type comment and send back -> dispatches resume + note; on BotBusy failure keeps text
-        s.type(HtmlLocator.role("textbox", { name: "Send back comment" }), "Handle empty case")
-          .click(HtmlLocator.role("button", { name: "Send back" }))
-          .expectExact(DispatchWorkTask);
-        expect(s.pending[0]?.command.args).toEqual({
-          input: {
-            workTaskId: reviewTask.id,
-            botId: claudeBot.id,
-            session: "resume",
-            note: "Handle empty case",
+        const workTask = workTaskOf("wt-1", "Add trace drawer", { status: "in_review" });
+        const params = { projectId: mainProject.id };
+        const run = runOf("task-1", claudeBot.id, done());
+        const { s, land } = yield* openPage(
+          {
+            bots: [geminiBot, claudeBot],
+            workTasks: [workTask, workTaskOf("wt-2", "Busy work")],
+            tasks: [run],
           },
-        });
-        s.resolve(DispatchWorkTask, ControlPlaneMessage.CommandFailed({ message: "BotBusy" }));
-        s.expect(HtmlLocator.role("alert")).toHaveText("BotBusy");
-        expect(
-          HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Send back comment" }))),
-        ).toBe("Handle empty case");
-
-        // Accept moves in_review -> done via UpdateWorkTask
-        s.click(HtmlLocator.role("button", { name: "Accept" })).expectExact(UpdateWorkTask);
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { id: reviewTask.id, status: "done" },
-        });
-        const doneWorkTask = WorkTask.make({ ...reviewTask, status: "done", updatedAt: 10 });
-        s.resolve(UpdateWorkTask, ControlPlaneMessage.WorkTaskSaved({ workTask: doneWorkTask }));
-
-        // Done task shows Reopen button -> moves back to todo
-        s.click(HtmlLocator.role("button", { name: "Reopen" })).expectExact(UpdateWorkTask);
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { id: reviewTask.id, status: "todo" },
-        });
-        const reopenedWorkTask = WorkTask.make({ ...reviewTask, status: "todo", updatedAt: 20 });
-        s.resolve(
-          UpdateWorkTask,
-          ControlPlaneMessage.WorkTaskSaved({ workTask: reopenedWorkTask }),
+          AppRoute.Project({ params, search: { tab: "tasks", task: workTask.id } }),
         );
+        const details = button(/Add trace drawer/);
+        s.expect(details).toHaveAttribute("aria-pressed", "true");
+        s.childEmit(
+          WorkTaskView,
+          workTask.id,
+          WorkTaskEvents.Saved({ workTask: { ...workTask, status: "done", updatedAt: 2 } }),
+        )
+          .expect(details)
+          .toHaveText(/done/i);
 
-        // Status dropdown allows marking blocked by hand
-        s.change(HtmlLocator.role("combobox", { name: "Status" }), "blocked").expectExact(
-          UpdateWorkTask,
-        );
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { id: reviewTask.id, status: "blocked" },
-        });
-        s.resolve(
-          UpdateWorkTask,
-          ControlPlaneMessage.WorkTaskSaved({
-            workTask: WorkTask.make({ ...reviewTask, status: "blocked", updatedAt: 30 }),
-          }),
-        );
-
-        // On the task with an active run, status controls are disabled
-        s.click(HtmlLocator.role("button", { name: /Busy work/ }));
-        expect(
-          s.get(HtmlLocator.role("combobox", { name: "Status" })).attrs?.["disabled"],
-        ).toBeDefined();
+        s.childEmit(WorkTaskView, workTask.id, WorkTaskEvents.OpenedRun({ taskId: run.id }));
+        land().expect(button("Claude Bot (Claude)")).toHaveAttribute("aria-pressed", "true");
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("loads finished run tool traces lazily, expands tool chips to show input/result/error/clipped, and shows partial output on failed and cancelled turns", async () => {
-    await Effect.runPromise(
+  it("loads a finished run's tool calls when opened, and shows what stopped runs got to", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const doneId = decodeTaskId("task-done");
-        const failedId = decodeTaskId("task-failed");
-        const cancelledId = decodeTaskId("task-cancelled");
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [
-              TaskRecord.make({
-                id: doneId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: {
-                  _tag: "Done",
-                  prompt: "Inspect files",
-                  output: "All checked.",
-                  answerStart: 0,
-                  sessionId: decodeSessionId("s-1"),
-                },
-                toolCount: 2,
+        const run = runOf("task-done", claudeBot.id, done(), { toolCount: 2 });
+        const { s } = yield* openPage({
+          tasks: [
+            run,
+            runOf(
+              "task-failed",
+              claudeBot.id,
+              TaskFailed.make({
+                prompt: text("Run tests"),
+                output: "Partial before crash",
+                error: "Process exited 1",
               }),
-              TaskRecord.make({
-                id: failedId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: {
-                  _tag: "Failed",
-                  prompt: "Run tests",
-                  output: "Partial output before crash",
-                  error: "Process exited 1",
-                },
-                toolCount: 0,
-              }),
-              TaskRecord.make({
-                id: cancelledId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: {
-                  _tag: "Cancelled",
-                  prompt: "Long job",
-                  output: "Partial output before cancel",
-                },
-                toolCount: 0,
-              }),
-            ],
-          }),
-        );
-
-        // No trace RPCs fired at startup
+            ),
+            runOf(
+              "task-cancelled",
+              claudeBot.id,
+              TaskCancelled.make({ prompt: text("Long job"), output: "Partial before cancel" }),
+            ),
+          ],
+        });
         expect(s.pending).toHaveLength(0);
+        for (const part of ["Partial before crash", "exited 1", "Partial before cancel"]) {
+          expect(textWithin(s.get(conversation))).toContain(part);
+        }
+        expect(textWithin(s.get(conversation))).toContain("Cancelled");
 
-        // Failed and cancelled turns show their partial output alongside error / Cancelled
-        const chatRegion = HtmlLocator.role("region", { name: "Tasks" });
-        const chatText = textWithin(s.get(chatRegion));
-        expect(chatText).toContain("Partial output before crash");
-        expect(chatText).toContain("Process exited 1");
-        expect(chatText).toContain("Partial output before cancel");
-        expect(chatText).toContain("Cancelled");
-
-        // Finished run shows its tool call count toggle; clicking loads its trace on demand
-        s.click(HtmlLocator.role("button", { name: /2 tool calls/ })).expectExact(LoadTaskTrace);
-        expect(s.pending[0]?.command.args).toEqual({ taskId: doneId });
-        s.resolve(
-          LoadTaskTrace,
-          ControlPlaneMessage.LoadedTaskTrace({
-            taskId: doneId,
-            traces: [
-              ToolCallTrace.make({
-                toolCallId: decodeToolCallId("tc-1"),
-                name: "Read",
-                input: { text: '{"file":"src/main.ts"}', clipped: false },
-                outcome: ToolCallSucceeded.make({
-                  detail: { text: "const x = 1;", clipped: true },
+        s.click(button(/2 tool calls/))
+          .expectExact(LoadTaskTrace.make({ taskId: run.id }))
+          .resolve(
+            LoadTaskTrace,
+            ControlPlaneMessage.LoadedTaskTrace({
+              taskId: run.id,
+              traces: [
+                ToolCallTrace.make({
+                  toolCallId: ToolCallId.make("tc-1"),
+                  name: text("Read"),
+                  input: { text: "src/main.ts", clipped: false },
+                  outcome: ToolCallSucceeded.make({
+                    detail: { text: "const x = 1;", clipped: true },
+                  }),
                 }),
-              }),
-              ToolCallTrace.make({
-                toolCallId: decodeToolCallId("tc-2"),
-                name: "Bash",
-                input: { text: '{"cmd":"false"}', clipped: false },
-                outcome: ToolCallFailed.make({
-                  error: { text: "command failed", clipped: false },
+                ToolCallTrace.make({
+                  toolCallId: ToolCallId.make("tc-2"),
+                  name: text("Bash"),
+                  input: { text: "false", clipped: false },
+                  outcome: ToolCallFailed.make({
+                    error: { text: "command failed", clipped: false },
+                  }),
                 }),
-              }),
-            ],
-          }),
-        );
-
-        // Tool chips are keyboard-focusable buttons with aria-expanded
-        const readChip = HtmlLocator.role("button", { name: "✓ Read" });
-        const bashChip = HtmlLocator.role("button", { name: "✕ Bash" });
-        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("false");
-        s.expect(HtmlLocator.role("region", { name: "Read details" })).toBeAbsent();
-
-        // Expanding shows input, result, and clipped indicator
-        s.click(readChip);
-        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("true");
-        const readDetails = textWithin(s.get(HtmlLocator.role("region", { name: "Read details" })));
-        expect(readDetails).toContain('{"file":"src/main.ts"}');
-        expect(readDetails).toContain("const x = 1;");
-        expect(readDetails).toContain("clipped");
-
-        // Expanding failed chip shows error
-        s.click(bashChip);
-        const bashDetails = textWithin(s.get(HtmlLocator.role("region", { name: "Bash details" })));
-        expect(bashDetails).toContain('{"cmd":"false"}');
-        expect(bashDetails).toContain("command failed");
-
-        // Clicking again collapses it
-        s.click(readChip);
-        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("false");
-        s.expect(HtmlLocator.role("region", { name: "Read details" })).toBeAbsent();
+              ],
+            }),
+          );
+        const read = button("✓ Read");
+        const readDetails = role("region", { name: "Read details" });
+        s.expect(read).toHaveAttribute("aria-expanded", "false");
+        s.expect(readDetails).toBeAbsent();
+        s.click(read).expect(read).toHaveAttribute("aria-expanded", "true");
+        for (const part of [/src\/main\.ts/, /const x = 1;/, /clipped/]) {
+          s.expect(readDetails).toHaveText(part);
+        }
+        s.click(button("✕ Bash"))
+          .expect(role("region", { name: "Bash details" }))
+          .toHaveText(/false.*command failed/);
+        s.click(read).expect(readDetails).toBeAbsent();
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("groups models by subscription, shows missing-model and clamped-thinking states, and refreshes models", async () => {
-    await Effect.runPromise(
+  it("groups models by subscription, and flags missing models and clamped thinking", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const retiredBot = decodeBot({
-          id: "bot-retired",
-          projectId: mainProject.id,
-          name: "@old",
-          target: { _tag: "Claude", model: "claude-retired-3", thinkingLevel: "max" },
-          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
+        const withModel = (id: string, name: string, model: string, thinkingLevel: string) =>
+          botOf({ ...claudeBot, id, name, target: { _tag: "Claude", model, thinkingLevel } });
+        const { s, visit } = yield* openPage({
+          bots: [
+            withModel("bot-old", "@old", "claude-retired-3", "max"),
+            withModel("bot-clamped", "@clamped", "claude-opus-4-6", "xhigh"),
+          ],
         });
-        const clampedBot = decodeBot({
-          id: "bot-clamped",
-          projectId: mainProject.id,
-          name: "@clamped",
-          target: { _tag: "Claude", model: "claude-opus-4-6", thinkingLevel: "xhigh" },
-          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
-        });
-
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [retiredBot, clampedBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-
+        const model = (
+          id: string,
+          displayName: string,
+          supportedThinkingLevels: ReadonlyArray<ThinkingLevel>,
+        ) =>
+          ModelOption.make({
+            id: text(id),
+            displayName: text(displayName),
+            supportedThinkingLevels,
+          });
         const catalog = HarnessCatalog.make({
           claude: HarnessModelsReady.make({
-            models: [
-              ModelOption.make({
-                id: NonBlankString.make("claude-opus-4-6"),
-                displayName: NonBlankString.make("Opus 4.6"),
-                supportedThinkingLevels: ["low", "medium", "high", "max"],
-              }),
-            ],
+            models: [model("claude-opus-4-6", "Opus 4.6", ["low", "medium", "high", "max"])],
             fetchedAt: 1000,
           }),
           gemini: HarnessModelsFallback.make({
-            models: [
-              ModelOption.make({
-                id: NonBlankString.make("gemini-4-neon"),
-                displayName: NonBlankString.make("Gemini 4 Neon"),
-                supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
-              }),
-              ModelOption.make({
-                id: NonBlankString.make("claude-opus-5-5"),
-                displayName: NonBlankString.make("Claude Opus 5.5"),
-                supportedThinkingLevels: ["low", "medium", "high"],
-              }),
-            ],
-            reason: NonBlankString.make("Sign in with Google in agy to load this data."),
+            models: [model("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"])],
+            reason: text("Sign in with Google in agy to load this data."),
             fetchedAt: 1000,
           }),
           opencode: HarnessModelsReady.make({ models: [], fetchedAt: 1000 }),
         });
-        // Open Edit and click Refresh models to load the live/fallback catalog.
-        s.click(HtmlLocator.role("button", { name: "Edit @old" }))
-          .click(HtmlLocator.role("button", { name: "Refresh models" }))
-          .expectExact(LoadHarnessModels)
-          .resolve(LoadHarnessModels, ControlPlaneMessage.LoadedHarnessModels({ catalog }));
+        s.click(button("Edit @old"))
+          .click(button("Refresh models"))
+          .expectExact(LoadHarnessModels.make({ refresh: true }))
+          .resolve(LoadHarnessModels, ControlPlaneMessage.LoadedHarnessModels({ catalog }))
+          .expect(conversation)
+          .toHaveText(/Model no longer offered/);
 
-        // Retired model is flagged on the bot header and never silently switched.
-        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Tasks" })))).toContain(
-          "Model no longer offered",
+        visit(button("@clamped (Claude)"))
+          .expect(conversation)
+          .toHaveText(/high \(from xhigh\)/);
+        s.click(button("Edit @clamped"));
+        const groups = (s.get(role("combobox", { name: "Model" })).children ?? []).filter(
+          (child) => child.tag === "optgroup",
         );
-
-        // Clamped bot shows effective thinking level ("high (from xhigh)").
-        s.click(HtmlLocator.role("button", { name: "@clamped (Claude)" }));
-        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Tasks" })))).toContain(
-          "high (from xhigh)",
-        );
-
-        // Opening Edit renders subscription-grouped <optgroup>s, thinking select, and fallback reason.
-        s.click(HtmlLocator.role("button", { name: "Edit @clamped" }));
-        const modelSelect = s.get(HtmlLocator.role("combobox", { name: "Model" }));
-        const groupLabels = (modelSelect.children ?? [])
-          .filter((child) => child.tag === "optgroup")
-          .map((group) => group.attrs?.["label"]);
-        expect(groupLabels).toEqual([
+        expect(groups.map((group) => group.attrs?.["label"])).toEqual([
           "Claude subscription",
           "Google subscription (Antigravity)",
           "OpenCode",
         ]);
-        const googleGroup = (modelSelect.children ?? []).find(
-          (child) => child.attrs?.["label"] === "Google subscription (Antigravity)",
-        );
-        expect(textWithin(googleGroup!)).toContain("Claude Opus 5.5");
-
-        const thinkingSelect = s.get(HtmlLocator.role("combobox", { name: "Thinking" }));
-        const thinkingValues = (thinkingSelect.children ?? []).map((opt) => opt.attrs?.["value"]);
-        expect(thinkingValues).toEqual(["low", "medium", "high", "max"]);
+        expect(groups.map(textWithin)[1]).toContain("Claude Opus 5.5");
+        const thinking = s.get(role("combobox", { name: "Thinking" })).children ?? [];
+        expect(thinking.map((option) => option.attrs?.["value"])).toEqual([
+          "low",
+          "medium",
+          "high",
+          "max",
+        ]);
       }).pipe(Effect.scoped),
-    );
-  });
+    ));
 
-  it("shows Usage & limits view from the sidebar and warns in the main UI at >= 80% or limit hit", async () => {
-    await Effect.runPromise(
+  it("shows each subscription's usage, and warns elsewhere once a limit is near", () =>
+    Effect.runPromise(
       Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-
-        s.click(HtmlLocator.role("button", { name: "Usage & limits" })).expectExact(
-          LoadHarnessUsage,
-        );
-        s.resolve(
-          LoadHarnessUsage,
-          ControlPlaneMessage.LoadedHarnessUsage({
-            usage: HarnessUsageSnapshot.make({
-              claude: HarnessUsageAvailable.make({
-                windows: [
-                  UsageWindow.make({
-                    id: NonBlankString.make("five_hour"),
-                    label: NonBlankString.make("5-hour session"),
-                    usedPercent: 86,
-                    resetsAt: Date.parse("2026-12-29T18:00:00Z"),
-                    limitHit: false,
-                  }),
-                ],
-                plan: NonBlankString.make("Team"),
-                checkedAt: Date.parse("2026-12-29T13:00:00Z"),
-              }),
-              gemini: HarnessUsageUnavailable.make({
-                reason: NonBlankString.make("Sign in with Google in agy to load this data."),
-                checkedAt: Date.parse("2026-12-29T13:00:00Z"),
+        const { s, visit } = yield* openPage();
+        const checkedAt = Date.parse("2026-12-29T13:00:00Z");
+        visit(button("Usage & limits"))
+          .expectExact(LoadHarnessUsage.make({ refresh: true }))
+          .resolve(
+            LoadHarnessUsage,
+            ControlPlaneMessage.LoadedHarnessUsage({
+              usage: HarnessUsageSnapshot.make({
+                claude: HarnessUsageAvailable.make({
+                  windows: [
+                    UsageWindow.make({
+                      id: text("five_hour"),
+                      label: text("5-hour session"),
+                      usedPercent: 86,
+                      resetsAt: Date.parse("2026-12-29T18:00:00Z"),
+                      limitHit: false,
+                    }),
+                  ],
+                  plan: text("Team"),
+                  checkedAt,
+                }),
+                gemini: HarnessUsageUnavailable.make({
+                  reason: text("Sign in with Google in agy to load this data."),
+                  checkedAt,
+                }),
               }),
             }),
-          }),
-        );
-
-        const usageSection = s.get(HtmlLocator.role("region", { name: "Usage & limits" }));
-        const usageText = textWithin(usageSection);
-        expect(usageText).toContain("Claude subscription");
-        expect(usageText).toContain("Team");
-        expect(usageText).toContain("86% used");
-        expect(usageText).toContain("Google subscription (Antigravity)");
-        expect(usageText).toContain("Unavailable");
-        expect(usageText).toContain("Sign in with Google");
-
-        // Returning to project view shows the compact main-UI warning strip with reset time.
-        s.click(HtmlLocator.role("button", { name: "clankerscode" }));
-        const warning = s.get(HtmlLocator.role("status", { name: "Usage limit warning" }));
-        expect(textWithin(warning)).toContain("Claude 5-hour session at 86%");
-        expect(textWithin(warning)).toContain("resets");
+          );
+        const page = textWithin(s.get(role("region", { name: "Usage & limits" })));
+        for (const part of [
+          "Claude subscription",
+          "Team",
+          "86% used",
+          "Google subscription (Antigravity)",
+          "Unavailable",
+          "Sign in with Google",
+        ]) {
+          expect(page).toContain(part);
+        }
+        const warning = role("status", { name: "Usage limit warning" });
+        s.expect(warning).toBeAbsent();
+        visit(button("clankerscode"))
+          .expect(warning)
+          .toHaveText(/Claude 5-hour session at 86%.*resets/);
       }).pipe(Effect.scoped),
-    );
-  });
-
-  it("renders approval Always allow and deny reason, question card submit/dismiss, and plan card writable vs read-only", async () => {
-    const taskId = decodeTaskId("task-req");
-    const withTask = (
-      approvals: [
-        PendingApprovalRequest | PendingQuestionRequest | PendingPlanRequest,
-        ...Array<PendingApprovalRequest | PendingQuestionRequest | PendingPlanRequest>,
-      ],
-    ) =>
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [
-              TaskRecord.make({
-                id: taskId,
-                owner: { _tag: "Bot", botId: claudeBot.id },
-                state: {
-                  _tag: "WaitingApproval",
-                  prompt: "Work",
-                  approvals,
-                },
-              }),
-            ],
-          }),
-        );
-        return s;
-      });
-
-    // 1a. Approval with Always allow + Deny reason
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const apprWithAlways = decodeApprovalId("approval-always");
-        const s = yield* withTask([
-          PendingApprovalRequest.make({
-            id: apprWithAlways,
-            taskId,
-            owner: { _tag: "Bot", botId: claudeBot.id },
-            toolName: NonBlankString.make("Edit"),
-            input: { file_path: "a.ts" },
-            alwaysAllow: AlwaysAllowOffer.make({
-              label: NonBlankString.make("Allow auto-accept file edits for this conversation"),
-              grants: [ClaudeAcceptEditsGrant.make({})],
-            }),
-            takesDenyReason: true,
-          }),
-        ]);
-
-        expect(textWithin(s.get(HtmlLocator.role("main")))).toContain(
-          "Always allow will grant: Allow auto-accept file edits for this conversation",
-        );
-        s.click(HtmlLocator.role("button", { name: "Always allow" })).expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: apprWithAlways,
-          response: ApprovalAllowAlways.make({}),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-
-        s.type(HtmlLocator.role("textbox", { name: "Deny reason" }), "Not that file ")
-          .click(HtmlLocator.role("button", { name: "Deny" }))
-          .expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: apprWithAlways,
-          response: ApprovalDeny.make({ reason: NonBlankString.make("Not that file") }),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-
-    // 1b. Plain approval without alwaysAllow omits the Always allow button
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const apprPlain = decodeApprovalId("approval-plain");
-        const s = yield* withTask([
-          PendingApprovalRequest.make({
-            id: apprPlain,
-            taskId,
-            owner: { _tag: "Bot", botId: claudeBot.id },
-            toolName: NonBlankString.make("Bash"),
-            input: { command: "ls" },
-          }),
-        ]);
-        s.expect(HtmlLocator.role("button", { name: "Always allow" })).toBeAbsent();
-        s.expect(HtmlLocator.role("textbox", { name: "Deny reason" })).toBeAbsent();
-        s.click(HtmlLocator.role("button", { name: "Allow" })).expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: apprPlain,
-          response: ApprovalAllow.make({}),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-
-    // 2. Question card: single + multi-select + free-text, Needs-you banner & sidebar badge, Submit & Dismiss
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const qId = decodeApprovalId("approval-q");
-        const s = yield* withTask([
-          PendingQuestionRequest.make({
-            id: qId,
-            taskId,
-            owner: { _tag: "Bot", botId: claudeBot.id },
-            questions: [
-              QuestionItem.make({
-                id: NonBlankString.make("q1"),
-                header: NonBlankString.make("Pet"),
-                question: NonBlankString.make("Which pet?"),
-                options: [
-                  QuestionOption.make({
-                    label: NonBlankString.make("Cat"),
-                    description: "Feline",
-                  }),
-                  QuestionOption.make({ label: NonBlankString.make("Dog") }),
-                ],
-                multiSelect: false,
-                allowFreeText: true,
-              }),
-              QuestionItem.make({
-                id: NonBlankString.make("q2"),
-                question: NonBlankString.make("Which traits?"),
-                options: [
-                  QuestionOption.make({ label: NonBlankString.make("Fast") }),
-                  QuestionOption.make({ label: NonBlankString.make("Quiet") }),
-                ],
-                multiSelect: true,
-                allowFreeText: true,
-              }),
-            ],
-          }),
-        ]);
-
-        const needsBarLocator = HtmlLocator.role("region", { name: "Needs you" });
-        expect(textWithin(s.get(needsBarLocator))).toContain("has a question: Which pet?");
-        expect(textWithin(s.get(HtmlLocator.role("complementary", { name: "Project" })))).toContain(
-          "1 question",
-        );
-
-        const submitBtn = HtmlLocator.role("button", { name: "Submit answers" });
-        expect(s.get(submitBtn).attrs?.["disabled"]).toBe("");
-
-        s.click(HtmlLocator.role("button", { name: "Dog" }))
-          .click(HtmlLocator.role("button", { name: "Fast" }))
-          .type(HtmlLocator.role("textbox", { name: "Other answer for Which traits?" }), "Calm")
-          .click(submitBtn)
-          .expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: qId,
-          response: QuestionAnswered.make({
-            answers: [
-              QuestionAnswer.make({
-                questionId: NonBlankString.make("q1"),
-                selectedLabels: [NonBlankString.make("Dog")],
-              }),
-              QuestionAnswer.make({
-                questionId: NonBlankString.make("q2"),
-                selectedLabels: [NonBlankString.make("Fast")],
-                freeText: "Calm",
-              }),
-            ],
-          }),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-
-        // Dismissing from the Needs-you banner sends QuestionDismissed
-        s.click(
-          HtmlLocator.role("button", { name: "Dismiss" }).pipe(Locator.inside(needsBarLocator)),
-        ).expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: qId,
-          response: QuestionDismissed.make({}),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-
-    // 3a. Plan card: writable (canApprove: true)
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const planWritableId = decodeApprovalId("approval-plan-w");
-        const s = yield* withTask([
-          PendingPlanRequest.make({
-            id: planWritableId,
-            taskId,
-            owner: { _tag: "Bot", botId: claudeBot.id },
-            plan: NonBlankString.make("1. Add tests"),
-            canApprove: true,
-          }),
-        ]);
-
-        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Needs you" })))).toContain(
-          "proposed a plan",
-        );
-        s.click(HtmlLocator.role("button", { name: "Approve" })).expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: planWritableId,
-          response: PlanApprove.make({}),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-
-        s.type(HtmlLocator.role("textbox", { name: "Planning feedback" }), "Also add docs")
-          .click(HtmlLocator.role("button", { name: "Keep planning" }))
-          .expectExact(ResolveApproval);
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: planWritableId,
-          response: PlanKeepPlanning.make({ feedback: NonBlankString.make("Also add docs") }),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-
-    // 3b. Plan card: shared read-only role (canApprove: false)
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const planReadOnlyId = decodeApprovalId("approval-plan-ro");
-        const s = yield* withTask([
-          PendingPlanRequest.make({
-            id: planReadOnlyId,
-            taskId,
-            owner: { _tag: "Bot", botId: claudeBot.id },
-            plan: NonBlankString.make("1. Review only"),
-            canApprove: false,
-          }),
-        ]);
-
-        s.expect(HtmlLocator.role("button", { name: "Approve" })).toBeAbsent();
-        s.click(HtmlLocator.role("button", { name: "Finish with plan" })).expectExact(
-          ResolveApproval,
-        );
-        expect(s.pending[0]?.command.args).toEqual({
-          approvalId: planReadOnlyId,
-          response: PlanFinishReadOnly.make({}),
-        });
-        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
-      }).pipe(Effect.scoped),
-    );
-  });
+    ));
 });

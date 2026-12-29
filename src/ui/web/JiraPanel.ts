@@ -34,6 +34,8 @@ const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
 const untilClosed = { error: Schema.String, staleTime: "Infinity", idleTimeToLive: 0 } as const;
 
 /** Names projects and offers more to sync; asked for once. */
+export const JIRA_DIALOG_ID = "jira-dialog";
+
 export class ListJiraProjects extends Query.Service<ListJiraProjects>()(
   "clankerscode/ui/ListJiraProjects",
   { ...untilClosed, success: JiraProjectList, idleTimeToLive: "Infinity" },

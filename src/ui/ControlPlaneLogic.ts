@@ -1,68 +1,28 @@
+import { Effect, Layer, Match, Option, Predicate, Schema, Stream, Record } from "effect";
+import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui";
 import {
-  Array as Arr,
-  Effect,
-  Layer,
-  Match,
-  Option,
-  Predicate,
-  Schema,
-  Stream,
-  Struct,
-} from "effect";
-import { Command, Component, Head, Subscription, UiSchema } from "effect/ui";
-import {
-  DEFAULT_CLAUDE_MODEL,
-  GEMINI_THINKING_LEVELS,
   HarnessCatalog,
   HarnessUsageSnapshot,
   HarnessUsageUnavailable,
-  clampThinkingLevel,
   fallbackCatalog,
   mergeUsageWindow,
-  supportedThinkingForTarget,
 } from "../harness/controlsSchema.ts";
-import {
-  ClaudeModel,
-  ClaudeTarget,
-  DEFAULT_THINKING_LEVEL,
-  GeminiTarget,
-  OpenCodeTarget,
-  HarnessTarget,
-  NonBlankString,
-  PermissionMode,
-  SessionSetup,
-  Subagent,
-  ThinkingLevel,
-  ToolCallId,
-} from "../harness/schema.ts";
-import {
-  ApprovalDeny,
-  PlanKeepPlanning,
-  QuestionAnswer,
-  QuestionAnswered,
-  UserResponse,
-  trimmedText,
-  type QuestionItem,
-} from "../harness/userRequests.ts";
+import { HarnessTarget, NonBlankString, Subagent, ToolCallId } from "../harness/schema.ts";
+import { UserResponse, trimmedText } from "../harness/userRequests.ts";
 import {
   ApprovalId,
   BotConfig,
   BotId,
-  BotOwnRole,
-  BotSharedRole,
   ChatSession,
   ChatSessionId,
-  CreateChatSessionInput,
   CreateWorkTaskInput,
-  DispatchWorkTaskInput,
   OrchestratorEvent,
   ProjectConfig,
   ProjectId,
   Role,
-  RoleGear,
   RoleId,
-  RoleInput,
-  SessionChoice,
+  DispatchWorkTaskInput,
+  type PendingRequest,
   TaskId,
   TaskRecord,
   ToolCallFinishedOutcome,
@@ -73,31 +33,24 @@ import {
   BotNotesEdit,
   UpdateBotInput,
   UpdateChatSessionInput,
-  UpdateWorkTaskInput,
   WorkTask,
-  WorkTaskDispatchedActivity,
-  WorkTaskId,
-  WorkTaskStatus,
   type WorkTaskActor,
 } from "../orchestrator/schema.ts";
 import { RoutineId } from "../routines/schema.ts";
+import { AppRoute, ProjectRoute, type SidebarTab } from "./routes.ts";
 import { ImportJiraIssuesInput, JiraImportResult, JiraKey } from "../rpc/jira.ts";
 import { JiraFilter } from "../rpc/jiraFilter.ts";
 import {
+  callServer,
+  toCompletion,
   type ClientFailure,
   describeClientFailure,
   liveFeed,
   OrchestratorClient,
 } from "./OrchestratorClient.ts";
 
-export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
-export type SidebarTab = typeof SidebarTab.Type;
-
 export const SidebarGroup = Schema.Literals(["bots", "one_off"]);
 export type SidebarGroup = typeof SidebarGroup.Type;
-
-export const WorkspaceArea = Schema.Literals(["projects", "routines", "usage"]);
-export type WorkspaceArea = typeof WorkspaceArea.Type;
 
 export const TraceLoadStatus = Schema.Literals(["idle", "loading", "loaded"]);
 export type TraceLoadStatus = typeof TraceLoadStatus.Type;
@@ -124,27 +77,6 @@ export const RequestDraft = Schema.Union([
 ]);
 export type RequestDraft = typeof RequestDraft.Type;
 
-export const emptyQuestionDraftAnswer = (): QuestionDraftAnswer => ({
-  selectedLabels: [],
-  freeText: "",
-});
-
-/** True once every required question has an answer, and at least one question does. */
-export const isQuestionDraftReady = (
-  questions: ReadonlyArray<QuestionItem>,
-  draft: RequestDraft | undefined,
-): boolean => {
-  if (Predicate.isUndefined(draft) || draft._tag !== "QuestionDraft") return false;
-  const isAnswered = ({ id }: QuestionItem) => {
-    const entry = draft.answers[id];
-    return (
-      Predicate.isNotUndefined(entry) &&
-      (entry.selectedLabels.length > 0 || entry.freeText.trim().length > 0)
-    );
-  };
-  return questions.some(isAnswered) && questions.every((q) => !q.required || isAnswered(q));
-};
-
 export const RunTraceState = Schema.Struct({
   entries: Schema.Array(ToolCallTrace),
   pendingFinishes: Schema.Record(ToolCallId, ToolCallFinishedOutcome),
@@ -157,88 +89,47 @@ export type RunTraceState = typeof RunTraceState.Type;
 export const toolCallKey = (taskId: TaskId, toolCallId: ToolCallId): string =>
   `${taskId}:${toolCallId}`;
 
-/** The active run currently working on `workTask`, if its latest dispatch hasn't finished yet. */
-export const activeRunForWorkTask = (
-  workTask: WorkTask,
+const isWorking = ({ state }: TaskRecord): boolean =>
+  state._tag === "Running" || state._tag === "WaitingApproval";
+
+export const chatTitle = (chat: ChatSession): string =>
+  chat.owner._tag === "OneOff" ? chat.owner.title : chat.id;
+
+/** The turns of a bot or a one-off chat. */
+export const turnsOf = (
   tasks: ReadonlyArray<TaskRecord>,
-): TaskRecord | undefined => {
-  const latest = Arr.findLast(
-    workTask.activity,
-    (entry): entry is typeof WorkTaskDispatchedActivity.Type => entry._tag === "Dispatched",
-  );
-  if (Option.isNone(latest)) return undefined;
-  const run = tasks.find((t) => t.id === latest.value.runId);
-  return Predicate.isNotUndefined(run) &&
-    (run.state._tag === "Running" || run.state._tag === "WaitingApproval")
-    ? run
+  { id }: BotConfig | ChatSession,
+): ReadonlyArray<TaskRecord> =>
+  tasks.filter(({ owner }) => (owner._tag === "Bot" ? owner.botId : owner.chatSessionId) === id);
+
+export interface BotStatus {
+  readonly mood: "waiting" | "working" | "broken" | "idle";
+  readonly pending: ReadonlyArray<PendingRequest>;
+}
+
+/** What a bot or chat is up to, by its turns; the ones a fork copied don't count. */
+export const statusOf = (turns: ReadonlyArray<TaskRecord>): BotStatus => {
+  const states = turns.filter((t) => Predicate.isUndefined(t.inheritedFrom)).map((t) => t.state);
+  const pending = states.flatMap((s) => (s._tag === "WaitingApproval" ? s.approvals : []));
+  if (pending.length > 0) return { mood: "waiting", pending };
+  if (states.some((s) => s._tag === "Running")) return { mood: "working", pending };
+  return { mood: states.at(-1)?._tag === "Failed" ? "broken" : "idle", pending };
+};
+
+/** Why a conversation can't be forked now; undefined when it can. */
+export const forkBlocker = (
+  conversation: ChatSession | undefined,
+  target: HarnessTarget,
+  turns: ReadonlyArray<TaskRecord>,
+  forking: boolean,
+): string | undefined => {
+  if (forking) return "Forking conversation…";
+  if (turns.some(isWorking)) return "Wait for the current turn to finish before forking.";
+  return Predicate.isUndefined(conversation?.target.sessionId) ||
+    conversation.target._tag !== target._tag
+    ? "Send a message first to start a session before forking."
     : undefined;
 };
-
-export const ForkReady = Schema.TaggedStruct("Ready", { chatSessionId: ChatSessionId });
-export const ForkUnavailable = Schema.TaggedStruct("Unavailable", { reason: Schema.String });
-export const ForkAvailability = Schema.Union([ForkReady, ForkUnavailable]);
-export type ForkAvailability = typeof ForkAvailability.Type;
-
-const isActiveTask = (task: TaskRecord): boolean =>
-  task.state._tag === "Running" || task.state._tag === "WaitingApproval";
-
-export const oneOffForkAvailability = (
-  session: ChatSession,
-  tasks: ReadonlyArray<TaskRecord>,
-  forking: boolean,
-): ForkAvailability => {
-  if (forking) return ForkUnavailable.make({ reason: "Forking conversation…" });
-  if (tasks.some((t) => t.owner.chatSessionId === session.id && isActiveTask(t))) {
-    return ForkUnavailable.make({
-      reason: "Wait for the current turn to finish before forking.",
-    });
-  }
-  if (Predicate.isUndefined(session.target.sessionId)) {
-    return ForkUnavailable.make({
-      reason: "Send a message first to start a session before forking.",
-    });
-  }
-  return ForkReady.make({ chatSessionId: session.id });
-};
-
-export const botForkAvailability = (
-  bot: BotConfig,
-  botConversation: ChatSession | undefined,
-  tasks: ReadonlyArray<TaskRecord>,
-  forking: boolean,
-): ForkAvailability => {
-  if (forking) return ForkUnavailable.make({ reason: "Forking conversation…" });
-  if (tasks.some((t) => t.owner._tag === "Bot" && t.owner.botId === bot.id && isActiveTask(t))) {
-    return ForkUnavailable.make({
-      reason: "Wait for the current turn to finish before forking.",
-    });
-  }
-  if (
-    Predicate.isUndefined(botConversation) ||
-    Predicate.isUndefined(botConversation.target.sessionId) ||
-    botConversation.target._tag !== bot.target._tag
-  ) {
-    return ForkUnavailable.make({
-      reason: "Send a message first to start a session before forking.",
-    });
-  }
-  return ForkReady.make({ chatSessionId: botConversation.id });
-};
-
-export const DrawerClosed = Schema.TaggedStruct("Closed", {});
-export const DrawerWorkTaskDetail = Schema.TaggedStruct("WorkTaskDetail", {
-  workTaskId: WorkTaskId,
-});
-export const DrawerState = Schema.Union([DrawerClosed, DrawerWorkTaskDetail]);
-export type DrawerState = typeof DrawerState.Type;
-
-export const SelectionNone = Schema.TaggedStruct("None", {});
-export const SelectionBot = Schema.TaggedStruct("Bot", { botId: BotId });
-export const SelectionChatSession = Schema.TaggedStruct("ChatSession", {
-  chatSessionId: ChatSessionId,
-});
-export const ActiveSelection = Schema.Union([SelectionNone, SelectionBot, SelectionChatSession]);
-export type ActiveSelection = typeof ActiveSelection.Type;
 
 /** What the header edits: the bot or the one-off chat on screen. */
 export const EditedBot = Schema.TaggedStruct("Bot", { botId: BotId });
@@ -275,184 +166,6 @@ const sameItem = (a: EditedItem, b: EditedItem): boolean =>
 export const itemEditFor = (edit: ItemEdit, item: EditedItem): ItemEdit =>
   edit._tag !== "Closed" && sameItem(edit.item, item) ? edit : ItemEditClosed.make({});
 
-/** A model select's value, e.g. "Claude/claude-sonnet-5-6". */
-export const targetChoice = (target: HarnessTarget): string => `${target._tag}/${target.model}`;
-const decodeTarget = Schema.decodeUnknownOption(HarnessTarget);
-const decodeThinkingLevel = Schema.decodeUnknownOption(ThinkingLevel);
-
-/** `target` with another thinking level, or none; the harness's nearest level if it lacks that one. */
-const targetWithThinking = (
-  target: HarnessTarget,
-  thinkingLevel: ThinkingLevel | undefined,
-): HarnessTarget =>
-  Match.type<HarnessTarget>().pipe(
-    Match.tagsExhaustive({
-      Claude: (t) => {
-        const base = Struct.omit(t, ["thinkingLevel"]);
-        return Predicate.isUndefined(thinkingLevel)
-          ? ClaudeTarget.make(base)
-          : ClaudeTarget.make({ ...base, thinkingLevel });
-      },
-      Gemini: (t) => {
-        const base = Struct.omit(t, ["thinkingLevel"]);
-        const level = Predicate.isUndefined(thinkingLevel)
-          ? undefined
-          : clampThinkingLevel(thinkingLevel, GEMINI_THINKING_LEVELS);
-        return Predicate.isUndefined(level)
-          ? GeminiTarget.make(base)
-          : GeminiTarget.make({ ...base, thinkingLevel: level });
-      },
-      OpenCode: (t) => {
-        const base = Struct.omit(t, ["thinkingLevel"]);
-        return Predicate.isUndefined(thinkingLevel)
-          ? OpenCodeTarget.make(base)
-          : OpenCodeTarget.make({ ...base, thinkingLevel });
-      },
-    }),
-  )(target);
-
-/** The target a model select's value names, keeping `previous`'s thinking level where it fits. */
-const targetOfChoice = (
-  value: string,
-  catalog: HarnessCatalog,
-  previous: HarnessTarget,
-): Option.Option<HarnessTarget> => {
-  const slash = value.indexOf("/");
-  const picked =
-    slash < 0
-      ? Option.none<HarnessTarget>()
-      : decodeTarget({ _tag: value.slice(0, slash), model: value.slice(slash + 1) });
-  return Option.map(picked, (next) => {
-    const requested = previous.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
-    const effective = clampThinkingLevel(requested, supportedThinkingForTarget(catalog, next));
-    return Predicate.isUndefined(previous.thinkingLevel) && effective === DEFAULT_THINKING_LEVEL
-      ? next
-      : targetWithThinking(next, effective);
-  });
-};
-
-export const NewBotField = Schema.Literals([
-  "name",
-  "model",
-  "thinkingLevel",
-  "mode",
-  "workerSetup",
-  "systemPrompt",
-]);
-export type NewBotField = typeof NewBotField.Type;
-
-/** The new bot's role: a shared one, or settings for it alone. */
-export const NewBotSharedRole = Schema.TaggedStruct("Shared", { roleId: RoleId });
-export const NewBotOwnRole = Schema.TaggedStruct("Own", {
-  mode: PermissionMode,
-  workerSetup: SessionSetup,
-  systemPrompt: Schema.String,
-});
-export const NewBotRole = Schema.Union([NewBotSharedRole, NewBotOwnRole]);
-export type NewBotRole = typeof NewBotRole.Type;
-
-export const NewBotForm = Schema.Struct({
-  projectId: ProjectId,
-  name: Schema.String,
-  target: HarnessTarget,
-  role: NewBotRole,
-  /** The face picked in the form; null keeps the automatic one, seeded by the bot id. */
-  avatarSeed: Schema.NullOr(NonBlankString),
-  /** Unique to this opening of the form, so no two forms offer the same faces. */
-  avatarNonce: NonBlankString,
-  /** Which batch of candidate faces the picker shows; Shuffle moves to the next. */
-  avatarRound: Schema.Int,
-});
-export type NewBotForm = typeof NewBotForm.Type;
-
-/** What a role editor field changes; the gear parts take the part's value. */
-export const RoleField = Schema.Literals([
-  "name",
-  "shortName",
-  "botName",
-  "systemPrompt",
-  "mode",
-  "workerSetup",
-  "hat",
-  "face",
-  "prop",
-  "back",
-]);
-export type RoleField = typeof RoleField.Type;
-
-/** A role as typed in the editor; it becomes a `RoleInput` once saved. */
-export const RoleDraft = Schema.Struct({
-  name: Schema.String,
-  shortName: Schema.String,
-  botName: Schema.String,
-  systemPrompt: Schema.String,
-  mode: PermissionMode,
-  workerSetup: SessionSetup,
-  gear: RoleGear,
-});
-export type RoleDraft = typeof RoleDraft.Type;
-
-export const RoleEditingNew = Schema.TaggedStruct("New", {});
-export const RoleEditingExisting = Schema.TaggedStruct("Existing", { roleId: RoleId });
-export const RoleEditing = Schema.Union([RoleEditingNew, RoleEditingExisting]);
-export type RoleEditing = typeof RoleEditing.Type;
-
-/** The roles dialog: every role, shared by all projects, and the one being edited. */
-export const RolesDialogClosed = Schema.TaggedStruct("Closed", {});
-export const RolesDialogOpen = Schema.TaggedStruct("Open", {
-  editing: RoleEditing,
-  draft: RoleDraft,
-});
-export const RolesDialogState = Schema.Union([RolesDialogClosed, RolesDialogOpen]);
-export type RolesDialogState = typeof RolesDialogState.Type;
-
-export const NewSessionField = Schema.Literals(["title", "model", "thinkingLevel", "mode"]);
-export type NewSessionField = typeof NewSessionField.Type;
-
-export const NewSessionForm = Schema.Struct({
-  projectId: ProjectId,
-  title: Schema.String,
-  target: HarnessTarget,
-  mode: PermissionMode,
-});
-export type NewSessionForm = typeof NewSessionForm.Type;
-
-/** What step 1 of the create dialog offers. */
-export const CreateKind = Schema.Literals(["bot", "one_off"]);
-export type CreateKind = typeof CreateKind.Type;
-
-export const CreateDialogClosed = Schema.TaggedStruct("Closed", {});
-export const CreateDialogChooseType = Schema.TaggedStruct("ChooseType", {
-  projectId: ProjectId,
-});
-export const CreateDialogBot = Schema.TaggedStruct("Bot", {
-  form: NewBotForm,
-});
-export const CreateDialogOneOff = Schema.TaggedStruct("OneOff", {
-  form: NewSessionForm,
-});
-export const CreateDialogState = Schema.Union([
-  CreateDialogClosed,
-  CreateDialogChooseType,
-  CreateDialogBot,
-  CreateDialogOneOff,
-]);
-export type CreateDialogState = typeof CreateDialogState.Type;
-
-export const NewWorkTaskField = Schema.Literals(["title", "description", "delegateToBotId"]);
-export type NewWorkTaskField = typeof NewWorkTaskField.Type;
-
-export const NewWorkTaskFormClosed = Schema.TaggedStruct("Closed", {});
-export const NewWorkTaskFormOpen = Schema.TaggedStruct("Open", {
-  projectId: ProjectId,
-  title: Schema.String,
-  description: Schema.String,
-  /** Empty = just create the task; otherwise start this bot on it right away. */
-  delegateToBotId: Schema.String,
-});
-export const NewWorkTaskFormState = Schema.Union([NewWorkTaskFormClosed, NewWorkTaskFormOpen]);
-export type NewWorkTaskFormState = typeof NewWorkTaskFormState.Type;
-
 /** What came of the last import, shown in the panel while it stays open. */
 export const JiraImportFailedNote = Schema.TaggedStruct("Failed", { message: Schema.String });
 export const JiraImportSkippedNote = Schema.TaggedStruct("Skipped", {
@@ -486,154 +199,7 @@ export const importedJiraKeys = (
       : [],
   );
 
-/** What a new bot or chat starts on: our usual Claude model while it's offered, else the first. */
-const defaultTarget = (catalog: HarnessCatalog): HarnessTarget => {
-  const { models } = catalog.claude;
-  const id = models.some((m) => m.id === DEFAULT_CLAUDE_MODEL) ? undefined : models[0]?.id;
-  return ClaudeTarget.make({
-    model: Predicate.isUndefined(id) ? DEFAULT_CLAUDE_MODEL : ClaudeModel.make(id),
-  });
-};
-
-const closedDrawer = (): DrawerState => DrawerClosed.make({});
 const closedJiraImport = (): JiraImportState => JiraImportClosed.make({});
-const closedCreateDialog = (): CreateDialogState => CreateDialogClosed.make({});
-const ownBotRole = (): NewBotRole =>
-  NewBotOwnRole.make({ mode: "default", workerSetup: "slim", systemPrompt: "" });
-/** A new bot starts in the first role, named as that role suggests. */
-const openNewBotForm = (
-  projectId: ProjectId,
-  botCount: number,
-  roles: ReadonlyArray<Role>,
-  catalog: HarnessCatalog,
-): NewBotForm => {
-  const defaultRole = roles[0];
-  return NewBotForm.make({
-    projectId,
-    name: defaultRole?.botName ?? "",
-    target: defaultTarget(catalog),
-    role: Predicate.isUndefined(defaultRole)
-      ? ownBotRole()
-      : NewBotSharedRole.make({ roleId: defaultRole.id }),
-    avatarSeed: null,
-    // Bots are never removed, so the count only grows and each form gets fresh faces.
-    avatarNonce: NonBlankString.make(`${projectId}.${botCount}`),
-    avatarRound: 0,
-  });
-};
-
-const draftOfRole = (role: Role): RoleDraft => ({
-  name: role.name,
-  shortName: role.shortName,
-  botName: role.botName,
-  systemPrompt: role.systemPrompt,
-  mode: role.mode,
-  workerSetup: role.workerSetup,
-  gear: role.gear,
-});
-
-const blankRoleDraft: RoleDraft = {
-  name: "",
-  shortName: "",
-  botName: "",
-  systemPrompt: "",
-  mode: "default",
-  workerSetup: "slim",
-  gear: { hat: "none", face: "none", prop: "none", back: "none" },
-};
-
-/** The roles dialog showing `roleId`, else the first role, else a new one. */
-const rolesDialogAt = (
-  roles: ReadonlyArray<Role>,
-  roleId: RoleId | null,
-): typeof RolesDialogOpen.Type => {
-  const role = roles.find((r) => r.id === roleId) ?? roles[0];
-  return Predicate.isUndefined(role)
-    ? RolesDialogOpen.make({ editing: RoleEditingNew.make({}), draft: blankRoleDraft })
-    : RolesDialogOpen.make({
-        editing: RoleEditingExisting.make({ roleId: role.id }),
-        draft: draftOfRole(role),
-      });
-};
-
-const decodeRoleInput = Schema.decodeUnknownOption(RoleInput);
-
-/** The draft as a role to save, once its text is filled in. */
-export const roleInputOf = (draft: RoleDraft): Option.Option<RoleInput> =>
-  decodeRoleInput({
-    ...draft,
-    name: draft.name.trim(),
-    shortName: draft.shortName.trim(),
-    botName: draft.botName.trim(),
-    systemPrompt: draft.systemPrompt.trim(),
-  });
-
-/**
- * The roles changed: whatever pointed at a role that's gone moves on. The roles
- * dialog goes to the first role; the new-bot form keeps what the lost role said,
- * as the bot's own settings, so it never quietly becomes another role.
- */
-const withRoles = (model: ControlPlaneModel, roles: ReadonlyArray<Role>) => {
-  const exists = (roleId: RoleId) => roles.some((r) => r.id === roleId);
-  const ownFrom = (roleId: RoleId): NewBotRole =>
-    Option.match(Option.fromUndefinedOr(model.roles.find((r) => r.id === roleId)), {
-      onNone: ownBotRole,
-      onSome: (lost) =>
-        NewBotOwnRole.make({
-          mode: lost.mode,
-          workerSetup: lost.workerSetup,
-          systemPrompt: lost.systemPrompt,
-        }),
-    });
-  const dialog = model.rolesDialog;
-  const create = model.createDialog;
-  return {
-    roles,
-    rolesDialog:
-      dialog._tag === "Open" && dialog.editing._tag === "Existing" && !exists(dialog.editing.roleId)
-        ? rolesDialogAt(roles, null)
-        : dialog,
-    createDialog:
-      create._tag === "Bot" &&
-      create.form.role._tag === "Shared" &&
-      !exists(create.form.role.roleId)
-        ? CreateDialogBot.make({
-            form: NewBotForm.make({ ...create.form, role: ownFrom(create.form.role.roleId) }),
-          })
-        : create,
-  };
-};
-const openNewSessionForm = (projectId: ProjectId, catalog: HarnessCatalog): NewSessionForm =>
-  NewSessionForm.make({
-    projectId,
-    title: "",
-    target: defaultTarget(catalog),
-    mode: "default",
-  });
-const closedNewWorkTaskForm = (): NewWorkTaskFormState => NewWorkTaskFormClosed.make({});
-const openNewWorkTaskForm = (projectId: ProjectId): NewWorkTaskFormState =>
-  NewWorkTaskFormOpen.make({
-    projectId,
-    title: "",
-    description: "",
-    delegateToBotId: "",
-  });
-
-/** Draft of the "Delegate to bot" bar on an open work task. */
-export const DelegateDraftField = Schema.Literals(["botId", "note", "session"]);
-export type DelegateDraftField = typeof DelegateDraftField.Type;
-export const DelegateDraft = Schema.Struct({
-  botId: Schema.String,
-  note: Schema.String,
-  session: SessionChoice,
-});
-export type DelegateDraft = typeof DelegateDraft.Type;
-const emptyDelegateDraft = (): DelegateDraft => ({
-  botId: "",
-  note: "",
-  session: "resume",
-});
-
 /** A run started from a work task, found through the task's `Dispatched` activity entry. */
 export interface RunOrigin {
   readonly workTask: WorkTask;
@@ -652,52 +218,14 @@ export const runOriginsOf = (workTasks: ReadonlyArray<WorkTask>): ReadonlyMap<Ta
     ),
   );
 
-export const actorLabel = (actor: WorkTaskActor, bots: ReadonlyArray<BotConfig>): string =>
-  Match.type<WorkTaskActor>().pipe(
-    Match.tagsExhaustive({
-      User: () => "you",
-      Bot: (a) => bots.find((b) => b.id === a.botId)?.name ?? a.botId,
-      System: () => "orchestrator",
-    }),
-  )(actor);
-
 /** Keeps the newest copy: RPC replies can arrive after a newer SSE update. */
-const upsertWorkTask = (items: ReadonlyArray<WorkTask>, item: WorkTask): Array<WorkTask> => {
-  const existing = items.find((x) => x.id === item.id);
-  return Predicate.isNotUndefined(existing) && existing.updatedAt > item.updatedAt
-    ? [...items]
+const upsertNewest = <T extends { readonly id: string; readonly updatedAt: number }>(
+  items: ReadonlyArray<T>,
+  item: T,
+): ReadonlyArray<T> =>
+  items.some((x) => x.id === item.id && x.updatedAt > item.updatedAt)
+    ? items
     : upsertById(items, item);
-};
-
-/** Keeps the newest copy: RPC replies can arrive after a newer SSE update. */
-const upsertChatSession = (
-  items: ReadonlyArray<ChatSession>,
-  item: ChatSession,
-): Array<ChatSession> => {
-  const existing = items.find((x) => x.id === item.id);
-  return Predicate.isNotUndefined(existing) && existing.updatedAt > item.updatedAt
-    ? [...items]
-    : upsertById(items, item);
-};
-
-/** Upserts a chat session and falls back to the project's first bot if the active one was archived. */
-const applyChatSessionUpdate = (model: ControlPlaneModel, session: ChatSession) => {
-  const chatSessions = upsertChatSession(model.chatSessions, session);
-  if (
-    session.archived &&
-    model.selection._tag === "ChatSession" &&
-    model.selection.chatSessionId === session.id
-  ) {
-    const fallbackBot = model.bots.find((b) => b.projectId === model.selectedProjectId);
-    return {
-      chatSessions,
-      selection: Predicate.isNotUndefined(fallbackBot)
-        ? SelectionBot.make({ botId: fallbackBot.id })
-        : SelectionNone.make({}),
-    };
-  }
-  return { chatSessions };
-};
 
 export const slugifyId = (raw: string): string =>
   raw
@@ -706,22 +234,16 @@ export const slugifyId = (raw: string): string =>
     .replace(/[^a-z0-9-_]+/g, "-")
     .replace(/^-+|-+$/g, "");
 
-/** The id a new bot gets from its name; empty while the name has no usable characters. */
-export const newBotId = (projectId: ProjectId, name: string): string => {
-  const slug = slugifyId(name);
-  return slug.length > 0 ? `${projectId}-${slug}` : "";
-};
-
 /**
  * Bot ids taken: by bots now, and by any bot a task's history names. A renamed
  * bot keeps its id, and a deleted one's stays in that history, so a new bot
  * with the same name gets a numbered id instead.
  */
-const botIdsInUse = (model: {
+export const botIdsInUse = (model: {
   readonly bots: ReadonlyArray<BotConfig>;
   readonly workTasks: ReadonlyArray<WorkTask>;
-}): ReadonlySet<string> =>
-  new Set([
+}): ReadonlyArray<string> => [
+  ...new Set([
     ...model.bots.map((b) => b.id),
     ...model.workTasks.flatMap((w) =>
       [
@@ -732,86 +254,39 @@ const botIdsInUse = (model: {
         ]),
       ].filter(Predicate.isNotUndefined),
     ),
-  ]);
-
-const unusedBotId = (base: string, taken: ReadonlySet<string>): string => {
-  if (base.length === 0 || !taken.has(base)) return base;
-  let n = 2;
-  while (taken.has(`${base}-${n}`)) n++;
-  return `${base}-${n}`;
-};
-
-/**
- * Candidate faces in a picker batch, from the form's nonce and a round counter so
- * `update` stays pure. Ids never contain ".", so a picked face can't equal another
- * bot's automatic (id-seeded) one.
- */
-export const avatarCandidates = (form: NewBotForm): ReadonlyArray<NonBlankString> =>
-  Array.from({ length: 5 }, (_, i) =>
-    NonBlankString.make(`face.${form.avatarNonce}.${form.avatarRound}.${i}`),
-  );
-
-/** The face the new bot will get: the picked one, else the automatic one from its id. */
-export const newBotAvatarSeed = (form: NewBotForm): string =>
-  form.avatarSeed ?? (newBotId(form.projectId, form.name) || `${form.projectId}-new-bot`);
+  ]),
+];
 
 export const ControlPlaneMessage = UiSchema.TaggedEnum({
-  SelectedTab: { tab: SidebarTab },
+  /** Asked to go somewhere; `ChangedRoute` follows, as it does for back and forward. */
+  Went: { route: AppRoute },
+  ChangedRoute: { route: AppRoute },
   ToggledSidebarGroup: { group: SidebarGroup },
-  SelectedBot: { botId: BotId },
-  SelectedChatSession: { chatSessionId: ChatSessionId },
-  OpenedTask: { taskId: TaskId },
-  OpenedWorkTask: { workTaskId: WorkTaskId },
-  ClosedDrawer: {},
-  SelectedProject: { projectId: ProjectId },
-  ToggledNewProjectForm: {},
   SubmittedNewProject: { project: ProjectConfig },
   ProjectRegistered: { project: ProjectConfig },
   OpenedCreateDialog: { projectId: ProjectId },
-  PickedCreateKind: { kind: CreateKind },
-  ReturnedToCreateType: {},
   ClosedCreateDialog: {},
-  PickedBotRole: { roleId: Schema.NullOr(RoleId) },
   OpenedRoles: {},
   ClosedRoles: {},
-  PickedRoleToEdit: { roleId: RoleId },
-  StartedNewRole: {},
-  ChangedRoleField: { field: RoleField, value: Schema.String },
-  SubmittedRole: {},
-  RoleCreated: { role: Role },
-  RoleUpdated: { role: Role },
-  RequestedRoleRemoval: { roleId: RoleId },
+  RoleSaved: { role: Role },
   RoleDeleted: { roleId: RoleId },
-  ChangedNewBotField: { field: NewBotField, value: Schema.String },
-  PickedAvatar: { seed: Schema.NullOr(NonBlankString) },
-  ShuffledAvatars: {},
-  SubmittedNewBot: {},
   BotRegistered: { bot: BotConfig },
-  ChangedNewSessionField: { field: NewSessionField, value: Schema.String },
-  SubmittedNewSession: {},
   ChatSessionCreated: { session: ChatSession },
   RequestedForkSession: { chatSessionId: ChatSessionId },
   ChatSessionForked: { session: ChatSession, copiedTasks: Schema.Array(TaskRecord) },
   RequestedArchiveSession: { chatSessionId: ChatSessionId },
   ChatSessionArchived: { session: ChatSession },
   RequestedResetBotSession: { botId: BotId },
-  StartedEditing: { item: EditedItem },
-  ChangedEditName: { value: Schema.String },
-  ChangedEditNotes: { value: Schema.String },
-  PickedEditModel: { value: Schema.String },
-  PickedEditThinking: { value: Schema.String },
-  CancelledEdit: {},
+  /** Started, changed or dropped an edit or a delete question. */
+  ChangedItemEdit: { edit: ItemEdit },
   SubmittedEdit: {},
   BotUpdated: { bot: BotConfig },
   ChatSessionEdited: { session: ChatSession },
-  RequestedDelete: { item: EditedItem },
   ConfirmedDelete: {},
   BotRemoved: { botId: BotId },
   ChatSessionDeleted: { chatSessionId: ChatSessionId },
-  OpenedNewWorkTaskForm: { projectId: ProjectId },
-  ClosedNewWorkTaskForm: {},
-  ChangedNewWorkTaskField: { field: NewWorkTaskField, value: Schema.String },
-  SubmittedNewWorkTask: {},
+  ToggledNewWorkTaskForm: { projectId: ProjectId },
+  SubmittedNewWorkTask: { input: CreateWorkTaskInput, delegateTo: Schema.NullOr(BotId) },
   WorkTaskCreated: { workTask: WorkTask, delegateTo: Schema.NullOr(BotId) },
   OpenedJiraImport: { projectId: ProjectId },
   /** An outside press is ignored while something is picked, so a stray click loses nothing. */
@@ -822,13 +297,7 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   SubmittedJiraImport: {},
   JiraIssuesImported: { projectId: ProjectId, result: JiraImportResult },
   JiraImportFailed: { projectId: ProjectId, message: Schema.String },
-  ChangedDelegateDraft: { field: DelegateDraftField, value: Schema.String },
-  SubmittedDelegate: { workTaskId: WorkTaskId },
-  WorkTaskDispatched: { workTask: WorkTask, taskId: TaskId },
-  RequestedWorkTaskStatus: { workTaskId: WorkTaskId, status: WorkTaskStatus },
   WorkTaskSaved: { workTask: WorkTask },
-  ChangedSendBackComment: { value: Schema.String },
-  SubmittedSendBack: { workTaskId: WorkTaskId },
   ToggledRunTrace: { taskId: TaskId },
   LoadedTaskTrace: { taskId: TaskId, traces: Schema.Array(ToolCallTrace) },
   TaskTraceLoadFailed: { taskId: TaskId, message: Schema.String },
@@ -836,30 +305,14 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedPrompt: { prompt: Schema.String },
   RequestedRefreshModels: {},
   LoadedHarnessModels: { catalog: HarnessCatalog },
-  SelectedUsageView: {},
   RequestedRefreshUsage: {},
   LoadedHarnessUsage: { usage: HarnessUsageSnapshot },
   HarnessUsageLoadFailed: { message: Schema.String },
   SubmittedPrompt: {},
   RequestedCancel: { taskId: TaskId },
   RequestedApproval: { approvalId: ApprovalId, response: UserResponse },
-  ChangedApprovalDenyReason: { approvalId: ApprovalId, reason: Schema.String },
-  SubmittedApprovalDeny: { approvalId: ApprovalId },
-  ToggledQuestionOption: {
-    approvalId: ApprovalId,
-    questionId: NonBlankString,
-    label: NonBlankString,
-    multiSelect: Schema.Boolean,
-  },
-  ChangedQuestionFreeText: {
-    approvalId: ApprovalId,
-    questionId: NonBlankString,
-    text: Schema.String,
-    clearSelection: Schema.Boolean,
-  },
-  SubmittedQuestionAnswers: { approvalId: ApprovalId },
-  ChangedPlanFeedback: { approvalId: ApprovalId, feedback: Schema.String },
-  SubmittedPlanKeepPlanning: { approvalId: ApprovalId },
+  /** Typed into a request's card; it's kept while you look elsewhere. */
+  DraftedRequest: { approvalId: ApprovalId, draft: RequestDraft },
   LoadedSnapshot: {
     projects: Schema.Array(ProjectConfig),
     roles: Schema.Array(Role),
@@ -869,12 +322,16 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
     tasks: Schema.Array(TaskRecord),
   },
   ReceivedEvent: { event: OrchestratorEvent },
-  SelectedRoutinesView: {},
-  SelectedRoutine: { routineId: RoutineId },
   CommandSucceeded: {},
   CommandFailed: { message: Schema.String },
 });
 export type ControlPlaneMessage = typeof ControlPlaneMessage.Type;
+
+/** A page's own error goes to the banner they share; null clears it. */
+export const reported = ({ error }: { readonly error: string | null }) =>
+  Predicate.isNull(error)
+    ? ControlPlaneMessage.CommandSucceeded()
+    : ControlPlaneMessage.CommandFailed({ message: error });
 
 /** Runs a call and turns its outcome into a message; failures go to the error banner unless placed elsewhere. */
 const reply = <A>(
@@ -924,68 +381,6 @@ export class RegisterProject extends Command.Service<RegisterProject>()(
     viaServer((client, { project }) =>
       reply(client.RegisterProject(project), () =>
         ControlPlaneMessage.ProjectRegistered({ project }),
-      ),
-    ),
-  );
-}
-
-export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui/RegisterBot", {
-  args: { bot: BotConfig },
-  success: ControlPlaneMessage,
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { bot }) =>
-      reply(client.RegisterBot(bot), () => ControlPlaneMessage.BotRegistered({ bot })),
-    ),
-  );
-}
-
-export class CreateRole extends Command.Service<CreateRole>()("clankerscode/ui/CreateRole", {
-  args: { input: RoleInput },
-  success: ControlPlaneMessage,
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { input }) =>
-      reply(client.CreateRole({ role: input }), (role) =>
-        ControlPlaneMessage.RoleCreated({ role }),
-      ),
-    ),
-  );
-}
-
-export class UpdateRole extends Command.Service<UpdateRole>()("clankerscode/ui/UpdateRole", {
-  args: { role: Role },
-  success: ControlPlaneMessage,
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { role }) =>
-      reply(client.UpdateRole({ role }), () => ControlPlaneMessage.RoleUpdated({ role })),
-    ),
-  );
-}
-
-export class RemoveRole extends Command.Service<RemoveRole>()("clankerscode/ui/RemoveRole", {
-  args: { roleId: RoleId },
-  success: ControlPlaneMessage,
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { roleId }) =>
-      reply(client.RemoveRole({ roleId }), () => ControlPlaneMessage.RoleDeleted({ roleId })),
-    ),
-  );
-}
-
-export class CreateChatSession extends Command.Service<CreateChatSession>()(
-  "clankerscode/ui/CreateChatSession",
-  {
-    args: { input: CreateChatSessionInput },
-    success: ControlPlaneMessage,
-  },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { input }) =>
-      reply(client.CreateChatSession(input), (session) =>
-        ControlPlaneMessage.ChatSessionCreated({ session }),
       ),
     ),
   );
@@ -1147,34 +542,14 @@ export class CreateWorkTask extends Command.Service<CreateWorkTask>()(
   );
 }
 
+/** Starts a bot on a work task. */
 export class DispatchWorkTask extends Command.Service<DispatchWorkTask>()(
   "clankerscode/ui/DispatchWorkTask",
-  {
-    args: { input: DispatchWorkTaskInput },
-    success: ControlPlaneMessage,
-  },
+  { args: { input: DispatchWorkTaskInput }, success: WorkTask, error: Schema.String },
 ) {
   static readonly layer = this.toLayer(
-    viaServer((client, { input }) =>
-      reply(client.DispatchWorkTask(input), ({ workTask, taskId }) =>
-        ControlPlaneMessage.WorkTaskDispatched({ workTask, taskId }),
-      ),
-    ),
-  );
-}
-
-export class UpdateWorkTask extends Command.Service<UpdateWorkTask>()(
-  "clankerscode/ui/UpdateWorkTask",
-  {
-    args: { input: UpdateWorkTaskInput },
-    success: ControlPlaneMessage,
-  },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { input }) =>
-      reply(client.UpdateWorkTask(input), (workTask) =>
-        ControlPlaneMessage.WorkTaskSaved({ workTask }),
-      ),
+    callServer((client, { input }) =>
+      Effect.map(toCompletion(client.DispatchWorkTask(input)), ({ workTask }) => workTask),
     ),
   );
 }
@@ -1262,11 +637,6 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadHarnessUsage.layer,
   ImportJiraIssues.layer,
   RegisterProject.layer,
-  RegisterBot.layer,
-  CreateRole.layer,
-  UpdateRole.layer,
-  RemoveRole.layer,
-  CreateChatSession.layer,
   ForkChatSession.layer,
   SendToChatSession.layer,
   ArchiveChatSession.layer,
@@ -1276,7 +646,6 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   UpdateChatSession.layer,
   DeleteChatSession.layer,
   CreateWorkTask.layer,
-  UpdateWorkTask.layer,
   DispatchWorkTask.layer,
   LoadTaskTrace.layer,
   DelegateTask.layer,
@@ -1285,21 +654,20 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
 );
 
 export const ControlPlaneModel = Schema.Struct({
-  workspaceArea: WorkspaceArea,
-  sidebarTab: SidebarTab,
+  route: AppRoute,
+  /** The project last on screen and what it showed, to come back to from other pages. */
+  place: Schema.NullOr(ProjectRoute),
+  /** The routine picked last. */
+  routineId: Schema.NullOr(RoutineId),
   collapsedSidebarGroups: Schema.Array(SidebarGroup),
   /** Renaming, re-modelling or deleting the bot or chat on screen. */
   itemEdit: ItemEdit,
-  /** Everything on screen is scoped to this project. */
-  selectedProjectId: Schema.NullOr(ProjectId),
   projects: Schema.Array(ProjectConfig),
   /** Shared by every project. */
   roles: Schema.Array(Role),
   bots: Schema.Array(BotConfig),
   chatSessions: Schema.Array(ChatSession),
   workTasks: Schema.Array(WorkTask),
-  selection: ActiveSelection,
-  drawer: DrawerState,
   tasks: Schema.Array(TaskRecord),
   deltas: Schema.Record(TaskId, Schema.String),
   toolTraces: Schema.Record(TaskId, RunTraceState),
@@ -1311,17 +679,14 @@ export const ControlPlaneModel = Schema.Struct({
   prompt: Schema.String,
   harnessCatalog: HarnessCatalog,
   harnessUsage: Schema.NullOr(HarnessUsageSnapshot),
-  /** The new-project form is open in place of the project's sidebar. */
-  addingProject: Schema.Boolean,
-  createDialog: CreateDialogState,
-  rolesDialog: RolesDialogState,
-  newWorkTaskForm: NewWorkTaskFormState,
+  /** The project a bot or chat is being added to. */
+  creatingIn: Schema.NullOr(ProjectId),
+  /** The project whose new-task form is open. */
+  addingTaskIn: Schema.NullOr(ProjectId),
+  rolesOpen: Schema.Boolean,
   jiraImport: JiraImportState,
   /** The last filter searched, so reopening picks up where you were; null until first use. */
   jiraFilter: Schema.NullOr(JiraFilter),
-  delegateDraft: DelegateDraft,
-  sendBackComment: Schema.String,
-  selectedRoutineId: Schema.NullOr(RoutineId),
   error: Schema.NullOr(Schema.String),
 });
 export type ControlPlaneModel = typeof ControlPlaneModel.Type;
@@ -1329,49 +694,153 @@ export type ControlPlaneModel = typeof ControlPlaneModel.Type;
 const upsertById = <T extends { readonly id: string }>(
   items: ReadonlyArray<T>,
   item: T,
-): Array<T> => {
+): ReadonlyArray<T> => {
   const idx = items.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...items, item];
   return items.map((x, i) => (i === idx ? item : x));
 };
 
-/**
- * Switching project: keep the selected bot or one-off chat if it lives there,
- * else take the project's first bot, and drop anything that belonged to the old project.
- */
-const switchProject = (model: ControlPlaneModel, projectId: ProjectId) => {
-  const firstBot = model.bots.find((b) => b.projectId === projectId);
-  const fallback: ActiveSelection = Predicate.isNotUndefined(firstBot)
-    ? SelectionBot.make({ botId: firstBot.id })
-    : SelectionNone.make({});
-  const nextSelection: ActiveSelection = Match.type<ActiveSelection>().pipe(
-    Match.tagsExhaustive({
-      None: () => fallback,
-      Bot: ({ botId }) => {
-        const bot = model.bots.find((b) => b.id === botId);
-        return Predicate.isNotUndefined(bot) && bot.projectId === projectId
-          ? model.selection
-          : fallback;
-      },
-      ChatSession: ({ chatSessionId }) => {
-        const session = model.chatSessions.find(
-          (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
-        );
-        return Predicate.isNotUndefined(session) && session.projectId === projectId
-          ? model.selection
-          : fallback;
-      },
-    }),
-  )(model.selection);
+type OneOffs = ReadonlyArray<ChatSession>;
+
+export interface Shown {
+  readonly project: ProjectConfig | undefined;
+  /** The project's own. */
+  readonly bots: ReadonlyArray<BotConfig>;
+  readonly chats: OneOffs;
+  readonly workTasks: ReadonlyArray<WorkTask>;
+  readonly tab: SidebarTab;
+  /** The conversation: at most one of these. */
+  readonly bot: BotConfig | undefined;
+  readonly chat: ChatSession | undefined;
+  readonly workTask: WorkTask | undefined;
+}
+
+/** What the project area shows: the first project and its first bot until something is picked. */
+export const shownIn = (model: ControlPlaneModel): Shown => {
+  const { place } = model;
+  const picked = model.projects.find((p) => p.id === place?.params.projectId);
+  const project = picked ?? model.projects[0];
+  const bots = model.bots.filter((b) => b.projectId === project?.id);
+  const oneOffs = model.chatSessions.filter(
+    (s) => s.projectId === project?.id && s.owner._tag === "OneOff",
+  );
+  const chats = oneOffs.filter((s) => !s.archived);
+  const workTasks = model.workTasks.filter((w) => w.projectId === project?.id);
+  const search = picked && place?.search;
+  const chat = chats.find((s) => s.id === search?.chat);
+  // Closing a chat falls back to the first bot; one that was deleted leaves nothing selected.
+  const isOpen = search?.chat && !oneOffs.some((s) => s.id === search.chat && s.archived);
+  const bot = isOpen ? undefined : search?.bot ? bots.find((b) => b.id === search.bot) : bots[0];
   return {
-    selectedProjectId: projectId,
-    selection: nextSelection,
-    drawer: model.selectedProjectId === projectId ? model.drawer : closedDrawer(),
-    createDialog: closedCreateDialog(),
-    newWorkTaskForm: closedNewWorkTaskForm(),
-    jiraImport: closedJiraImport(),
-    delegateDraft: emptyDelegateDraft(),
-    sendBackComment: "",
+    project,
+    bots,
+    chats,
+    workTasks,
+    tab: place?.search.tab ?? "sessions",
+    bot,
+    chat,
+    workTask: workTasks.find((w) => w.id === search?.task),
+  };
+};
+
+/** A project as last seen, with `change`; another project starts afresh on the same tab. */
+const routeTo = (
+  { place }: ControlPlaneModel,
+  projectId: ProjectId,
+  change: Partial<ProjectRoute["search"]> = {},
+): ProjectRoute => {
+  const search =
+    place?.params.projectId === projectId ? place.search : { tab: place?.search.tab ?? "sessions" };
+  return AppRoute.Project({ params: { projectId }, search: { ...search, ...change } });
+};
+
+export const goTo = (...to: Parameters<typeof routeTo>): ControlPlaneMessage =>
+  ControlPlaneMessage.Went({ route: routeTo(...to) });
+
+/** `place` without a bot or chat that's gone, so it opens on the first bot. */
+const withoutGone = (
+  { params, search }: ProjectRoute,
+  { bots, chatSessions }: Pick<ControlPlaneModel, "bots" | "chatSessions">,
+): ProjectRoute =>
+  AppRoute.Project({
+    params,
+    search: {
+      ...search,
+      bot: bots.find((b) => b.id === search.bot)?.id,
+      chat: chatSessions.find((s) => s.id === search.chat)?.id,
+    },
+  });
+
+/** A project as you left it. */
+export const goToProject = (model: ControlPlaneModel, projectId: ProjectId): ControlPlaneMessage =>
+  ControlPlaneMessage.Went({ route: withoutGone(routeTo(model, projectId), model) });
+
+/** Where a run's conversation is. */
+export const goToRun = (model: ControlPlaneModel, taskId: TaskId): ControlPlaneMessage => {
+  const owner = model.tasks.find((t) => t.id === taskId)?.owner;
+  const bot = model.bots.find((b) => owner?._tag === "Bot" && b.id === owner.botId);
+  const chat = model.chatSessions.find(
+    (s) => owner?._tag === "OneOff" && s.id === owner.chatSessionId && !s.archived,
+  );
+  const projectId = bot?.projectId ?? chat?.projectId ?? shownIn(model).project?.id;
+  const change = { tab: "sessions", task: undefined } as const;
+  if (Predicate.isUndefined(projectId)) return ControlPlaneMessage.Went({ route: AppRoute.Home() });
+  return bot || chat
+    ? goTo(model, projectId, { ...change, bot: bot?.id, chat: chat?.id })
+    : goTo(model, projectId, change);
+};
+
+/** Opens something just made. From Usage or Routines you stay there, and find it when you're back. */
+const reveal = ({ route }: ControlPlaneModel, to: ProjectRoute) =>
+  Router.push(AppRoute, route._tag === "Usage" || route._tag === "Routines" ? route : to).pipe(
+    Command.asNoop,
+  );
+
+/** The item in the header, which an edit in progress belongs to. */
+const shownItem = (model: ControlPlaneModel): EditedItem | undefined => {
+  const { bot, chat } = shownIn(model);
+  return chat
+    ? EditedChatSession.make({ chatSessionId: chat.id })
+    : bot && EditedBot.make({ botId: bot.id });
+};
+
+/** What arriving at `route` changes. */
+const arrivalAt = (model: ControlPlaneModel, route: AppRoute) => {
+  const { creatingIn, addingTaskIn, jiraImport, itemEdit } = model;
+  if (route._tag === "Usage" || route._tag === "NewProject") return { route, error: null };
+  if (route._tag === "Routines") {
+    return { route, routineId: route.search.routine ?? model.routineId, error: null };
+  }
+  // What was open belongs to its project, and an edit to its bot or chat.
+  const next = { ...model, place: route._tag === "Project" ? route : null };
+  const projectId = shownIn(next).project?.id;
+  const isSameProject = projectId === shownIn(model).project?.id;
+  const item = shownItem(next);
+  return {
+    route,
+    place: next.place,
+    itemEdit: isSameProject && item ? itemEditFor(itemEdit, item) : itemEdit,
+    creatingIn: creatingIn === projectId ? creatingIn : null,
+    addingTaskIn: addingTaskIn === projectId ? addingTaskIn : null,
+    jiraImport:
+      jiraImport._tag === "Open" && jiraImport.projectId !== projectId
+        ? closedJiraImport()
+        : jiraImport,
+    error: null,
+  };
+};
+
+/** `model` without some runs: their traces, text and requests go too. */
+const withTasks = (model: ControlPlaneModel, tasks: ReadonlyArray<TaskRecord>) => {
+  const kept = new Set<string>(tasks.map((t) => t.id));
+  const keep = <V>(record: Readonly<Record<TaskId, V>>) =>
+    Record.filter(record, (_, id) => kept.has(id));
+  return {
+    tasks,
+    deltas: keep(model.deltas),
+    toolTraces: keep(model.toolTraces),
+    subagents: keep(model.subagents),
+    expandedToolCalls: model.expandedToolCalls.filter((key) => kept.has(key.split(":")[0] ?? "")),
   };
 };
 
@@ -1508,38 +977,13 @@ const interruptRunningEntries = (state: RunTraceState): RunTraceState => {
   };
 };
 
+/** Drafts of requests still waiting for an answer. */
 const pruneRequestDrafts = (
-  drafts: Readonly<Record<ApprovalId, RequestDraft>>,
+  drafts: ControlPlaneModel["requestDrafts"],
   tasks: ReadonlyArray<TaskRecord>,
-): Record<ApprovalId, RequestDraft> => {
-  const keys = Object.keys(drafts);
-  if (keys.length === 0) return { ...drafts };
-  const activeIds = new Set<string>(
-    tasks.flatMap((t) =>
-      t.state._tag === "WaitingApproval" ? t.state.approvals.map((a) => a.id) : [],
-    ),
-  );
-  const next: Record<ApprovalId, RequestDraft> = {};
-  for (const [id, draft] of Object.entries(drafts)) {
-    if (activeIds.has(id)) {
-      next[ApprovalId.make(id)] = draft;
-    }
-  }
-  return next;
-};
-
-const keepByTaskIds = <V>(
-  record: Readonly<Record<TaskId, V>>,
-  kept: ReadonlyArray<TaskRecord>,
-): Record<TaskId, V> => {
-  const next: Record<TaskId, V> = {};
-  for (const task of kept) {
-    const value = record[task.id];
-    if (Predicate.isNotUndefined(value)) {
-      next[task.id] = value;
-    }
-  }
-  return next;
+) => {
+  const waiting = new Set<string>(statusOf(tasks).pending.map((request) => request.id));
+  return Record.filter(drafts, (_, id) => waiting.has(id));
 };
 
 const eventSub = Subscription.make(
@@ -1570,41 +1014,19 @@ const usageRefreshSub = Subscription.make(
   ),
 );
 
-const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
-const decodeSessionChoice = Schema.decodeUnknownOption(SessionChoice);
-const decodeSessionSetup = Schema.decodeUnknownOption(SessionSetup);
-const decodeBotConfig = Schema.decodeUnknownOption(BotConfig);
-const decodeRoleGear = Schema.decodeUnknownOption(RoleGear);
-const decodeCreateChatSessionInput = Schema.decodeUnknownOption(CreateChatSessionInput);
-const decodeCreateWorkTaskInput = Schema.decodeUnknownOption(CreateWorkTaskInput);
-const decodeDispatchWorkTaskInput = Schema.decodeUnknownOption(DispatchWorkTaskInput);
-const decodeBotId = Schema.decodeUnknownOption(BotId);
-
 /** Whether the conversation this chat was forked from is still on screen, and not being edited. */
-const isStillOnForkSource = (model: ControlPlaneModel, fork: ChatSession): boolean => {
-  const { selection } = model;
-  const origin = fork.forkedFrom;
-  if (
-    Predicate.isUndefined(origin) ||
-    model.workspaceArea !== "projects" ||
-    model.sidebarTab !== "sessions"
-  ) {
-    return false;
-  }
-  // An edit of something else isn't on screen, so it doesn't count.
-  const isEditing = (item: EditedItem) => itemEditFor(model.itemEdit, item)._tag !== "Closed";
-  return Match.value(origin).pipe(
+const isStillOnForkSource = (model: ControlPlaneModel, { forkedFrom }: ChatSession): boolean => {
+  const { tab } = shownIn(model);
+  const item = shownItem(model);
+  const isArea = model.route._tag === "Project" || model.route._tag === "Home";
+  if (!forkedFrom || !item || !isArea || tab !== "sessions") return false;
+  const source = Match.value(forkedFrom).pipe(
     Match.tagsExhaustive({
-      Bot: ({ sourceBotId: botId }) =>
-        selection._tag === "Bot" &&
-        selection.botId === botId &&
-        !isEditing(EditedBot.make({ botId })),
-      OneOff: ({ sourceSessionId: chatSessionId }) =>
-        selection._tag === "ChatSession" &&
-        selection.chatSessionId === chatSessionId &&
-        !isEditing(EditedChatSession.make({ chatSessionId })),
+      Bot: ({ sourceBotId }) => EditedBot.make({ botId: sourceBotId }),
+      OneOff: ({ sourceSessionId }) => EditedChatSession.make({ chatSessionId: sourceSessionId }),
     }),
   );
+  return sameItem(source, item) && itemEditFor(model.itemEdit, item)._tag === "Closed";
 };
 
 /**
@@ -1613,23 +1035,23 @@ const isStillOnForkSource = (model: ControlPlaneModel, fork: ChatSession): boole
  */
 export const ControlPlaneLogic = Component.define({
   name: "ControlPlane",
+  props: Schema.Struct({ route: AppRoute }),
   model: ControlPlaneModel,
   message: ControlPlaneMessage,
 }).logic({
-  init: ($) =>
-    $.set({
-      workspaceArea: "projects",
-      sidebarTab: "sessions",
+  init: ($) => {
+    const { route } = $.props;
+    const start = $.set({
+      route,
+      place: route._tag === "Project" ? route : null,
+      routineId: (route._tag === "Routines" && route.search.routine) || null,
       collapsedSidebarGroups: [],
       itemEdit: ItemEditClosed.make({}),
-      selectedProjectId: null,
       projects: [],
       roles: [],
       bots: [],
       chatSessions: [],
       workTasks: [],
-      selection: SelectionNone.make({}),
-      drawer: closedDrawer(),
       tasks: [],
       deltas: {},
       toolTraces: {},
@@ -1639,24 +1061,42 @@ export const ControlPlaneLogic = Component.define({
       prompt: "",
       harnessCatalog: fallbackCatalog(),
       harnessUsage: null,
-      addingProject: false,
-      createDialog: closedCreateDialog(),
-      rolesDialog: RolesDialogClosed.make({}),
-      newWorkTaskForm: closedNewWorkTaskForm(),
+      creatingIn: null,
+      addingTaskIn: null,
+      rolesOpen: false,
       jiraImport: closedJiraImport(),
       jiraFilter: null,
-      delegateDraft: emptyDelegateDraft(),
-      sendBackComment: "",
-      selectedRoutineId: null,
       error: null,
-    }).run(LoadSnapshot.make({})),
+    }).run(LoadSnapshot.make({}));
+    return route._tag === "Usage" ? start.run(LoadHarnessUsage.make({ refresh: true })) : start;
+  },
   subscriptions: ({ model }) => [
     eventSub,
     harnessModelsSub,
-    ...(model.workspaceArea === "usage" ? [usageRefreshSub] : []),
+    model.route._tag === "Usage" && usageRefreshSub,
+    Router.subscription(AppRoute, model.route, (route) =>
+      ControlPlaneMessage.ChangedRoute({ route }),
+    ),
   ],
   update: {
-    SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
+    Went: ($, { route }) => {
+      const { route: from } = $.model;
+      // Already there, so the router has nothing to report.
+      if (AppRoute.print(route) === AppRoute.print(from)) {
+        const here = $.evolve(arrivalAt($.model, route));
+        return route._tag === "Usage" ? here.run(LoadHarnessUsage.make({ refresh: true })) : here;
+      }
+      // The first routine picks itself once listed; that's no step to go back through.
+      const isAutomatic =
+        route._tag === "Routines" && from._tag === "Routines" && !from.search.routine;
+      return isAutomatic
+        ? $.run(Router.replace(AppRoute, route).pipe(Command.asNoop))
+        : $.run(Router.push(AppRoute, route).pipe(Command.asNoop));
+    },
+    ChangedRoute: ($, { route }) => {
+      const next = $.evolve(arrivalAt($.model, route));
+      return route._tag === "Usage" ? next.run(LoadHarnessUsage.make({ refresh: true })) : next;
+    },
     ToggledSidebarGroup: ($, { group }) => {
       const collapsed = $.model.collapsedSidebarGroups;
       return $.evolve({
@@ -1665,545 +1105,70 @@ export const ControlPlaneLogic = Component.define({
           : [...collapsed, group],
       });
     },
-    SelectedProject: ($, { projectId }) =>
-      $.evolve({
-        ...switchProject($.model, projectId),
-        workspaceArea: "projects",
-        addingProject: false,
-      }),
-    SelectedBot: ($, { botId }) => {
-      const bot = $.model.bots.find((b) => b.id === botId);
-      if (Predicate.isUndefined(bot)) return $.model;
-      return $.evolve({
-        ...switchProject($.model, bot.projectId),
-        selection: SelectionBot.make({ botId }),
-        itemEdit: itemEditFor($.model.itemEdit, EditedBot.make({ botId })),
-        error: null,
-      });
-    },
-    SelectedChatSession: ($, { chatSessionId }) => {
-      const session = $.model.chatSessions.find(
-        (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
-      );
-      if (Predicate.isUndefined(session)) return $.model;
-      return $.evolve({
-        ...switchProject($.model, session.projectId),
-        selection: SelectionChatSession.make({ chatSessionId }),
-        sidebarTab: "sessions",
-        itemEdit: itemEditFor($.model.itemEdit, EditedChatSession.make({ chatSessionId })),
-        error: null,
-      });
-    },
-    OpenedTask: ($, { taskId }) => {
-      const task = $.model.tasks.find((t) => t.id === taskId);
-      const fallback = () =>
-        $.evolve({
-          workspaceArea: "projects",
-          sidebarTab: "sessions",
-          drawer: closedDrawer(),
-          error: null,
-        });
-      if (Predicate.isUndefined(task)) return fallback();
-      return Match.value(task.owner).pipe(
-        Match.tagsExhaustive({
-          Bot: ({ botId }) => {
-            const bot = $.model.bots.find((b) => b.id === botId);
-            return Predicate.isNotUndefined(bot)
-              ? $.evolve({
-                  ...switchProject($.model, bot.projectId),
-                  workspaceArea: "projects",
-                  sidebarTab: "sessions",
-                  drawer: closedDrawer(),
-                  selection: SelectionBot.make({ botId: bot.id }),
-                  error: null,
-                })
-              : fallback();
-          },
-          OneOff: ({ chatSessionId }) => {
-            const oneOff = $.model.chatSessions.find(
-              (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
-            );
-            return Predicate.isNotUndefined(oneOff)
-              ? $.evolve({
-                  ...switchProject($.model, oneOff.projectId),
-                  workspaceArea: "projects",
-                  sidebarTab: "sessions",
-                  drawer: closedDrawer(),
-                  selection: SelectionChatSession.make({ chatSessionId: oneOff.id }),
-                  error: null,
-                })
-              : fallback();
-          },
-        }),
-      );
-    },
-    OpenedWorkTask: ($, { workTaskId }) => {
-      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
-      if (Predicate.isUndefined(workTask)) return $.model;
-      return $.evolve({
-        ...switchProject($.model, workTask.projectId),
-        sidebarTab: "tasks",
-        drawer: DrawerWorkTaskDetail.make({ workTaskId }),
-        delegateDraft: emptyDelegateDraft(),
-        sendBackComment: "",
-        error: null,
-      });
-    },
-    ClosedDrawer: ($) => $.evolve({ drawer: closedDrawer() }),
-    ToggledNewProjectForm: ($) =>
-      $.evolve({
-        workspaceArea: "projects",
-        addingProject: !$.model.addingProject,
-        error: null,
-      }),
     SubmittedNewProject: ($, { project }) =>
       $.evolve({ error: null }).run(RegisterProject.make({ project })),
-    ProjectRegistered: ($, { project }) =>
-      $.evolve({
+    ProjectRegistered: ($, { project }) => {
+      const place = routeTo($.model, project.id, { tab: "sessions" });
+      return $.evolve({
         projects: upsertById($.model.projects, project),
-        sidebarTab: "sessions",
-        selectedProjectId: project.id,
-        selection: SelectionNone.make({}),
-        drawer: closedDrawer(),
-        addingProject: false,
-        createDialog: CreateDialogChooseType.make({ projectId: project.id }),
+        place,
+        creatingIn: project.id,
         error: null,
-      }),
-    OpenedCreateDialog: ($, { projectId }) =>
-      $.evolve({
-        createDialog: CreateDialogChooseType.make({ projectId }),
-        error: null,
-      }),
-    PickedCreateKind: ($, { kind }) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "ChooseType") return $.model;
-      const next: CreateDialogState = Match.value(kind).pipe(
-        Match.when("bot", () =>
-          CreateDialogBot.make({
-            form: openNewBotForm(
-              dialog.projectId,
-              $.model.bots.length,
-              $.model.roles,
-              $.model.harnessCatalog,
-            ),
-          }),
-        ),
-        Match.when("one_off", () =>
-          CreateDialogOneOff.make({
-            form: openNewSessionForm(dialog.projectId, $.model.harnessCatalog),
-          }),
-        ),
-        Match.exhaustive,
-      );
-      return $.evolve({ createDialog: next, error: null });
+      }).run(reveal($.model, place));
     },
-    ReturnedToCreateType: ($) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag === "Bot" || dialog._tag === "OneOff") {
-        return $.evolve({
-          createDialog: CreateDialogChooseType.make({ projectId: dialog.form.projectId }),
-          error: null,
-        });
-      }
-      return $.model;
-    },
-    ClosedCreateDialog: ($) => $.evolve({ createDialog: closedCreateDialog(), error: null }),
-    PickedBotRole: ($, { roleId }) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "Bot") return $.model;
-      const form = dialog.form;
-      const roles = $.model.roles;
-      const current = form.role;
-      const currentRole =
-        current._tag === "Shared" ? roles.find((r) => r.id === current.roleId) : undefined;
-      if (Predicate.isNull(roleId)) {
-        if (current._tag === "Own") return $.model;
-        // Its own settings start from the role it had, to tweak from there.
-        const own = Predicate.isUndefined(currentRole)
-          ? ownBotRole()
-          : NewBotOwnRole.make({
-              mode: currentRole.mode,
-              workerSetup: currentRole.workerSetup,
-              systemPrompt: currentRole.systemPrompt,
-            });
-        return $.evolve({
-          createDialog: CreateDialogBot.make({
-            form: NewBotForm.make({ ...form, role: own }),
-          }),
-          error: null,
-        });
-      }
-      const role = roles.find((r) => r.id === roleId);
-      if (Predicate.isUndefined(role)) return $.model;
-      // A name you typed stays; one a role suggested follows the new role.
-      const name = form.name.trim();
-      const suggested = name.length === 0 || roles.some((r) => r.botName === name);
-      return $.evolve({
-        createDialog: CreateDialogBot.make({
-          form: NewBotForm.make({
-            ...form,
-            name: suggested ? role.botName : form.name,
-            role: NewBotSharedRole.make({ roleId: role.id }),
-          }),
-        }),
-        error: null,
-      });
-    },
-    OpenedRoles: ($) =>
-      $.evolve({
-        rolesDialog:
-          $.model.rolesDialog._tag === "Open"
-            ? $.model.rolesDialog
-            : rolesDialogAt($.model.roles, null),
-        error: null,
-      }),
-    ClosedRoles: ($) => $.evolve({ rolesDialog: RolesDialogClosed.make({}) }),
-    PickedRoleToEdit: ($, { roleId }) => {
-      if ($.model.rolesDialog._tag !== "Open") return $.model;
-      return $.evolve({ rolesDialog: rolesDialogAt($.model.roles, roleId), error: null });
-    },
-    StartedNewRole: ($) => {
-      if ($.model.rolesDialog._tag !== "Open") return $.model;
-      return $.evolve({
-        rolesDialog: RolesDialogOpen.make({
-          editing: RoleEditingNew.make({}),
-          draft: blankRoleDraft,
-        }),
-        error: null,
-      });
-    },
-    ChangedRoleField: ($, { field, value }) => {
-      const dialog = $.model.rolesDialog;
-      if (dialog._tag !== "Open") return $.model;
-      const draft = dialog.draft;
-      const gear = (next: Option.Option<RoleGear>) => Option.getOrElse(next, () => draft.gear);
-      const nextDraft: RoleDraft = Match.value(field).pipe(
-        Match.when("name", () => ({ ...draft, name: value })),
-        Match.when("shortName", () => ({ ...draft, shortName: value })),
-        Match.when("botName", () => ({ ...draft, botName: value })),
-        Match.when("systemPrompt", () => ({ ...draft, systemPrompt: value })),
-        Match.when("mode", () => ({
-          ...draft,
-          mode: Option.getOrElse(decodePermissionMode(value), () => draft.mode),
-        })),
-        Match.when("workerSetup", () => ({
-          ...draft,
-          workerSetup: Option.getOrElse(decodeSessionSetup(value), () => draft.workerSetup),
-        })),
-        Match.when("hat", () => ({
-          ...draft,
-          gear: gear(decodeRoleGear({ ...draft.gear, hat: value })),
-        })),
-        Match.when("face", () => ({
-          ...draft,
-          gear: gear(decodeRoleGear({ ...draft.gear, face: value })),
-        })),
-        Match.when("prop", () => ({
-          ...draft,
-          gear: gear(decodeRoleGear({ ...draft.gear, prop: value })),
-        })),
-        Match.when("back", () => ({
-          ...draft,
-          gear: gear(decodeRoleGear({ ...draft.gear, back: value })),
-        })),
-        Match.exhaustive,
-      );
-      return $.evolve({ rolesDialog: RolesDialogOpen.make({ ...dialog, draft: nextDraft }) });
-    },
-    SubmittedRole: ($) => {
-      const dialog = $.model.rolesDialog;
-      if (dialog._tag !== "Open") return $.model;
-      const input = roleInputOf(dialog.draft);
-      if (Option.isNone(input)) {
-        return $.evolve({
-          error: "A role needs a name, a short name, a bot name and a prompt.",
-        });
-      }
-      return Match.value(dialog.editing).pipe(
-        Match.tagsExhaustive({
-          New: () => $.evolve({ error: null }).run(CreateRole.make({ input: input.value })),
-          Existing: ({ roleId }) =>
-            $.evolve({ error: null }).run(
-              UpdateRole.make({ role: Role.make({ ...input.value, id: roleId }) }),
-            ),
-        }),
-      );
-    },
-    RoleCreated: ($, { role }) => {
-      const roles = upsertById($.model.roles, role);
-      return $.evolve({
-        ...withRoles($.model, roles),
-        // Still on the new draft: it now edits the role it made (keeping what was
-        // typed meanwhile), so saving again updates it rather than making another.
-        rolesDialog:
-          $.model.rolesDialog._tag === "Open" && $.model.rolesDialog.editing._tag === "New"
-            ? RolesDialogOpen.make({
-                ...$.model.rolesDialog,
-                editing: RoleEditingExisting.make({ roleId: role.id }),
-              })
-            : $.model.rolesDialog,
-      });
-    },
-    RoleUpdated: ($, { role }) => $.evolve(withRoles($.model, upsertById($.model.roles, role))),
-    RequestedRoleRemoval: ($, { roleId }) => $.run(RemoveRole.make({ roleId })),
+    OpenedCreateDialog: ($, { projectId }) => $.evolve({ creatingIn: projectId, error: null }),
+    ClosedCreateDialog: ($) => $.evolve({ creatingIn: null, error: null }),
+    OpenedRoles: ($) => $.evolve({ rolesOpen: true, error: null }),
+    ClosedRoles: ($) => $.evolve({ rolesOpen: false }),
+    RoleSaved: ($, { role }) => $.evolve({ roles: upsertById($.model.roles, role) }),
     RoleDeleted: ($, { roleId }) =>
-      $.evolve(
-        withRoles(
-          $.model,
-          $.model.roles.filter((r) => r.id !== roleId),
-        ),
-      ),
-    ChangedNewBotField: ($, { field, value }) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "Bot") return $.model;
-      const form = dialog.form;
-      const nextForm: NewBotForm = Match.value(field).pipe(
-        Match.when("name", () => NewBotForm.make({ ...form, name: value })),
-        Match.when("systemPrompt", () =>
-          form.role._tag === "Own"
-            ? NewBotForm.make({ ...form, role: { ...form.role, systemPrompt: value } })
-            : form,
-        ),
-        Match.when("model", () =>
-          Option.match(targetOfChoice(value, $.model.harnessCatalog, form.target), {
-            onNone: () => form,
-            onSome: (target) => NewBotForm.make({ ...form, target }),
-          }),
-        ),
-        Match.when("thinkingLevel", () =>
-          Option.match(decodeThinkingLevel(value), {
-            onNone: () => form,
-            onSome: (level) =>
-              NewBotForm.make({ ...form, target: targetWithThinking(form.target, level) }),
-          }),
-        ),
-        // Mode, worker setup and prompt are a shared role's to set; only a bot's own settings change here.
-        Match.when("mode", () => {
-          const parsed = decodePermissionMode(value);
-          return Option.isSome(parsed) && form.role._tag === "Own"
-            ? NewBotForm.make({ ...form, role: { ...form.role, mode: parsed.value } })
-            : form;
-        }),
-        Match.when("workerSetup", () => {
-          const parsed = decodeSessionSetup(value);
-          return Option.isSome(parsed) && form.role._tag === "Own"
-            ? NewBotForm.make({ ...form, role: { ...form.role, workerSetup: parsed.value } })
-            : form;
-        }),
-        Match.exhaustive,
-      );
+      $.evolve({ roles: $.model.roles.filter((r) => r.id !== roleId) }),
+    BotRegistered: ($, { bot }) => {
+      const change = { tab: "sessions", bot: bot.id, chat: undefined } as const;
+      const place = routeTo($.model, bot.projectId, change);
       return $.evolve({
-        createDialog: CreateDialogBot.make({ form: nextForm }),
-        error: null,
-      });
-    },
-    PickedAvatar: ($, { seed }) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "Bot") return $.model;
-      return $.evolve({
-        createDialog: CreateDialogBot.make({
-          form: NewBotForm.make({ ...dialog.form, avatarSeed: seed }),
-        }),
-      });
-    },
-    ShuffledAvatars: ($) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "Bot") return $.model;
-      // A picked face from the old batch would vanish from view, so fall back to automatic.
-      return $.evolve({
-        createDialog: CreateDialogBot.make({
-          form: NewBotForm.make({
-            ...dialog.form,
-            avatarRound: dialog.form.avatarRound + 1,
-            avatarSeed: null,
-          }),
-        }),
-      });
-    },
-    SubmittedNewBot: ($) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "Bot") return $.model;
-      const form = dialog.form;
-      const rawId = unusedBotId(newBotId(form.projectId, form.name), botIdsInUse($.model));
-      const avatarSeed = newBotAvatarSeed(form);
-      const role = Match.value(form.role).pipe(
-        Match.tagsExhaustive({
-          Shared: ({ roleId }) => BotSharedRole.make({ roleId }),
-          Own: ({ mode, workerSetup, systemPrompt }) => {
-            const prompt = systemPrompt.trim();
-            // A blank prompt means none; the harness's own default applies.
-            return prompt.length > 0
-              ? BotOwnRole.make({ mode, workerSetup, systemPrompt: prompt })
-              : BotOwnRole.make({ mode, workerSetup });
-          },
-        }),
-      );
-      const rawBot = {
-        id: rawId,
-        projectId: form.projectId,
-        name: form.name.trim(),
-        target: form.target,
-        role,
-        avatarSeed,
-      };
-      const botOpt = decodeBotConfig(rawBot);
-      if (Option.isNone(botOpt)) {
-        return $.evolve({
-          error: "Invalid bot configuration. Check bot name and model.",
-        });
-      }
-      return $.evolve({ error: null }).run(RegisterBot.make({ bot: botOpt.value }));
-    },
-    BotRegistered: ($, { bot }) =>
-      $.evolve({
         bots: upsertById($.model.bots, bot),
-        selectedProjectId: bot.projectId,
-        selection: SelectionBot.make({ botId: bot.id }),
-        sidebarTab: "sessions",
+        place,
         collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "bots"),
-        createDialog: closedCreateDialog(),
+        creatingIn: null,
         error: null,
-      }),
-    ChangedNewSessionField: ($, { field, value }) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "OneOff") return $.model;
-      const form = dialog.form;
-      const nextForm: NewSessionForm = Match.value(field).pipe(
-        Match.when("title", () => NewSessionForm.make({ ...form, title: value })),
-        Match.when("model", () =>
-          Option.match(targetOfChoice(value, $.model.harnessCatalog, form.target), {
-            onNone: () => form,
-            onSome: (target) => NewSessionForm.make({ ...form, target }),
-          }),
-        ),
-        Match.when("thinkingLevel", () =>
-          Option.match(decodeThinkingLevel(value), {
-            onNone: () => form,
-            onSome: (level) =>
-              NewSessionForm.make({ ...form, target: targetWithThinking(form.target, level) }),
-          }),
-        ),
-        Match.when("mode", () => {
-          const parsed = decodePermissionMode(value);
-          return Option.isSome(parsed)
-            ? NewSessionForm.make({ ...form, mode: parsed.value })
-            : form;
-        }),
-        Match.exhaustive,
-      );
-      return $.evolve({ createDialog: CreateDialogOneOff.make({ form: nextForm }), error: null });
+      }).run(reveal($.model, place));
     },
-    SubmittedNewSession: ($) => {
-      const dialog = $.model.createDialog;
-      if (dialog._tag !== "OneOff") return $.model;
-      const form = dialog.form;
-      const title = form.title.trim() || "Quick chat";
-      const inputOpt = decodeCreateChatSessionInput({
-        projectId: form.projectId,
-        title,
-        target: form.target,
-        mode: form.mode,
-      });
-      if (Option.isNone(inputOpt)) {
-        return $.evolve({ error: "Invalid session configuration." });
-      }
-      return $.evolve({ error: null }).run(CreateChatSession.make({ input: inputOpt.value }));
-    },
-    ChatSessionCreated: ($, { session }) =>
-      $.evolve({
-        chatSessions: upsertChatSession($.model.chatSessions, session),
-        selectedProjectId: session.projectId,
-        selection: SelectionChatSession.make({ chatSessionId: session.id }),
-        sidebarTab: "sessions",
-        collapsedSidebarGroups:
-          session.owner._tag === "OneOff"
-            ? $.model.collapsedSidebarGroups.filter((g) => g !== "one_off")
-            : $.model.collapsedSidebarGroups,
-        createDialog: closedCreateDialog(),
+    ChatSessionCreated: ($, { session }) => {
+      const change = { tab: "sessions", chat: session.id, bot: undefined } as const;
+      const place = routeTo($.model, session.projectId, change);
+      return $.evolve({
+        chatSessions: upsertNewest($.model.chatSessions, session),
+        place,
+        collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "one_off"),
+        creatingIn: null,
         error: null,
-      }),
+      }).run(reveal($.model, place));
+    },
     RequestedForkSession: ($, { chatSessionId }) =>
       $.evolve({ error: null }).run(ForkChatSession.make({ chatSessionId })),
     ChatSessionForked: ($, { session, copiedTasks }) => {
-      const added = {
-        chatSessions: upsertChatSession($.model.chatSessions, session),
-        tasks: copiedTasks.reduce(upsertById, [...$.model.tasks]),
+      const next = $.evolve({
+        chatSessions: upsertNewest($.model.chatSessions, session),
+        tasks: copiedTasks.reduce<ReadonlyArray<TaskRecord>>(upsertById, $.model.tasks),
         collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "one_off"),
-      };
-      // Forking takes a while. If you moved on or started an edit, the fork just joins the sidebar.
-      if (!isStillOnForkSource($.model, session)) return $.evolve(added);
-      return $.evolve({
-        ...added,
-        selectedProjectId: session.projectId,
-        selection: SelectionChatSession.make({ chatSessionId: session.id }),
-        sidebarTab: "sessions",
-        error: null,
       });
+      // Forking takes a while. If you moved on or started an edit, the fork just joins the sidebar.
+      return isStillOnForkSource($.model, session)
+        ? next.run(
+            reveal(
+              $.model,
+              routeTo($.model, session.projectId, { chat: session.id, bot: undefined }),
+            ),
+          )
+        : next;
     },
     RequestedArchiveSession: ($, { chatSessionId }) =>
       $.run(ArchiveChatSession.make({ chatSessionId })),
     ChatSessionArchived: ($, { session }) =>
-      $.evolve({ ...applyChatSessionUpdate($.model, session), error: null }),
+      $.evolve({ chatSessions: upsertNewest($.model.chatSessions, session), error: null }),
     RequestedResetBotSession: ($, { botId }) => $.run(ResetBotSession.make({ botId })),
-    StartedEditing: ($, { item }) => {
-      const current = Match.value(item).pipe(
-        Match.tagsExhaustive({
-          Bot: ({ botId }) =>
-            Option.map(Option.fromUndefinedOr($.model.bots.find((b) => b.id === botId)), (bot) => ({
-              name: bot.name,
-              target: bot.target,
-              notes: { before: bot.notes, after: bot.notes },
-            })),
-          ChatSession: ({ chatSessionId }) =>
-            Option.flatMap(
-              Option.fromUndefinedOr($.model.chatSessions.find((cs) => cs.id === chatSessionId)),
-              (session) =>
-                session.owner._tag === "OneOff"
-                  ? Option.some({ name: session.owner.title, target: session.target, notes: null })
-                  : Option.none(),
-            ),
-        }),
-      );
-      return Option.match(current, {
-        onNone: () => $.model,
-        onSome: ({ name, target, notes }) =>
-          $.evolve({ itemEdit: ItemEditing.make({ item, name, target, notes }), error: null }),
-      });
-    },
-    ChangedEditName: ($, { value }) => {
-      const edit = $.model.itemEdit;
-      if (edit._tag !== "Editing") return $.model;
-      return $.evolve({ itemEdit: ItemEditing.make({ ...edit, name: value }) });
-    },
-    ChangedEditNotes: ($, { value }) => {
-      const edit = $.model.itemEdit;
-      if (edit._tag !== "Editing" || Predicate.isNull(edit.notes)) return $.model;
-      const notes = { before: edit.notes.before, after: value };
-      return $.evolve({ itemEdit: ItemEditing.make({ ...edit, notes }) });
-    },
-    PickedEditModel: ($, { value }) => {
-      const edit = $.model.itemEdit;
-      if (edit._tag !== "Editing") return $.model;
-      return Option.match(targetOfChoice(value, $.model.harnessCatalog, edit.target), {
-        onNone: () => $.model,
-        onSome: (target) => $.evolve({ itemEdit: ItemEditing.make({ ...edit, target }) }),
-      });
-    },
-    PickedEditThinking: ($, { value }) => {
-      const edit = $.model.itemEdit;
-      if (edit._tag !== "Editing") return $.model;
-      return Option.match(decodeThinkingLevel(value), {
-        onNone: () => $.model,
-        onSome: (level) =>
-          $.evolve({
-            itemEdit: ItemEditing.make({
-              ...edit,
-              target: targetWithThinking(edit.target, level),
-            }),
-          }),
-      });
-    },
-    CancelledEdit: ($) => $.evolve({ itemEdit: ItemEditClosed.make({}), error: null }),
+    ChangedItemEdit: ($, { edit }) => $.evolve({ itemEdit: edit, error: null }),
     SubmittedEdit: ($) => {
       const edit = $.model.itemEdit;
       if (edit._tag !== "Editing") return $.model;
@@ -2248,12 +1213,10 @@ export const ControlPlaneLogic = Component.define({
       }),
     ChatSessionEdited: ($, { session }) =>
       $.evolve({
-        ...applyChatSessionUpdate($.model, session),
+        chatSessions: upsertNewest($.model.chatSessions, session),
         itemEdit: ItemEditClosed.make({}),
         error: null,
       }),
-    RequestedDelete: ($, { item }) =>
-      $.evolve({ itemEdit: ItemConfirmingDelete.make({ item }), error: null }),
     ConfirmedDelete: ($) => {
       const edit = $.model.itemEdit;
       if (edit._tag !== "ConfirmingDelete") return $.model;
@@ -2266,122 +1229,69 @@ export const ControlPlaneLogic = Component.define({
       );
     },
     BotRemoved: ($, { botId }) => {
-      const sessionIds = new Set(
-        $.model.chatSessions
-          .filter((cs) =>
-            Match.value(cs.owner).pipe(
-              Match.tagsExhaustive({
-                OneOff: () => false,
-                Bot: (owner) => owner.botId === botId,
-                WorkTask: (owner) => owner.botId === botId,
-              }),
-            ),
-          )
-          .map((cs) => cs.id),
-      );
-      const keptTasks = $.model.tasks.filter(
-        (t) =>
-          !(t.owner._tag === "Bot" && t.owner.botId === botId) &&
-          !(
-            Predicate.isNotUndefined(t.owner.chatSessionId) && sessionIds.has(t.owner.chatSessionId)
+      const { chatSessions, tasks } = $.model;
+      const isItsSession = ({ owner }: ChatSession) =>
+        owner._tag !== "OneOff" && owner.botId === botId;
+      // Deleting what's open leaves nothing selected, rather than another bot to type at.
+      const { bot, project } = shownIn($.model);
+      const wasOpen = project && bot?.id === botId;
+      const sessionIds = new Set<string>(chatSessions.filter(isItsSession).map((s) => s.id));
+      return $.evolve({
+        ...withTasks(
+          $.model,
+          tasks.filter(
+            ({ owner }) =>
+              !(owner._tag === "Bot" && owner.botId === botId) &&
+              !sessionIds.has(owner.chatSessionId ?? ""),
           ),
-      );
-      const keptTaskIds = new Set<string>(keptTasks.map((t) => t.id));
-      return $.evolve({
+        ),
+        place: wasOpen
+          ? routeTo($.model, project.id, { bot: botId, chat: undefined })
+          : $.model.place,
         bots: $.model.bots.filter((b) => b.id !== botId),
-        chatSessions: $.model.chatSessions.filter((cs) => !sessionIds.has(cs.id)),
-        tasks: keptTasks,
-        deltas: keepByTaskIds($.model.deltas, keptTasks),
-        toolTraces: keepByTaskIds($.model.toolTraces, keptTasks),
-        subagents: keepByTaskIds($.model.subagents, keptTasks),
-        expandedToolCalls: $.model.expandedToolCalls.filter((key) => {
-          const colon = key.indexOf(":");
-          return colon !== -1 && keptTaskIds.has(key.slice(0, colon));
-        }),
-        selection:
-          $.model.selection._tag === "Bot" && $.model.selection.botId === botId
-            ? SelectionNone.make({})
-            : $.model.selection,
+        chatSessions: chatSessions.filter((s) => !isItsSession(s)),
         itemEdit: ItemEditClosed.make({}),
         error: null,
       });
     },
-    ChatSessionDeleted: ($, { chatSessionId }) => {
-      const keptTasks = $.model.tasks.filter((t) => t.owner.chatSessionId !== chatSessionId);
-      const keptTaskIds = new Set<string>(keptTasks.map((t) => t.id));
-      return $.evolve({
-        chatSessions: $.model.chatSessions.filter((cs) => cs.id !== chatSessionId),
-        tasks: keptTasks,
-        deltas: keepByTaskIds($.model.deltas, keptTasks),
-        toolTraces: keepByTaskIds($.model.toolTraces, keptTasks),
-        subagents: keepByTaskIds($.model.subagents, keptTasks),
-        expandedToolCalls: $.model.expandedToolCalls.filter((key) => {
-          const colon = key.indexOf(":");
-          return colon !== -1 && keptTaskIds.has(key.slice(0, colon));
-        }),
-        selection:
-          $.model.selection._tag === "ChatSession" &&
-          $.model.selection.chatSessionId === chatSessionId
-            ? SelectionNone.make({})
-            : $.model.selection,
-        itemEdit: ItemEditClosed.make({}),
-        error: null,
-      });
-    },
-    OpenedNewWorkTaskForm: ($, { projectId }) =>
+    ChatSessionDeleted: ($, { chatSessionId }) =>
       $.evolve({
-        newWorkTaskForm:
-          $.model.newWorkTaskForm._tag === "Open" && $.model.newWorkTaskForm.projectId === projectId
-            ? closedNewWorkTaskForm()
-            : openNewWorkTaskForm(projectId),
+        ...withTasks(
+          $.model,
+          $.model.tasks.filter((t) => t.owner.chatSessionId !== chatSessionId),
+        ),
+        chatSessions: $.model.chatSessions.filter((s) => s.id !== chatSessionId),
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      }),
+    ToggledNewWorkTaskForm: ($, { projectId }) =>
+      $.evolve({
+        addingTaskIn: $.model.addingTaskIn === projectId ? null : projectId,
         jiraImport: closedJiraImport(),
         error: null,
       }),
-    ClosedNewWorkTaskForm: ($) =>
-      $.evolve({ newWorkTaskForm: closedNewWorkTaskForm(), error: null }),
-    ChangedNewWorkTaskField: ($, { field, value }) => {
-      const form = $.model.newWorkTaskForm;
-      if (form._tag !== "Open") return $.model;
-      const nextForm: NewWorkTaskFormState = Match.value(field).pipe(
-        Match.when("title", () => NewWorkTaskFormOpen.make({ ...form, title: value })),
-        Match.when("description", () => NewWorkTaskFormOpen.make({ ...form, description: value })),
-        Match.when("delegateToBotId", () =>
-          NewWorkTaskFormOpen.make({ ...form, delegateToBotId: value }),
-        ),
-        Match.exhaustive,
-      );
-      return $.evolve({ newWorkTaskForm: nextForm, error: null });
-    },
-    SubmittedNewWorkTask: ($) => {
-      const form = $.model.newWorkTaskForm;
-      if (form._tag !== "Open") return $.model;
-      const inputOpt = decodeCreateWorkTaskInput({
-        projectId: form.projectId,
-        title: form.title.trim(),
-        description: form.description.trim(),
-      });
-      if (Option.isNone(inputOpt)) {
-        return $.evolve({ error: "Provide a non-empty task title." });
-      }
-      const delegateTo = Option.getOrNull(decodeBotId(form.delegateToBotId));
-      return $.evolve({ error: null }).run(
-        CreateWorkTask.make({ input: inputOpt.value, delegateTo }),
-      );
-    },
+    SubmittedNewWorkTask: ($, task) =>
+      $.evolve({ error: null }).run(
+        CreateWorkTask.make({ input: task.input, delegateTo: task.delegateTo }),
+      ),
     WorkTaskCreated: ($, { workTask, delegateTo }) => {
+      const place = routeTo($.model, workTask.projectId, { tab: "tasks", task: workTask.id });
       const next = $.evolve({
-        workTasks: upsertWorkTask($.model.workTasks, workTask),
-        newWorkTaskForm: closedNewWorkTaskForm(),
-        sidebarTab: "tasks",
-        drawer: DrawerWorkTaskDetail.make({ workTaskId: workTask.id }),
-        delegateDraft: emptyDelegateDraft(),
-        sendBackComment: "",
+        workTasks: upsertNewest($.model.workTasks, workTask),
+        place,
+        addingTaskIn: null,
         error: null,
-      });
+      }).run(reveal($.model, place));
       return Predicate.isNull(delegateTo)
         ? next
         : next.run(
-            DispatchWorkTask.make({ input: { workTaskId: workTask.id, botId: delegateTo } }),
+            DispatchWorkTask.make({ input: { workTaskId: workTask.id, botId: delegateTo } }).pipe(
+              Command.match({
+                onSuccess: (dispatched) =>
+                  ControlPlaneMessage.WorkTaskSaved({ workTask: dispatched }),
+                onFailure: (message) => ControlPlaneMessage.CommandFailed({ message }),
+              }),
+            ),
           );
     },
     OpenedJiraImport: ($, { projectId }) => {
@@ -2389,8 +1299,7 @@ export const ControlPlaneLogic = Component.define({
       if (current._tag === "Open" && current.projectId === projectId) return $.model;
       return $.evolve({
         jiraImport: JiraImportOpen.make({ projectId, picked: [], note: null }),
-        newWorkTaskForm: closedNewWorkTaskForm(),
-        sidebarTab: "tasks",
+        addingTaskIn: null,
         error: null,
       });
     },
@@ -2422,7 +1331,10 @@ export const ControlPlaneLogic = Component.define({
       );
     },
     JiraIssuesImported: ($, { projectId, result }) => {
-      const workTasks = result.imported.reduce(upsertWorkTask, [...$.model.workTasks]);
+      const workTasks = result.imported.reduce<ReadonlyArray<WorkTask>>(
+        upsertNewest,
+        $.model.workTasks,
+      );
       const panel = $.model.jiraImport;
       // Moved on to another project meanwhile: record the tasks, leave the view alone.
       if (panel._tag !== "Open" || panel.projectId !== projectId) return $.evolve({ workTasks });
@@ -2438,15 +1350,12 @@ export const ControlPlaneLogic = Component.define({
           }),
         });
       }
-      return $.evolve({
-        workTasks,
-        jiraImport: closedJiraImport(),
-        sidebarTab: "tasks",
-        // A single import is probably what you want to look at next.
-        drawer:
-          others.length === 0 ? DrawerWorkTaskDetail.make({ workTaskId: only.id }) : $.model.drawer,
-        error: null,
-      });
+      // A single import is probably what you want to look at next.
+      const change = { tab: "tasks", task: only.id } as const;
+      const place = routeTo($.model, projectId, others.length === 0 ? change : { tab: "tasks" });
+      return $.evolve({ workTasks, place, jiraImport: closedJiraImport(), error: null }).run(
+        reveal($.model, place),
+      );
     },
     JiraImportFailed: ($, { projectId, message }) => {
       const panel = $.model.jiraImport;
@@ -2460,85 +1369,8 @@ export const ControlPlaneLogic = Component.define({
         }),
       });
     },
-    ChangedDelegateDraft: ($, { field, value }) =>
-      $.evolve({
-        delegateDraft: Match.value(field).pipe(
-          Match.when("botId", () => ({ ...$.model.delegateDraft, botId: value })),
-          Match.when("note", () => ({ ...$.model.delegateDraft, note: value })),
-          Match.when("session", () => ({
-            ...$.model.delegateDraft,
-            session: Option.getOrElse(
-              decodeSessionChoice(value),
-              () => $.model.delegateDraft.session,
-            ),
-          })),
-          Match.exhaustive,
-        ),
-        error: null,
-      }),
-    SubmittedDelegate: ($, { workTaskId }) => {
-      const { botId, note, session } = $.model.delegateDraft;
-      const trimmedNote = note.trim();
-      const inputOpt = decodeDispatchWorkTaskInput(
-        trimmedNote.length > 0
-          ? { workTaskId, botId, session, note: trimmedNote }
-          : { workTaskId, botId, session },
-      );
-      if (Option.isNone(inputOpt)) {
-        return $.evolve({ error: "Pick a bot to delegate this task to." });
-      }
-      return $.evolve({ error: null }).run(DispatchWorkTask.make({ input: inputOpt.value }));
-    },
-    WorkTaskDispatched: ($, { workTask }) =>
-      $.evolve({
-        workTasks: upsertWorkTask($.model.workTasks, workTask),
-        delegateDraft: emptyDelegateDraft(),
-        sendBackComment: "",
-        error: null,
-      }),
-    RequestedWorkTaskStatus: ($, { workTaskId, status }) => {
-      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
-      if (
-        Predicate.isUndefined(workTask) ||
-        workTask.status === status ||
-        Predicate.isNotUndefined(activeRunForWorkTask(workTask, $.model.tasks))
-      ) {
-        return $.model;
-      }
-      return $.evolve({ error: null }).run(
-        UpdateWorkTask.make({ input: { id: workTaskId, status } }),
-      );
-    },
     WorkTaskSaved: ($, { workTask }) =>
-      $.evolve({
-        workTasks: upsertWorkTask($.model.workTasks, workTask),
-        error: null,
-      }),
-    ChangedSendBackComment: ($, { value }) => $.evolve({ sendBackComment: value, error: null }),
-    SubmittedSendBack: ($, { workTaskId }) => {
-      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
-      if (
-        Predicate.isUndefined(workTask) ||
-        Predicate.isUndefined(workTask.assignedBotId) ||
-        Predicate.isNotUndefined(activeRunForWorkTask(workTask, $.model.tasks))
-      ) {
-        return $.model;
-      }
-      const commentOpt = trimmedText($.model.sendBackComment);
-      if (Option.isNone(commentOpt)) {
-        return $.evolve({ error: "Add a comment before sending this task back." });
-      }
-      return $.evolve({ error: null }).run(
-        DispatchWorkTask.make({
-          input: {
-            workTaskId,
-            botId: workTask.assignedBotId,
-            session: "resume",
-            note: commentOpt.value,
-          },
-        }),
-      );
-    },
+      $.evolve({ workTasks: upsertNewest($.model.workTasks, workTask), error: null }),
     ToggledRunTrace: ($, { taskId }) => {
       const current = $.model.toolTraces[taskId];
       if (Predicate.isUndefined(current) || current.loadStatus === "idle") {
@@ -2593,12 +1425,6 @@ export const ControlPlaneLogic = Component.define({
     ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
     RequestedRefreshModels: ($) => $.run(LoadHarnessModels.make({ refresh: true })),
     LoadedHarnessModels: ($, { catalog }) => $.evolve({ harnessCatalog: catalog }),
-    SelectedUsageView: ($) =>
-      $.evolve({
-        workspaceArea: "usage",
-        addingProject: false,
-        error: null,
-      }).run(LoadHarnessUsage.make({ refresh: true })),
     RequestedRefreshUsage: ($) => $.run(LoadHarnessUsage.make({ refresh: true })),
     LoadedHarnessUsage: ($, { usage }) => $.evolve({ harnessUsage: usage }),
     HarnessUsageLoadFailed: ($, { message }) => {
@@ -2615,182 +1441,38 @@ export const ControlPlaneLogic = Component.define({
       });
     },
     SubmittedPrompt: ($) => {
-      const promptOpt = trimmedText($.model.prompt);
-      if (Option.isNone(promptOpt)) {
-        return $.model;
-      }
-      return Match.type<ActiveSelection>().pipe(
-        Match.tagsExhaustive({
-          None: () => $.model,
-          Bot: ({ botId }) =>
-            $.evolve({
-              prompt: "",
-              error: null,
-            }).run(DelegateTask.make({ botId, prompt: promptOpt.value })),
-          ChatSession: ({ chatSessionId }) =>
-            $.evolve({
-              prompt: "",
-              error: null,
-            }).run(SendToChatSession.make({ chatSessionId, prompt: promptOpt.value })),
-        }),
-      )($.model.selection);
+      const { bot, chat } = shownIn($.model);
+      return Option.match(trimmedText($.model.prompt), {
+        onNone: () => $.model,
+        onSome: (prompt) => {
+          const sent = $.evolve({ prompt: "", error: null });
+          if (chat) return sent.run(SendToChatSession.make({ chatSessionId: chat.id, prompt }));
+          return bot ? sent.run(DelegateTask.make({ botId: bot.id, prompt })) : $.model;
+        },
+      });
     },
     RequestedCancel: ($, { taskId }) => $.run(CancelTask.make({ taskId })),
     RequestedApproval: ($, { approvalId, response }) =>
       $.run(ResolveApproval.make({ approvalId, response })),
-    ChangedApprovalDenyReason: ($, { approvalId, reason }) =>
-      $.evolve({
-        requestDrafts: {
-          ...$.model.requestDrafts,
-          [approvalId]: ApprovalRequestDraft.make({ denyReason: reason }),
-        },
-      }),
-    SubmittedApprovalDeny: ($, { approvalId }) => {
-      const draft = $.model.requestDrafts[approvalId];
-      const reason =
-        Predicate.isNotUndefined(draft) && draft._tag === "ApprovalDraft"
-          ? Option.getOrUndefined(trimmedText(draft.denyReason))
-          : undefined;
-      const response = Predicate.isNotUndefined(reason)
-        ? ApprovalDeny.make({ reason })
-        : ApprovalDeny.make({});
-      return $.run(ResolveApproval.make({ approvalId, response }));
-    },
-    ToggledQuestionOption: ($, { approvalId, questionId, label, multiSelect }) => {
-      const existing = $.model.requestDrafts[approvalId];
-      const answers =
-        Predicate.isNotUndefined(existing) && existing._tag === "QuestionDraft"
-          ? existing.answers
-          : {};
-      const entry = answers[questionId] ?? emptyQuestionDraftAnswer();
-      const nextEntry: QuestionDraftAnswer = multiSelect
-        ? {
-            selectedLabels: entry.selectedLabels.includes(label)
-              ? entry.selectedLabels.filter((l) => l !== label)
-              : [...entry.selectedLabels, label],
-            freeText: entry.freeText,
-          }
-        : {
-            selectedLabels: [label],
-            freeText: "",
-          };
-      return $.evolve({
-        requestDrafts: {
-          ...$.model.requestDrafts,
-          [approvalId]: QuestionRequestDraft.make({
-            answers: { ...answers, [questionId]: nextEntry },
-          }),
-        },
-      });
-    },
-    ChangedQuestionFreeText: ($, { approvalId, questionId, text, clearSelection }) => {
-      const existing = $.model.requestDrafts[approvalId];
-      const answers =
-        Predicate.isNotUndefined(existing) && existing._tag === "QuestionDraft"
-          ? existing.answers
-          : {};
-      const entry = answers[questionId] ?? emptyQuestionDraftAnswer();
-      const nextEntry: QuestionDraftAnswer = {
-        selectedLabels: clearSelection && text.trim().length > 0 ? [] : entry.selectedLabels,
-        freeText: text,
-      };
-      return $.evolve({
-        requestDrafts: {
-          ...$.model.requestDrafts,
-          [approvalId]: QuestionRequestDraft.make({
-            answers: { ...answers, [questionId]: nextEntry },
-          }),
-        },
-      });
-    },
-    SubmittedQuestionAnswers: ($, { approvalId }) => {
-      const request = $.model.tasks
-        .flatMap((t) => (t.state._tag === "WaitingApproval" ? t.state.approvals : []))
-        .find((r) => r.id === approvalId);
-      if (Predicate.isUndefined(request) || request._tag !== "Question") return $.model;
-      const draft = $.model.requestDrafts[approvalId];
-      if (!isQuestionDraftReady(request.questions, draft) || draft?._tag !== "QuestionDraft") {
-        return $.model;
-      }
-      const answers = request.questions.map((q) => {
-        const entry = draft.answers[q.id] ?? emptyQuestionDraftAnswer();
-        const trimmed = entry.freeText.trim();
-        return trimmed.length > 0
-          ? QuestionAnswer.make({
-              questionId: q.id,
-              selectedLabels: [...entry.selectedLabels],
-              freeText: trimmed,
-            })
-          : QuestionAnswer.make({
-              questionId: q.id,
-              selectedLabels: [...entry.selectedLabels],
-            });
-      });
-      return $.run(
-        ResolveApproval.make({ approvalId, response: QuestionAnswered.make({ answers }) }),
-      );
-    },
-    ChangedPlanFeedback: ($, { approvalId, feedback }) =>
-      $.evolve({
-        requestDrafts: {
-          ...$.model.requestDrafts,
-          [approvalId]: PlanRequestDraft.make({ feedback }),
-        },
-      }),
-    SubmittedPlanKeepPlanning: ($, { approvalId }) => {
-      const draft = $.model.requestDrafts[approvalId];
-      const feedback =
-        Predicate.isNotUndefined(draft) && draft._tag === "PlanDraft"
-          ? Option.getOrUndefined(trimmedText(draft.feedback))
-          : undefined;
-      const response = Predicate.isNotUndefined(feedback)
-        ? PlanKeepPlanning.make({ feedback })
-        : PlanKeepPlanning.make({});
-      return $.run(ResolveApproval.make({ approvalId, response }));
-    },
+    DraftedRequest: ($, { approvalId, draft }) =>
+      $.evolve({ requestDrafts: { ...$.model.requestDrafts, [approvalId]: draft } }),
     LoadedSnapshot: ($, { projects, roles, bots, chatSessions, workTasks, tasks }) => {
-      // Keep the current project if it still exists, else follow the selected bot/session, else the first.
-      const { selectedBot, selectedSession } = Match.value($.model.selection).pipe(
-        Match.tagsExhaustive({
-          None: () => ({ selectedBot: undefined, selectedSession: undefined }),
-          Bot: ({ botId }) => ({
-            selectedBot: bots.find((b) => b.id === botId),
-            selectedSession: undefined,
-          }),
-          ChatSession: ({ chatSessionId }) => ({
-            selectedBot: undefined,
-            selectedSession: chatSessions.find(
-              (s) => s.id === chatSessionId && !s.archived && s.owner._tag === "OneOff",
-            ),
-          }),
-        }),
-      );
-      const projectId =
-        projects.find((p) => p.id === $.model.selectedProjectId)?.id ??
-        selectedBot?.projectId ??
-        selectedSession?.projectId ??
-        projects[0]?.id ??
-        null;
-      const firstBot = bots.find((b) => b.projectId === projectId);
-      const selection: ActiveSelection =
-        Predicate.isNotUndefined(selectedSession) && selectedSession.projectId === projectId
-          ? SelectionChatSession.make({ chatSessionId: selectedSession.id })
-          : Predicate.isNotUndefined(selectedBot) && selectedBot.projectId === projectId
-            ? SelectionBot.make({ botId: selectedBot.id })
-            : Predicate.isNotUndefined(firstBot)
-              ? SelectionBot.make({ botId: firstBot.id })
-              : SelectionNone.make({});
-      return $.evolve({
-        ...withRoles($.model, roles),
-        projects: [...projects],
-        bots: [...bots],
-        chatSessions: [...chatSessions],
-        workTasks: [...workTasks],
-        tasks: [...tasks],
+      const { place, route } = $.model;
+      const isKnown = projects.some((p) => p.id === place?.params.projectId);
+      const next = $.evolve({
+        projects,
+        roles,
+        bots,
+        chatSessions,
+        workTasks,
+        tasks,
+        place: place && isKnown ? withoutGone(place, { bots, chatSessions }) : null,
         requestDrafts: pruneRequestDrafts($.model.requestDrafts, tasks),
-        selectedProjectId: projectId,
-        selection,
       });
+      // A link to a project that's gone
+      return route._tag === "Project" && !isKnown
+        ? next.run(Router.replace(AppRoute, AppRoute.Home()).pipe(Command.asNoop))
+        : next;
     },
     ReceivedEvent: ($, { event }) =>
       Match.type<OrchestratorEvent>().pipe(
@@ -2815,17 +1497,13 @@ export const ControlPlaneLogic = Component.define({
             });
           },
           WorkTaskUpdated: ({ workTask }) =>
-            $.evolve({ workTasks: upsertWorkTask($.model.workTasks, workTask) }),
-          ChatSessionUpdated: ({ session }) => $.evolve(applyChatSessionUpdate($.model, session)),
+            $.evolve({ workTasks: upsertNewest($.model.workTasks, workTask) }),
+          ChatSessionUpdated: ({ session }) =>
+            $.evolve({ chatSessions: upsertNewest($.model.chatSessions, session) }),
           BotSaved: ({ bot }) => $.evolve({ bots: upsertById($.model.bots, bot) }),
-          RoleSaved: ({ role }) => $.evolve(withRoles($.model, upsertById($.model.roles, role))),
+          RoleSaved: ({ role }) => $.evolve({ roles: upsertById($.model.roles, role) }),
           RoleRemoved: ({ roleId }) =>
-            $.evolve(
-              withRoles(
-                $.model,
-                $.model.roles.filter((r) => r.id !== roleId),
-              ),
-            ),
+            $.evolve({ roles: $.model.roles.filter((r) => r.id !== roleId) }),
           RateLimitObserved: ({ harness, window, observedAt }) => {
             const base =
               $.model.harnessUsage ??
@@ -2889,14 +1567,6 @@ export const ControlPlaneLogic = Component.define({
           },
         }),
       )(event),
-    SelectedRoutinesView: ($) =>
-      $.evolve({
-        workspaceArea: "routines",
-        addingProject: false,
-        error: null,
-      }),
-    SelectedRoutine: ($, { routineId }) => $.evolve({ selectedRoutineId: routineId, error: null }),
-
     CommandSucceeded: ($) => $.evolve({ error: null }),
     CommandFailed: ($, { message }) => $.evolve({ error: message }),
   },

@@ -90,6 +90,8 @@ const loadWebAssets = Effect.gen(function* () {
 
 const AssetParams = Schema.Struct({ name: Schema.String });
 
+const PAGES = ["/", "/new-project", "/usage", "/routines", "/projects/:projectId"] as const;
+
 /** Bundles the browser app once at startup and serves it next to the API. */
 const WebUiRoutes = Layer.unwrap(
   Effect.map(loadWebAssets, ({ appJs, appCss, svgAssets }) =>
@@ -105,7 +107,8 @@ const WebUiRoutes = Layer.unwrap(
             : HttpServerResponse.text(body, { contentType: "image/svg+xml; charset=utf-8" });
         }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 404 }))),
       ),
-      HttpRouter.add("GET", "/", HttpServerResponse.html(indexHtml)),
+      // The app's pages; `routes.ts` in the UI reads the rest of the URL.
+      ...PAGES.map((path) => HttpRouter.add("GET", path, HttpServerResponse.html(indexHtml))),
       HttpRouter.add(
         "GET",
         "/app.js",
