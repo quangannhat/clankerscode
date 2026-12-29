@@ -3,8 +3,10 @@ import type * as Stream from "effect/Stream";
 import type {
   ApprovalDecision,
   ApprovalPrompt,
+  ForkRequest,
   HarnessError,
   HarnessEvent,
+  SessionId,
   TurnRequest,
 } from "./schema.ts";
 
@@ -21,5 +23,6 @@ export class HarnessAdapter extends Context.Service<
       request: TurnRequest,
       onApproval?: ApprovalHandler,
     ) => Stream.Stream<HarnessEvent, HarnessError>;
+    readonly forkSession?: (request: ForkRequest) => Effect.Effect<SessionId, HarnessError>;
   }
 >()("clankerscode/harness/HarnessAdapter") {}

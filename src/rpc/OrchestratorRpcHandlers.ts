@@ -27,6 +27,7 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       RemoveRole: ({ roleId }) => orch.removeRole(roleId),
       ListChatSessions: () => orch.listChatSessions(),
       CreateChatSession: (input) => orch.createChatSession(input),
+      ForkChatSession: (input) => orch.forkChatSession(input),
       SendToChatSession: (input) => orch.sendToChatSession(input),
       ArchiveChatSession: ({ chatSessionId }) => orch.archiveChatSession(chatSessionId),
       ResetBotSession: ({ botId }) => orch.resetBotSession(botId),

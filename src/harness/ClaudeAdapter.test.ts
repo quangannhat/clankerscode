@@ -1,4 +1,5 @@
 import type {
+  ForkSessionOptions,
   Options as ClaudeOptions,
   PermissionResult,
   SDKMessage,
@@ -7,12 +8,16 @@ import { describe, expect, it } from "vitest";
 import { Deferred, Effect, Exit, Fiber, Predicate, Schema, Stream } from "effect";
 import {
   makeClaudeAdapterLayer,
+  type ClaudeForkSessionFn,
   type ClaudeQueryFn,
   type ClaudeQueryHandle,
 } from "./ClaudeAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
+  ClaudeForkRequest,
   ContextCompacted,
+  GeminiForkRequest,
+  NonBlankString,
   SessionId,
   SessionReady,
   SubagentUpdated,
@@ -714,5 +719,84 @@ describe("ClaudeAdapter", () => {
     expect(capturedPermissionMode).toBe("auto");
     expect(approvalCalls).toBe(0);
     expect(permResult).toEqual({ behavior: "allow" });
+  });
+
+  it("forks a Claude session via the SDK forkSession helper and validates the returned id", async () => {
+    const captured: Array<{ readonly sessionId: string; readonly options?: ForkSessionOptions }> =
+      [];
+    const forkFn: ClaudeForkSessionFn = async (sessionId, options) => {
+      captured.push(Predicate.isNotUndefined(options) ? { sessionId, options } : { sessionId });
+      return { sessionId: "claude-fork-1" };
+    };
+    const noopQuery: ClaudeQueryFn = () => makeFakeHandle([]);
+
+    const forkedId = await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* adapter.forkSession!(
+          ClaudeForkRequest.make({
+            sessionId: SessionId.make("claude-src-1"),
+            cwd: NonBlankString.make("/tmp/project"),
+            title: NonBlankString.make("Fork of Chat"),
+          }),
+        );
+      }).pipe(Effect.provide(makeClaudeAdapterLayer(noopQuery, forkFn))),
+    );
+
+    expect(forkedId).toBe("claude-fork-1");
+    expect(captured).toEqual([
+      { sessionId: "claude-src-1", options: { dir: "/tmp/project", title: "Fork of Chat" } },
+    ]);
+
+    const wrongHarness = await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("claude-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(makeClaudeAdapterLayer(noopQuery, forkFn))),
+    );
+    expect(wrongHarness.reason._tag).toBe("InvalidConfig");
+
+    const sameIdFork: ClaudeForkSessionFn = async (sessionId) => ({ sessionId });
+    const unchangedErr = await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            ClaudeForkRequest.make({
+              sessionId: SessionId.make("claude-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(makeClaudeAdapterLayer(noopQuery, sameIdFork))),
+    );
+    expect(unchangedErr.reason._tag).toBe("TurnFailed");
+    expect(unchangedErr.reason.message).toContain("source sessionId");
+
+    const failingFork: ClaudeForkSessionFn = async () => {
+      throw new Error("transcript missing");
+    };
+    const boomErr = await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            ClaudeForkRequest.make({
+              sessionId: SessionId.make("claude-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(makeClaudeAdapterLayer(noopQuery, failingFork))),
+    );
+    expect(boomErr.reason._tag).toBe("TurnFailed");
+    expect(boomErr.reason.message).toContain("transcript missing");
   });
 });

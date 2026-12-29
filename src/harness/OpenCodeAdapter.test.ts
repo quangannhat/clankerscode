@@ -2,7 +2,7 @@ import { Effect, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
 import type { AcpProcess } from "./AcpAdapter.ts";
-import { SessionId, type TurnRequest } from "./schema.ts";
+import { NonBlankString, OpenCodeForkRequest, SessionId, type TurnRequest } from "./schema.ts";
 
 const request: TurnRequest = {
   target: { _tag: "OpenCode", model: "default" },
@@ -17,6 +17,28 @@ const fakeAcp = ({ onClose, ...proc }: AcpProcess & { readonly onClose?: () => v
   Effect.acquireRelease(Effect.succeed<AcpProcess>(proc), () => Effect.sync(() => onClose?.()));
 
 describe("OpenCodeAdapter", () => {
+  it("forks a conversation when OpenCode advertises it, and says so when it doesn't", async () => {
+    const forkWith = (sessionCapabilities: Record<string, unknown>) =>
+      makeOpenCodeAdapter(() =>
+        fakeAcp({
+          lines: Stream.fromIterable([
+            JSON.stringify({ id: 1, result: { agentCapabilities: { sessionCapabilities } } }),
+            JSON.stringify({ id: 2, result: { sessionId: "ses_fork" } }),
+          ]),
+          send: () => Effect.void,
+        }),
+      ).forkSession!(
+        OpenCodeForkRequest.make({
+          sessionId: SessionId.make("ses_source"),
+          cwd: NonBlankString.make("/tmp/project"),
+        }),
+      );
+
+    expect(await Effect.runPromise(forkWith({ fork: {} }))).toBe("ses_fork");
+    const refused = await Effect.runPromise(Effect.flip(forkWith({ resume: {} })));
+    expect(refused.reason).toMatchObject({ _tag: "InvalidConfig", harness: "opencode" });
+  });
+
   it("uses the configured model, streams text, and closes the process", async () => {
     const sent: Array<Record<string, unknown>> = [];
     let closed = false;

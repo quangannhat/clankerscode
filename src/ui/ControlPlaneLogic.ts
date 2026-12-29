@@ -135,6 +135,57 @@ export const activeRunForWorkTask = (
     : undefined;
 };
 
+export const ForkReady = Schema.TaggedStruct("Ready", { chatSessionId: ChatSessionId });
+export const ForkUnavailable = Schema.TaggedStruct("Unavailable", { reason: Schema.String });
+export const ForkAvailability = Schema.Union([ForkReady, ForkUnavailable]);
+export type ForkAvailability = typeof ForkAvailability.Type;
+
+const isActiveTask = (task: TaskRecord): boolean =>
+  task.state._tag === "Running" || task.state._tag === "WaitingApproval";
+
+export const oneOffForkAvailability = (
+  session: ChatSession,
+  tasks: ReadonlyArray<TaskRecord>,
+  forking: boolean,
+): ForkAvailability => {
+  if (forking) return ForkUnavailable.make({ reason: "Forking conversation…" });
+  if (tasks.some((t) => t.owner.chatSessionId === session.id && isActiveTask(t))) {
+    return ForkUnavailable.make({
+      reason: "Wait for the current turn to finish before forking.",
+    });
+  }
+  if (Predicate.isUndefined(session.target.sessionId)) {
+    return ForkUnavailable.make({
+      reason: "Send a message first to start a session before forking.",
+    });
+  }
+  return ForkReady.make({ chatSessionId: session.id });
+};
+
+export const botForkAvailability = (
+  bot: BotConfig,
+  botConversation: ChatSession | undefined,
+  tasks: ReadonlyArray<TaskRecord>,
+  forking: boolean,
+): ForkAvailability => {
+  if (forking) return ForkUnavailable.make({ reason: "Forking conversation…" });
+  if (tasks.some((t) => t.owner._tag === "Bot" && t.owner.botId === bot.id && isActiveTask(t))) {
+    return ForkUnavailable.make({
+      reason: "Wait for the current turn to finish before forking.",
+    });
+  }
+  if (
+    Predicate.isUndefined(botConversation) ||
+    Predicate.isUndefined(botConversation.target.sessionId) ||
+    botConversation.target._tag !== bot.target._tag
+  ) {
+    return ForkUnavailable.make({
+      reason: "Send a message first to start a session before forking.",
+    });
+  }
+  return ForkReady.make({ chatSessionId: botConversation.id });
+};
+
 export const DrawerClosed = Schema.TaggedStruct("Closed", {});
 export const DrawerWorkTaskDetail = Schema.TaggedStruct("WorkTaskDetail", {
   workTaskId: WorkTaskId,
@@ -937,6 +988,8 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedNewSessionField: { field: NewSessionField, value: Schema.String },
   SubmittedNewSession: {},
   ChatSessionCreated: { session: ChatSession },
+  RequestedForkSession: { chatSessionId: ChatSessionId },
+  ChatSessionForked: { session: ChatSession, copiedTasks: Schema.Array(TaskRecord) },
   RequestedArchiveSession: { chatSessionId: ChatSessionId },
   ChatSessionArchived: { session: ChatSession },
   RequestedResetBotSession: { botId: BotId },
@@ -1188,6 +1241,24 @@ export class CreateChatSession extends Command.Service<CreateChatSession>()(
       return ({ input }) =>
         mapCommand(client.createChatSession(input), (session) =>
           ControlPlaneMessage.ChatSessionCreated({ session }),
+        );
+    }),
+  );
+}
+
+export class ForkChatSession extends Command.Service<ForkChatSession>()(
+  "clankerscode/ui/ForkChatSession",
+  {
+    args: { chatSessionId: ChatSessionId },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ chatSessionId }) =>
+        mapCommand(client.forkChatSession({ chatSessionId }), ({ session, copiedTasks }) =>
+          ControlPlaneMessage.ChatSessionForked({ session, copiedTasks }),
         );
     }),
   );
@@ -1706,6 +1777,7 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   UpdateRole.layer,
   RemoveRole.layer,
   CreateChatSession.layer,
+  ForkChatSession.layer,
   SendToChatSession.layer,
   ArchiveChatSession.layer,
   ResetBotSession.layer,
@@ -2610,6 +2682,21 @@ export const ControlPlaneLogic = Component.define({
         createDialog: closedCreateDialog(),
         error: null,
       }),
+    RequestedForkSession: ($, { chatSessionId }) =>
+      $.evolve({ error: null }).run(ForkChatSession.make({ chatSessionId })),
+    ChatSessionForked: ($, { session, copiedTasks }) => {
+      const tasks = copiedTasks.reduce(upsertById, [...$.model.tasks]);
+      return $.evolve({
+        chatSessions: upsertChatSession($.model.chatSessions, session),
+        tasks,
+        selectedProjectId: session.projectId,
+        selection: SelectionChatSession.make({ chatSessionId: session.id }),
+        sidebarTab: "sessions",
+        collapsedSidebarGroups: $.model.collapsedSidebarGroups.filter((g) => g !== "one_off"),
+        itemEdit: ItemEditClosed.make({}),
+        error: null,
+      });
+    },
     RequestedArchiveSession: ($, { chatSessionId }) =>
       $.run(ArchiveChatSession.make({ chatSessionId })),
     ChatSessionArchived: ($, { session }) =>

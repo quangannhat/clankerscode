@@ -11,6 +11,9 @@ import {
 } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
+  ClaudeForkRequest,
+  GeminiForkRequest,
+  NonBlankString,
   SessionId,
   SessionReady,
   TextDelta,
@@ -866,6 +869,179 @@ describe("GeminiAdapter", () => {
       id: 91,
       result: { outcome: { outcome: "selected", optionId: "allow_once" } },
     });
+  });
+
+  it("forks a Gemini session via ACP initialize -> session/fork and closes the process", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let closed = false;
+
+    const fakeLines = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            sessionCapabilities: { resume: {}, fork: {} },
+            _meta: { antigravity: { systemPrompt: { append: true } } },
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: { sessionId: "gem-fork-1" },
+      }),
+    ];
+
+    const forkedId = await runWithAdapter(
+      () =>
+        makeFakeAcp(fakeLines, {
+          onSend: (msg) => sent.push(msg),
+          onClose: () => {
+            closed = true;
+          },
+        }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* adapter.forkSession!(
+          GeminiForkRequest.make({
+            sessionId: SessionId.make("gem-src-1"),
+            cwd: NonBlankString.make("/tmp/project"),
+            systemPrompt: NonBlankString.make("Be brief."),
+          }),
+        );
+      }),
+    );
+
+    expect(forkedId).toBe("gem-fork-1");
+    expect(closed).toBe(true);
+    expect(sent).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/fork",
+        params: {
+          sessionId: "gem-src-1",
+          cwd: "/tmp/project",
+          mcpServers: [],
+          _meta: { antigravity: { systemPrompt: { append: "Be brief." } } },
+        },
+      },
+    ]);
+  });
+
+  it("refuses Gemini fork when ACP does not advertise fork, returns the same id, or errors", async () => {
+    const noForkCap = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { resume: {} } },
+            },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(noForkCap.reason._tag).toBe("InvalidConfig");
+
+    const sameIdErr = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            result: { sessionId: "gem-src-1" },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(sameIdErr.reason._tag).toBe("TurnFailed");
+
+    const rpcErr = await runWithAdapter(
+      () =>
+        makeFakeAcp([
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            error: { code: -32603, message: "session not found" },
+          }),
+        ]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            GeminiForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(rpcErr.reason._tag).toBe("TurnFailed");
+    expect(rpcErr.reason.message).toContain("session not found");
+
+    const wrongHarness = await runWithAdapter(
+      () => makeFakeAcp([]),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.flip(
+          adapter.forkSession!(
+            ClaudeForkRequest.make({
+              sessionId: SessionId.make("gem-src-1"),
+              cwd: NonBlankString.make("/tmp/project"),
+            }),
+          ),
+        );
+      }),
+    );
+    expect(wrongHarness.reason._tag).toBe("InvalidConfig");
   });
 });
 

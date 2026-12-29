@@ -276,6 +276,21 @@ export const ChatSessionOwner = Schema.Union([
 ]);
 export type ChatSessionOwner = typeof ChatSessionOwner.Type;
 
+/** Where a forked conversation branched from, captured as a snapshot at fork time. */
+export const ForkedFromBot = Schema.TaggedStruct("Bot", {
+  sourceSessionId: ChatSessionId,
+  sourceBotId: BotId,
+  sourceName: NonBlankString,
+  forkedAt: Schema.Finite,
+});
+export const ForkedFromOneOff = Schema.TaggedStruct("OneOff", {
+  sourceSessionId: ChatSessionId,
+  sourceName: NonBlankString,
+  forkedAt: Schema.Finite,
+});
+export const ForkOrigin = Schema.Union([ForkedFromBot, ForkedFromOneOff]);
+export type ForkOrigin = typeof ForkOrigin.Type;
+
 /** First-class conversation/context window decoupled from bot templates. */
 export const ChatSession = Schema.Struct({
   id: ChatSessionId,
@@ -289,11 +304,19 @@ export const ChatSession = Schema.Struct({
   /** The bot's notes as this conversation last saw them; unset until its first turn. */
   notesSeen: Schema.optionalKey(BotNotes),
   contextUsage: Schema.optionalKey(ContextUsage),
+  /** Present when this one-off chat was forked from another conversation. */
+  forkedFrom: Schema.optionalKey(ForkOrigin),
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
 });
 export type ChatSession = typeof ChatSession.Type;
+
+export const ForkChatSessionInput = Schema.Struct({
+  chatSessionId: ChatSessionId,
+  title: Schema.optionalKey(NonBlankString),
+});
+export type ForkChatSessionInput = typeof ForkChatSessionInput.Type;
 
 export const CreateChatSessionInput = Schema.Struct({
   projectId: ProjectId,
@@ -461,14 +484,30 @@ export const ToolCallTrace = Schema.Struct({
 });
 export type ToolCallTrace = typeof ToolCallTrace.Type;
 
+/** Marks a turn copied into a fork from its source conversation at fork time. */
+export const InheritedTurnOrigin = Schema.Struct({
+  sourceTaskId: TaskId,
+  sourceSessionId: ChatSessionId,
+  sourceName: NonBlankString,
+});
+export type InheritedTurnOrigin = typeof InheritedTurnOrigin.Type;
+
 export const TaskRecord = Schema.Struct({
   id: TaskId,
   owner: TaskOwner,
   state: TaskState,
   /** Number of tool calls recorded for this run; set once the run ends. */
   toolCount: Schema.optionalKey(Schema.Int),
+  /** Set on turns copied into a fork from its source conversation. */
+  inheritedFrom: Schema.optionalKey(InheritedTurnOrigin),
 });
 export type TaskRecord = typeof TaskRecord.Type;
+
+export const ForkChatSessionResult = Schema.Struct({
+  session: ChatSession,
+  copiedTasks: Schema.Array(TaskRecord),
+});
+export type ForkChatSessionResult = typeof ForkChatSessionResult.Type;
 
 export const TaskUpdated = Schema.TaggedStruct("TaskUpdated", {
   task: TaskRecord,
@@ -610,6 +649,24 @@ export class ChatSessionNotOneOff extends Schema.TaggedError<ChatSessionNotOneOf
   { chatSessionId: ChatSessionId },
 ) {}
 
+export const ForkRejectionReason = Schema.Literals(["worker_session", "no_harness_session"]);
+export type ForkRejectionReason = typeof ForkRejectionReason.Type;
+
+/** The conversation cannot be forked (e.g., worker session or no harness session yet). */
+export class ChatSessionNotForkable extends Schema.TaggedError<ChatSessionNotForkable>()(
+  "ChatSessionNotForkable",
+  {
+    chatSessionId: ChatSessionId,
+    reason: ForkRejectionReason,
+  },
+) {}
+
+/** Native harness forking failed before the fork was created. */
+export class ForkFailed extends Schema.TaggedError<ForkFailed>()("ForkFailed", {
+  chatSessionId: ChatSessionId,
+  message: Schema.String,
+}) {}
+
 export class AutoTurnLimitReached extends Schema.TaggedError<AutoTurnLimitReached>()(
   "AutoTurnLimitReached",
   { botId: BotId, limit: Schema.Int },
@@ -635,6 +692,8 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       ChatSessionBusy,
       ChatSessionArchived,
       ChatSessionNotOneOff,
+      ChatSessionNotForkable,
+      ForkFailed,
       AutoTurnLimitReached,
     ]),
   },

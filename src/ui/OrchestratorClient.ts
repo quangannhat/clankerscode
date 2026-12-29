@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Predicate, Schedule, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Match, Predicate, Schedule, Schema, Stream } from "effect";
 import type { HttpClient } from "effect/http";
 import { RpcClient, RpcSerialization, RpcTest } from "effect/rpc";
 import type { ApprovalDecision } from "../harness/schema.ts";
@@ -12,6 +12,8 @@ import {
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
+  type ForkChatSessionInput,
+  type ForkChatSessionResult,
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
@@ -61,12 +63,19 @@ const isRoutineError = Schema.is(RoutineError);
 
 const toClientError = (cause: unknown): ClientError => {
   if (isOrchestratorError(cause)) {
-    return new ClientError({
-      message:
-        cause.reason._tag === "BotNotesChanged"
-          ? "The bot changed its notes while you were editing. Copy your text, then cancel and edit again."
-          : cause.reason._tag,
-    });
+    const message = Match.value(cause.reason).pipe(
+      Match.tags({
+        BotNotesChanged: () =>
+          "The bot changed its notes while you were editing. Copy your text, then cancel and edit again.",
+        ForkFailed: (r) => r.message,
+        ChatSessionNotForkable: (r) =>
+          r.reason === "worker_session"
+            ? "Delegated worker sessions cannot be forked."
+            : "Send a message first to start a session before forking.",
+      }),
+      Match.orElse((r) => r._tag),
+    );
+    return new ClientError({ message });
   }
   if (isRoutineError(cause)) {
     return new ClientError({
@@ -99,6 +108,9 @@ export class OrchestratorClient extends Context.Service<
     readonly createChatSession: (
       input: CreateChatSessionInput,
     ) => Effect.Effect<ChatSession, ClientError>;
+    readonly forkChatSession: (
+      input: ForkChatSessionInput,
+    ) => Effect.Effect<ForkChatSessionResult, ClientError>;
     readonly sendToChatSession: (
       input: SendToChatSessionInput,
     ) => Effect.Effect<TaskId, ClientError>;
@@ -176,6 +188,7 @@ export class OrchestratorClient extends Context.Service<
       listChatSessions: () => rpc.ListChatSessions().pipe(Effect.mapError(toClientError)),
       createChatSession: (input) =>
         rpc.CreateChatSession(input).pipe(Effect.mapError(toClientError)),
+      forkChatSession: (input) => rpc.ForkChatSession(input).pipe(Effect.mapError(toClientError)),
       sendToChatSession: (input) =>
         rpc.SendToChatSession(input).pipe(Effect.mapError(toClientError)),
       archiveChatSession: (chatSessionId) =>

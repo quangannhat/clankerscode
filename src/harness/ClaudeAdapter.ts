@@ -1,6 +1,9 @@
 import {
+  forkSession as sdkForkSession,
   query,
   type CanUseTool,
+  type ForkSessionOptions,
+  type ForkSessionResult,
   type Options as ClaudeOptions,
   type PermissionResult,
   type SDKMessage,
@@ -26,6 +29,7 @@ import {
   ToolSucceeded,
   TurnCompleted,
   TurnFailed,
+  type ForkRequest,
   type HarnessEvent,
   type McpServerSpec,
   type PermissionMode,
@@ -43,6 +47,11 @@ export type ClaudeQueryFn = (params: {
   prompt: string;
   options: ClaudeOptions;
 }) => ClaudeQueryHandle;
+
+export type ClaudeForkSessionFn = (
+  sessionId: string,
+  options?: ForkSessionOptions,
+) => Promise<ForkSessionResult>;
 
 const decodeSessionId = Schema.decodeUnknownEffect(SessionId);
 const decodeSubagent = Schema.decodeUnknownEffect(Subagent);
@@ -461,8 +470,43 @@ const mapSdkMessage = Effect.fnUntraced(function* (
   return [];
 });
 
-/** Build a `HarnessAdapter` backed by the Claude Agent SDK `query` function. */
-export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapter["Service"] => ({
+/** Build a `HarnessAdapter` backed by the Claude Agent SDK `query` and `forkSession` functions. */
+export const makeClaudeAdapter = (
+  queryFn: ClaudeQueryFn = query,
+  forkSessionFn: ClaudeForkSessionFn = sdkForkSession,
+): HarnessAdapter["Service"] => ({
+  forkSession: Effect.fn("ClaudeAdapter.forkSession")(function* (request: ForkRequest) {
+    if (request._tag !== "Claude") {
+      return yield* new HarnessError({
+        reason: new InvalidConfig({
+          harness: "claude",
+          message: `ClaudeAdapter cannot fork target "${request._tag}"`,
+        }),
+      });
+    }
+    const options: ForkSessionOptions = { dir: request.cwd };
+    if (Predicate.isNotUndefined(request.title)) {
+      options.title = request.title;
+    }
+    const result = yield* Effect.tryPromise({
+      try: () => forkSessionFn(request.sessionId, options),
+      catch: (cause) =>
+        toTurnFailed(
+          `Failed to fork Claude session: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+        ),
+    });
+    const forkedSessionId = yield* decodeSessionId(result.sessionId).pipe(
+      Effect.mapError((err) =>
+        toTurnFailed(`Invalid sessionId returned by Claude forkSession: ${String(err)}`),
+      ),
+    );
+    if (forkedSessionId === request.sessionId) {
+      return yield* toTurnFailed(
+        "Claude forkSession returned the source sessionId instead of a new session",
+      );
+    }
+    return forkedSessionId;
+  }),
   runTurn: (request, onApproval) => {
     if (request.target._tag !== "Claude") {
       return Stream.fail(
@@ -529,6 +573,8 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
 
 export const makeClaudeAdapterLayer = (
   queryFn: ClaudeQueryFn = query,
-): Layer.Layer<HarnessAdapter> => Layer.succeed(HarnessAdapter, makeClaudeAdapter(queryFn));
+  forkSessionFn: ClaudeForkSessionFn = sdkForkSession,
+): Layer.Layer<HarnessAdapter> =>
+  Layer.succeed(HarnessAdapter, makeClaudeAdapter(queryFn, forkSessionFn));
 
 export const ClaudeAdapterLayer: Layer.Layer<HarnessAdapter> = makeClaudeAdapterLayer();

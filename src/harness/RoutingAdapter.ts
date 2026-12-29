@@ -1,10 +1,16 @@
-import { Effect, Layer, Match } from "effect";
+import { Effect, Layer, Match, Predicate } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { makeClaudeAdapter } from "./ClaudeAdapter.ts";
 import { makeGeminiAdapter, spawnAcpProcess } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import { makeOpenCodeAdapter, spawnOpenCode } from "./OpenCodeAdapter.ts";
-import type { HarnessTarget } from "./schema.ts";
+import {
+  HarnessError,
+  InvalidConfig,
+  type ForkRequest,
+  type HarnessId,
+  type HarnessTarget,
+} from "./schema.ts";
 
 export interface RoutingAdapters {
   readonly claude: HarnessAdapter["Service"];
@@ -12,7 +18,23 @@ export interface RoutingAdapters {
   readonly opencode: HarnessAdapter["Service"];
 }
 
-/** Route `HarnessAdapter.runTurn` exhaustively by `request.target._tag`. */
+const delegateFork = (
+  harness: HarnessId,
+  adapter: HarnessAdapter["Service"],
+  request: ForkRequest,
+) =>
+  Predicate.isNotUndefined(adapter.forkSession)
+    ? adapter.forkSession(request)
+    : Effect.fail(
+        new HarnessError({
+          reason: new InvalidConfig({
+            harness,
+            message: `${harness} adapter does not support forking`,
+          }),
+        }),
+      );
+
+/** Route `HarnessAdapter` operations exhaustively by harness/target. */
 export const makeRoutingAdapter = (adapters: RoutingAdapters): HarnessAdapter["Service"] => ({
   runTurn: (request, onApproval) =>
     Match.type<HarnessTarget>().pipe(
@@ -22,6 +44,14 @@ export const makeRoutingAdapter = (adapters: RoutingAdapters): HarnessAdapter["S
         OpenCode: () => adapters.opencode.runTurn(request, onApproval),
       }),
     )(request.target),
+  forkSession: (request) =>
+    Match.type<ForkRequest>().pipe(
+      Match.tagsExhaustive({
+        Claude: (req) => delegateFork("claude", adapters.claude, req),
+        Gemini: (req) => delegateFork("gemini", adapters.gemini, req),
+        OpenCode: (req) => delegateFork("opencode", adapters.opencode, req),
+      }),
+    )(request),
 });
 
 export const makeRoutingAdapterLayer = (adapters: RoutingAdapters): Layer.Layer<HarnessAdapter> =>

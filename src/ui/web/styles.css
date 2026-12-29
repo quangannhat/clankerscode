@@ -2365,3 +2365,54 @@ button.tool-chip:focus-visible {
 .context-meter-danger .context-meter-fill {
   background: var(--danger);
 }
+
+/* Forked conversations */
+.chip-fork {
+  color: var(--info);
+  border-color: var(--info);
+  background: var(--info-bg);
+}
+
+.fork-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-top: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  font-size: 12px;
+}
+
+.fork-source-link {
+  font-weight: 600;
+  padding: 0;
+}
+
+.turn-group-inherited {
+  opacity: 0.78;
+}
+
+.msg-sender-inherited {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.fork-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+}
+
+.fork-divider::before,
+.fork-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}

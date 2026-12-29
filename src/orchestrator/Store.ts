@@ -446,6 +446,14 @@ export class OrchestratorStore extends Context.Service<
     readonly saveRole: (role: Role) => Effect.Effect<void>;
     readonly deleteRole: (roleId: RoleId) => Effect.Effect<void>;
     readonly saveChatSession: (session: ChatSession) => Effect.Effect<void>;
+    /** Atomically persists a forked chat session along with its copied turns and tool traces. */
+    readonly saveForkedChatSession: (
+      session: ChatSession,
+      copiedTasks: ReadonlyArray<{
+        readonly task: TaskRecord;
+        readonly traces: ReadonlyArray<ToolCallTrace>;
+      }>,
+    ) => Effect.Effect<void>;
     /** Removes a bot with its sessions and their runs. */
     readonly deleteBot: (
       botId: BotId,
@@ -497,6 +505,28 @@ export class OrchestratorStore extends Context.Service<
         saveRole: () => Effect.void,
         deleteRole: () => Effect.void,
         saveChatSession: () => Effect.void,
+        saveForkedChatSession: (_session, copiedTasks) =>
+          Effect.gen(function* () {
+            yield* Ref.update(tasksRef, (m) => {
+              const next = new Map(m);
+              for (const { task } of copiedTasks) {
+                next.set(task.id, task);
+              }
+              return next;
+            });
+            yield* Ref.update(tracesRef, (m) => {
+              const next = new Map(m);
+              for (const { task, traces } of copiedTasks) {
+                if (traces.length > 0) {
+                  next.set(
+                    task.id,
+                    traces.map((trace, seq) => ({ seq, trace })),
+                  );
+                }
+              }
+              return next;
+            });
+          }),
         deleteBot: (botId, chatSessionIds) =>
           Effect.gen(function* () {
             const sessions = new Set(chatSessionIds);
@@ -739,6 +769,39 @@ export class OrchestratorStore extends Context.Service<
               updated_at = excluded.updated_at`.pipe(Effect.orDie);
         });
 
+        const saveForkedChatSession = Effect.fn("OrchestratorStore.sql.saveForkedChatSession")(
+          function* (
+            session: ChatSession,
+            copiedTasks: ReadonlyArray<{
+              readonly task: TaskRecord;
+              readonly traces: ReadonlyArray<ToolCallTrace>;
+            }>,
+          ) {
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const sessionJson = yield* encodeChatSession(session);
+                  yield* sql`INSERT INTO chat_sessions (id, project_id, data, updated_at)
+                    VALUES (${session.id}, ${session.projectId}, ${sessionJson}, ${session.updatedAt})`;
+                  const now = yield* Clock.currentTimeMillis;
+                  for (const { task, traces } of copiedTasks) {
+                    const taskJson = yield* encodeTask(task);
+                    const botId = task.owner._tag === "Bot" ? task.owner.botId : null;
+                    const chatSessionId = task.owner.chatSessionId ?? null;
+                    yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
+                      VALUES (${task.id}, ${botId}, ${chatSessionId}, ${taskJson}, ${now})`;
+                    for (const [seq, trace] of traces.entries()) {
+                      const traceJson = yield* encodeToolCallTrace(trace);
+                      yield* sql`INSERT INTO task_tool_calls (task_id, seq, tool_call_id, data)
+                        VALUES (${task.id}, ${seq}, ${trace.toolCallId}, ${traceJson})`;
+                    }
+                  }
+                }),
+              )
+              .pipe(Effect.orDie);
+          },
+        );
+
         /** Notes the highest run and session numbers so far, before rows go. */
         const keepIdCounters = Effect.gen(function* () {
           yield* sql`INSERT INTO id_counters (prefix, value)
@@ -907,6 +970,7 @@ export class OrchestratorStore extends Context.Service<
           deleteBot,
           deleteChatSession,
           saveChatSession,
+          saveForkedChatSession,
           saveTask,
           saveToolCall,
           loadTaskTrace,

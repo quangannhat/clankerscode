@@ -95,6 +95,33 @@ export const TurnRequest = Schema.Struct({
 });
 export type TurnRequest = typeof TurnRequest.Type;
 
+export const ClaudeForkRequest = Schema.TaggedStruct("Claude", {
+  sessionId: SessionId,
+  cwd: NonBlankString,
+  title: Schema.optionalKey(NonBlankString),
+});
+export type ClaudeForkRequest = typeof ClaudeForkRequest.Type;
+
+export const GeminiForkRequest = Schema.TaggedStruct("Gemini", {
+  sessionId: SessionId,
+  cwd: NonBlankString,
+  systemPrompt: Schema.optionalKey(NonBlankString),
+});
+export type GeminiForkRequest = typeof GeminiForkRequest.Type;
+
+export const OpenCodeForkRequest = Schema.TaggedStruct("OpenCode", {
+  sessionId: SessionId,
+  cwd: NonBlankString,
+});
+export type OpenCodeForkRequest = typeof OpenCodeForkRequest.Type;
+
+export const ForkRequest = Schema.Union([
+  ClaudeForkRequest,
+  GeminiForkRequest,
+  OpenCodeForkRequest,
+]);
+export type ForkRequest = typeof ForkRequest.Type;
+
 export const SessionReady = Schema.TaggedStruct("SessionReady", {
   sessionId: SessionId,
 });

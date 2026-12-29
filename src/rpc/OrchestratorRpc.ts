@@ -11,6 +11,8 @@ import {
   CreateWorkTaskInput,
   DelegateTaskInput,
   DispatchWorkTaskInput,
+  ForkChatSessionInput,
+  ForkChatSessionResult,
   OrchestratorError,
   OrchestratorEvent,
   ProjectConfig,
@@ -91,6 +93,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
   Rpc.make("CreateChatSession", {
     payload: CreateChatSessionInput,
     success: ChatSession,
+    error: OrchestratorError,
+  }),
+  Rpc.make("ForkChatSession", {
+    payload: ForkChatSessionInput,
+    success: ForkChatSessionResult,
     error: OrchestratorError,
   }),
   Rpc.make("SendToChatSession", {

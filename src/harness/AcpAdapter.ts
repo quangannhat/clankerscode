@@ -1,4 +1,5 @@
 import {
+  Duration,
   Effect,
   Fiber,
   Match,
@@ -30,6 +31,7 @@ import {
   ToolSucceeded,
   TurnCompleted,
   TurnFailed,
+  type ForkRequest,
   type HarnessEvent,
   type HarnessTarget,
   type McpServerSpec,
@@ -130,12 +132,16 @@ const InitializeResultSchema = Schema.Struct({
       sessionCapabilities: Schema.optionalKey(
         Schema.Struct({
           resume: Schema.optionalKey(Schema.Unknown),
+          fork: Schema.optionalKey(Schema.Unknown),
         }),
       ),
     }),
   ),
 });
 const decodeInitializeResult = Schema.decodeUnknownEffect(InitializeResultSchema);
+
+const isCapabilityAdvertised = (capability: unknown): boolean =>
+  Predicate.isNotNullish(capability) && capability !== false;
 
 /** How `agy` says it can append a role to its own system prompt. */
 const advertisesSystemPromptAppend = Schema.is(
@@ -853,9 +859,7 @@ const establishSession = Effect.fnUntraced(function* (
   HarnessError
 > {
   if (Predicate.isNotUndefined(existingSessionId)) {
-    const resumeCap = agentCapabilities?.sessionCapabilities?.resume;
-    const supportsResume =
-      Predicate.isNotUndefined(resumeCap) && Predicate.isNotNull(resumeCap) && resumeCap !== false;
+    const supportsResume = isCapabilityAdvertised(agentCapabilities?.sessionCapabilities?.resume);
     const supportsLoad = agentCapabilities?.loadSession === true;
     const method = supportsResume
       ? "session/resume"
@@ -892,14 +896,143 @@ const establishSession = Effect.fnUntraced(function* (
   return { sessionId: setupResult.sessionId, setupResult };
 });
 
+const ACP_FORK_TIMEOUT = Duration.seconds(30);
+
+const failTurnOf =
+  (harness: AcpHarness): FailTurn =>
+  (message) =>
+    new HarnessError({ reason: new TurnFailed({ harness: harness.id, message }) });
+
+const appendSystemPromptMeta = (systemPrompt: string) => ({
+  antigravity: { systemPrompt: { append: systemPrompt } },
+});
+
+/** Starts the agent for the surrounding scope and completes the ACP `initialize` handshake. */
+const startAcp = Effect.fnUntraced(function* (
+  harness: AcpHarness,
+  spawnFn: AcpSpawnFn,
+  cwd: string,
+  toTurnFailed: FailTurn,
+) {
+  const toStartupFailed = (cause: unknown) =>
+    new HarnessError({
+      reason: new StartupFailed({
+        harness: harness.id,
+        message: `Failed to start ${harness.command}: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+      }),
+    });
+  const proc = yield* Effect.try({
+    try: () => spawnFn(cwd),
+    catch: toStartupFailed,
+  }).pipe(Effect.flatMap(Effect.mapError(toStartupFailed)));
+
+  const frameQueue = yield* proc.lines.pipe(
+    Stream.mapError((cause) =>
+      toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
+    ),
+    Stream.map((line) => line.trim()),
+    Stream.filter((line) => line.length > 0),
+    Stream.mapEffect((line) =>
+      decodeJsonRpcLine(line).pipe(
+        Effect.mapError((err) => toTurnFailed(`Invalid ACP JSON-RPC frame: ${String(err)}`)),
+      ),
+    ),
+    Stream.toQueue({ capacity: "unbounded" }),
+  );
+
+  const requestSeqRef = yield* Ref.make(0);
+  const nextId = Ref.updateAndGet(requestSeqRef, (n) => n + 1);
+
+  const initId = yield* nextId;
+  yield* proc.send({
+    jsonrpc: "2.0",
+    id: initId,
+    method: "initialize",
+    params: { protocolVersion: 1, clientCapabilities: {} },
+  });
+  const initRes = yield* waitForResponse(frameQueue, initId, proc, toTurnFailed);
+  const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
+  const agentCapabilities = Option.isSome(initParsed)
+    ? initParsed.value.agentCapabilities
+    : undefined;
+  return { proc, frameQueue, nextId, initRes, agentCapabilities };
+});
+
 /** Build a harness backed by a newline-delimited ACP subprocess. */
 export const makeAcpAdapter = (
   harness: AcpHarness,
   spawnFn: AcpSpawnFn,
 ): HarnessAdapter["Service"] => ({
+  forkSession: Effect.fn("AcpAdapter.forkSession")(function* (request: ForkRequest) {
+    const toTurnFailed = failTurnOf(harness);
+    if (request._tag !== harness.tag) {
+      return yield* new HarnessError({
+        reason: new InvalidConfig({
+          harness: harness.id,
+          message: `${harness.tag}Adapter cannot fork target "${request._tag}"`,
+        }),
+      });
+    }
+
+    return yield* Effect.gen(function* () {
+      const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
+        harness,
+        spawnFn,
+        request.cwd,
+        toTurnFailed,
+      );
+      if (!isCapabilityAdvertised(agentCapabilities?.sessionCapabilities?.fork)) {
+        return yield* new HarnessError({
+          reason: new InvalidConfig({
+            harness: harness.id,
+            message: `This version of ${harness.command} cannot fork conversations`,
+          }),
+        });
+      }
+
+      const params: Record<string, unknown> = {
+        sessionId: request.sessionId,
+        cwd: request.cwd,
+        mcpServers: [],
+      };
+      if (
+        request._tag === "Gemini" &&
+        advertisesSystemPromptAppend(initRes) &&
+        Predicate.isNotUndefined(request.systemPrompt)
+      ) {
+        params._meta = appendSystemPromptMeta(request.systemPrompt);
+      }
+
+      const id = yield* nextId;
+      yield* proc.send({ jsonrpc: "2.0", id, method: "session/fork", params });
+      const response = yield* waitForResponse(frameQueue, id, proc, toTurnFailed);
+      const { sessionId } = yield* decodeSessionSetupResult(response).pipe(
+        Effect.mapError((err) =>
+          toTurnFailed(`Invalid session/fork response from ${harness.command}: ${String(err)}`),
+        ),
+      );
+      if (Predicate.isUndefined(sessionId)) {
+        return yield* toTurnFailed(
+          `Missing sessionId in session/fork response from ${harness.command}`,
+        );
+      }
+      if (sessionId === request.sessionId) {
+        return yield* toTurnFailed(
+          `${harness.command} returned the original conversation instead of a fork`,
+        );
+      }
+      return sessionId;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOrElse({
+        duration: ACP_FORK_TIMEOUT,
+        orElse: () =>
+          Effect.fail(toTurnFailed(`${harness.command} took too long to fork the conversation`)),
+      }),
+    );
+  }),
   runTurn: (request, onApproval) => {
-    const toTurnFailed: FailTurn = (message) =>
-      new HarnessError({ reason: new TurnFailed({ harness: harness.id, message }) });
+    const toTurnFailed = failTurnOf(harness);
     const target = request.target;
     if (target._tag !== harness.tag) {
       return Stream.fail(
@@ -916,17 +1049,12 @@ export const makeAcpAdapter = (
       Effect.gen(function* () {
         const activeSessionRef = yield* Ref.make(Option.none<SessionId>());
 
-        const toStartupFailed = (cause: unknown) =>
-          new HarnessError({
-            reason: new StartupFailed({
-              harness: harness.id,
-              message: `Failed to start ${harness.command}: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
-            }),
-          });
-        const proc = yield* Effect.try({
-          try: () => spawnFn(request.cwd),
-          catch: toStartupFailed,
-        }).pipe(Effect.flatMap(Effect.mapError(toStartupFailed)));
+        const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
+          harness,
+          spawnFn,
+          request.cwd,
+          toTurnFailed,
+        );
 
         // Finalizers run LIFO, so session/cancel is written before the process scope closes.
         yield* Effect.addFinalizer(() =>
@@ -945,36 +1073,6 @@ export const makeAcpAdapter = (
           ),
         );
 
-        const frameQueue = yield* proc.lines.pipe(
-          Stream.mapError((cause) =>
-            toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
-          ),
-          Stream.map((line) => line.trim()),
-          Stream.filter((line) => line.length > 0),
-          Stream.mapEffect((line) =>
-            decodeJsonRpcLine(line).pipe(
-              Effect.mapError((err) => toTurnFailed(`Invalid ACP JSON-RPC frame: ${String(err)}`)),
-            ),
-          ),
-          Stream.toQueue({ capacity: "unbounded" }),
-        );
-
-        const requestSeqRef = yield* Ref.make(0);
-        const nextId = Ref.updateAndGet(requestSeqRef, (n) => n + 1);
-
-        const initId = yield* nextId;
-        yield* proc.send({
-          jsonrpc: "2.0",
-          id: initId,
-          method: "initialize",
-          params: { protocolVersion: 1, clientCapabilities: {} },
-        });
-        const initRes = yield* waitForResponse(frameQueue, initId, proc, toTurnFailed);
-        const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
-        const agentCapabilities = Option.isSome(initParsed)
-          ? initParsed.value.agentCapabilities
-          : undefined;
-
         const systemPrompt = request.systemPrompt;
         const appendsSystemPrompt = advertisesSystemPromptAppend(initRes);
         const sessionParams: Record<string, unknown> = {
@@ -983,7 +1081,7 @@ export const makeAcpAdapter = (
         };
         // Sent on resume too: an unchanged role keeps the prompt cache, an edited one takes effect.
         if (appendsSystemPrompt && Predicate.isNotUndefined(systemPrompt)) {
-          sessionParams._meta = { antigravity: { systemPrompt: { append: systemPrompt } } };
+          sessionParams._meta = appendSystemPromptMeta(systemPrompt);
         }
 
         const sessionReqId = yield* nextId;

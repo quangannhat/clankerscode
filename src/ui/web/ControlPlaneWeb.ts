@@ -15,6 +15,7 @@ import type {
   BotConfig,
   ChatSession,
   ClippedText,
+  ForkOrigin,
   PendingApproval,
   ProjectConfig,
   TaskId,
@@ -39,8 +40,12 @@ import {
   activeRunForWorkTask,
   actorLabel,
   ArchiveChatSession,
+  botForkAvailability,
   type FolderBrowserState,
+  type ForkAvailability,
+  ForkChatSession,
   type NewProjectFormOpen,
+  oneOffForkAvailability,
   avatarCandidates,
   newBotAvatarSeed,
   type NewBotForm,
@@ -532,7 +537,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       chatSessionId: ChatSession["id"],
     ): { mood: ClankerMood; badgeClass: string; badgeText: string } => {
       const sessionTasks = model.tasks.filter(
-        (t) => t.owner._tag === "OneOff" && t.owner.chatSessionId === chatSessionId,
+        (t) =>
+          t.owner._tag === "OneOff" &&
+          t.owner.chatSessionId === chatSessionId &&
+          Predicate.isUndefined(t.inheritedFrom),
       );
       const approvalCount = sessionTasks.reduce(
         (acc, t) => acc + (t.state._tag === "WaitingApproval" ? t.state.approvals.length : 0),
@@ -577,6 +585,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .class("bot-card-chips")
             .children(
               h.span.class("chip").children("one-off"),
+              Predicate.isNotUndefined(session.forkedFrom) &&
+                h.span.class("chip chip-fork").children("fork"),
               h.span.class("chip").children(session.target.model),
               session.mode === "plan" &&
                 (session.target._tag === "OpenCode"
@@ -895,6 +905,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         }),
       )(task.state);
 
+      const inherited = task.inheritedFrom;
       const origin = runOrigins.get(task.id);
       const request = Predicate.isNotUndefined(origin)
         ? h.div.class("msg msg-user").children(
@@ -924,6 +935,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         : h.div
             .class("msg msg-user")
             .children(
+              Predicate.isNotUndefined(inherited) &&
+                h.div
+                  .class("msg-sender msg-sender-inherited")
+                  .children(`From ${inherited.sourceName}`),
               h.div
                 .class("bubble bubble-user")
                 .children(h.h3.class("prompt-heading").children(task.state.prompt)),
@@ -931,7 +946,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
       return h.article
         .key(task.id)
-        .class("turn-group")
+        .class(
+          Predicate.isNotUndefined(inherited) ? "turn-group turn-group-inherited" : "turn-group",
+        )
         .children(
           request,
           h.div.class("msg msg-bot").children(
@@ -3268,6 +3285,69 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         }),
       )(approval.owner);
 
+    const renderForkButton = (availability: ForkAvailability) =>
+      Match.value(availability).pipe(
+        Match.tagsExhaustive({
+          Ready: ({ chatSessionId }) =>
+            h.button
+              .attr("type", "button")
+              .class("btn btn-sm")
+              .attr(
+                "title",
+                "Fork into a new one-off chat (both conversations share the same project files)",
+              )
+              .on("click", ControlPlaneMessage.RequestedForkSession({ chatSessionId }))
+              .children("Fork"),
+          Unavailable: ({ reason }) =>
+            h.button
+              .attr("type", "button")
+              .class("btn btn-sm")
+              .disabled(true)
+              .attr("title", reason)
+              .attr("aria-description", reason)
+              .children("Fork"),
+        }),
+      );
+
+    const renderForkBanner = (origin: ForkOrigin) => {
+      const sourceLabel = Match.value(origin).pipe(
+        Match.tagsExhaustive({
+          Bot: ({ sourceBotId, sourceName }) =>
+            botById.has(sourceBotId)
+              ? h.button
+                  .attr("type", "button")
+                  .class("btn-link fork-source-link")
+                  .on("click", ControlPlaneMessage.SelectedBot({ botId: sourceBotId }))
+                  .children(sourceName)
+              : h.strong.children(sourceName),
+          OneOff: ({ sourceSessionId, sourceName }) => {
+            const src = sessionById.get(sourceSessionId);
+            return Predicate.isNotUndefined(src) && !src.archived && src.owner._tag === "OneOff"
+              ? h.button
+                  .attr("type", "button")
+                  .class("btn-link fork-source-link")
+                  .on(
+                    "click",
+                    ControlPlaneMessage.SelectedChatSession({ chatSessionId: sourceSessionId }),
+                  )
+                  .children(sourceName)
+              : h.strong.children(sourceName);
+          },
+        }),
+      );
+      return h.div
+        .class("fork-banner")
+        .attr("role", "note")
+        .children(
+          h.span.children("Forked from ", sourceLabel, "."),
+          h.span.class("muted-text").children("Both conversations share the same project files."),
+        );
+    };
+
+    const isForking = h.isRunning(ForkChatSession);
+    const inheritedTurns = visibleTurns.filter((t) => Predicate.isNotUndefined(t.inheritedFrom));
+    const ownTurns = visibleTurns.filter((t) => Predicate.isUndefined(t.inheritedFrom));
+
     return h.div.class("app-root").children(
       Predicate.isNotUndefined(firstApproval) &&
         h.div
@@ -3384,6 +3464,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                     : selectedChatSession.id,
                                 ),
                               h.span.class("chip").children("one-off"),
+                              Predicate.isNotUndefined(selectedChatSession.forkedFrom) &&
+                                h.span.class("chip chip-fork").children("fork"),
                               h.span.class("chip").children(selectedChatSession.target.model),
                               h.span
                                 .class(sessionStatus(selectedChatSession.id).badgeClass)
@@ -3391,6 +3473,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             ),
                           h.div.class("row-gap").children(
                             renderContextMeter(selectedChatSession.contextUsage),
+                            renderForkButton(
+                              oneOffForkAvailability(selectedChatSession, model.tasks, isForking),
+                            ),
                             ...renderItemButtons(
                               EditedChatSession.make({ chatSessionId: selectedChatSession.id }),
                               selectedChatSession.owner._tag === "OneOff"
@@ -3427,6 +3512,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                             ),
                             h.div.class("row-gap").children(
                               renderContextMeter(botConversation?.contextUsage),
+                              renderForkButton(
+                                botForkAvailability(
+                                  selectedBot,
+                                  botConversation,
+                                  model.tasks,
+                                  isForking,
+                                ),
+                              ),
                               openBotSessions.length > 0 &&
                                 h.button
                                   .attr("type", "button")
@@ -3452,6 +3545,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                 .class("muted-text")
                                 .children("Select a bot or start a one-off chat"),
                             ),
+                    Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
+                      renderForkBanner(selectedChatSession.forkedFrom),
                     Predicate.isNotUndefined(selectedChatSession)
                       ? renderItemEditPanel(
                           selectedChatSession.owner._tag === "OneOff"
@@ -3483,13 +3578,30 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                   .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
                             h.p.children(
                               Predicate.isNotUndefined(selectedChatSession)
-                                ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
+                                ? Predicate.isNotUndefined(selectedChatSession.forkedFrom)
+                                  ? `Forked from ${selectedChatSession.forkedFrom.sourceName}. Both conversations share the same project files.`
+                                  : "One-off session ready. Send a prompt — it stays separate from your bots' context."
                                 : Predicate.isNotUndefined(selectedBot)
                                   ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
                                   : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
                             ),
                           ),
-                        ...visibleTurns.map(renderSessionTurn),
+                        ...inheritedTurns.map(renderSessionTurn),
+                        Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
+                          inheritedTurns.length > 0 &&
+                          h.div
+                            .class("fork-divider")
+                            .attr("role", "separator")
+                            .attr(
+                              "aria-label",
+                              `Forked from ${selectedChatSession.forkedFrom.sourceName}`,
+                            )
+                            .children(
+                              h.span.children(
+                                `Earlier turns from ${selectedChatSession.forkedFrom.sourceName} · New messages below stay in this fork`,
+                              ),
+                            ),
+                        ...ownTurns.map(renderSessionTurn),
                       ),
                     ),
                   Predicate.isNotNull(model.error) &&

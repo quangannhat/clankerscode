@@ -62,6 +62,11 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       ChatSessionArchived: (r) => `Session ${r.chatSessionId} is archived.`,
       ChatSessionNotOneOff: (r) =>
         `Session ${r.chatSessionId} belongs to a bot; change or delete the bot instead.`,
+      ChatSessionNotForkable: (r) =>
+        r.reason === "worker_session"
+          ? `Session ${r.chatSessionId} is a worker session and cannot be forked.`
+          : `Session ${r.chatSessionId} has no harness session yet and cannot be forked.`,
+      ForkFailed: (r) => `Failed to fork session ${r.chatSessionId}: ${r.message}`,
       AutoTurnLimitReached: (r) =>
         `Bot ${r.botId} reached its automated turn limit (${r.limit}) without human input.`,
     }),

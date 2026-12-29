@@ -192,4 +192,72 @@ describe("OrchestratorRpcs", () => {
     ]);
     expect(outcome.missingTrace._tag).toBe("OrchestratorError");
   });
+
+  it("forks a conversation via ForkChatSession RPC, streams updates, and serves copied tool traces", async () => {
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = req.target.sessionId ?? decodeSessionId("rpc-src-sess");
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-fork-1"),
+            name: "Read",
+            input: { file: "index.ts" },
+          }),
+          ToolSucceeded.make({
+            toolCallId: decodeToolCallId("tc-fork-1"),
+            detail: "export const ok = true;",
+          }),
+          TextDelta.make({ text: `reply:${req.prompt}` }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+      forkSession: (req) => Effect.succeed(decodeSessionId(`forked-${req.sessionId}`)),
+    });
+
+    const serverLayer = OrchestratorRpcHandlersLayer.pipe(
+      Layer.provide(fakeRoutines()),
+      Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provideMerge(Orchestrator.layer),
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+      Layer.provide(NodeServices.layer),
+    );
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(OrchestratorRpcs);
+        const orch = yield* Orchestrator;
+
+        yield* client.RegisterProject(project);
+        const source = yield* client.CreateChatSession({
+          projectId: project.id,
+          title: decodeNonBlank("Original chat"),
+          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          mode: "default",
+        });
+        const srcRunId = yield* client.SendToChatSession({
+          chatSessionId: source.id,
+          prompt: decodeNonBlank("remember cobalt"),
+        });
+        yield* orch.waitTask(srcRunId);
+
+        const forked = yield* client.ForkChatSession({ chatSessionId: source.id });
+        const copiedTrace = yield* client.GetTaskTrace({ taskId: forked.copiedTasks[0]!.id });
+
+        return { forked, copiedTrace };
+      }).pipe(Effect.scoped, Effect.provide(serverLayer)),
+    );
+
+    expect(outcome.forked.session.owner).toEqual({
+      _tag: "OneOff",
+      title: "Fork of Original chat",
+    });
+    expect(outcome.forked.session.target.sessionId).toBe("forked-rpc-src-sess");
+    expect(outcome.forked.session.forkedFrom?._tag).toBe("OneOff");
+    expect(outcome.forked.copiedTasks).toHaveLength(1);
+    expect(outcome.forked.copiedTasks[0]?.inheritedFrom?.sourceName).toBe("Original chat");
+    expect(outcome.copiedTrace).toHaveLength(1);
+    expect(outcome.copiedTrace[0]?.name).toBe("Read");
+  });
 });
