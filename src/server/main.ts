@@ -3,6 +3,7 @@ import { NodeHttpServer, NodeRuntime, NodeServices } from "@effect/platform-node
 import { Config, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 import { rolldown } from "rolldown";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { RoutingAdapterLayer } from "../harness/RoutingAdapter.ts";
 import { NonBlankString } from "../harness/schema.ts";
 import { ORCHESTRATOR_MCP_PATH } from "../mcp/names.ts";
@@ -172,6 +173,8 @@ const ServerLive = Layer.unwrap(
 
     // One database for everything that persists.
     const Database = sqliteDatabase(dbPath);
+    const HarnessInfoLive = HarnessInfo.layerLive(process.cwd());
+    const AdapterLive = RoutingAdapterLayer.pipe(Layer.provide(HarnessInfoLive));
     const OrchestratorLive = Orchestrator.layer.pipe(
       Layer.tap((ctx) =>
         Effect.gen(function* () {
@@ -180,19 +183,18 @@ const ServerLive = Layer.unwrap(
         }).pipe(Effect.provide(ctx)),
       ),
       Layer.provide(OrchestratorStore.layerSql.pipe(Layer.provide(Database))),
-      Layer.provide(RoutingAdapterLayer),
+      Layer.provide(AdapterLive),
+      Layer.provide(HarnessInfoLive),
       Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
     );
 
     const JiraLive = JiraMirror.layer.pipe(Layer.provide(JiraCli.layer), Layer.provide(Database));
-    const RoutinesLive = Routines.layer().pipe(
-      Layer.provide(Database),
-      Layer.provide(RoutingAdapterLayer),
-    );
+    const RoutinesLive = Routines.layer().pipe(Layer.provide(Database), Layer.provide(AdapterLive));
 
     return HttpRouter.serve(Layer.mergeAll(ApiRoutes, WebUiRoutes)).pipe(
       Layer.provide(RoutinesLive),
       Layer.provide(JiraLive),
+      Layer.provide(HarnessInfoLive),
       Layer.provide(OrchestratorLive),
       Layer.provide(
         NodeHttpServer.layer(createServer, {

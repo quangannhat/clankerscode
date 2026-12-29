@@ -1,7 +1,12 @@
 import { Context, Effect, Layer, Match, Predicate, Schedule, Schema, Stream } from "effect";
 import type { HttpClient } from "effect/http";
 import { RpcClient, RpcSerialization, RpcTest } from "effect/rpc";
-import type { ApprovalDecision } from "../harness/schema.ts";
+import type {
+  HarnessCatalog,
+  HarnessCommandList,
+  HarnessUsageSnapshot,
+} from "../harness/controlsSchema.ts";
+import type { ApprovalDecision, HarnessId, NonBlankString } from "../harness/schema.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -170,6 +175,17 @@ export class OrchestratorClient extends Context.Service<
       paused: boolean,
     ) => Effect.Effect<void, ClientError>;
     readonly routinesChanged: Stream.Stream<RoutinesChangedEvent, ClientError>;
+    readonly getHarnessModels: (opts?: {
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessCatalog, ClientError>;
+    readonly getSlashCommands: (input: {
+      readonly harness: HarnessId;
+      readonly cwd: NonBlankString;
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessCommandList, ClientError>;
+    readonly getHarnessUsage: (opts?: {
+      readonly refresh?: boolean;
+    }) => Effect.Effect<HarnessUsageSnapshot, ClientError>;
     readonly events: Stream.Stream<OrchestratorEvent, ClientError>;
   }
 >()("clankerscode/ui/OrchestratorClient") {
@@ -243,6 +259,22 @@ export class OrchestratorClient extends Context.Service<
           Stream.repeat(Schedule.spaced("2 seconds")),
           Stream.retry(Schedule.spaced("2 seconds")),
         ),
+      getHarnessModels: (opts) =>
+        rpc
+          .GetHarnessModels({ refresh: opts?.refresh ?? false })
+          .pipe(Effect.mapError(toClientError)),
+      getSlashCommands: (input) =>
+        rpc
+          .GetSlashCommands({
+            harness: input.harness,
+            cwd: input.cwd,
+            refresh: input.refresh ?? false,
+          })
+          .pipe(Effect.mapError(toClientError)),
+      getHarnessUsage: (opts) =>
+        rpc
+          .GetHarnessUsage({ refresh: opts?.refresh ?? false })
+          .pipe(Effect.mapError(toClientError)),
       events: rpc
         .Events()
         .pipe(

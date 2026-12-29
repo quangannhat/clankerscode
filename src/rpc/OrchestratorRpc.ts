@@ -1,6 +1,11 @@
 import { Schema } from "effect";
 import { Rpc, RpcGroup } from "effect/rpc";
-import { ApprovalDecision } from "../harness/schema.ts";
+import {
+  HarnessCatalog,
+  HarnessCommandList,
+  HarnessUsageSnapshot,
+} from "../harness/controlsSchema.ts";
+import { ApprovalDecision, HarnessId, NonBlankString } from "../harness/schema.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -244,6 +249,18 @@ export class OrchestratorRpcs extends RpcGroup.make(
   Rpc.make("RoutinesChanged", {
     success: RoutinesChangedEvent,
     stream: true,
+  }),
+  Rpc.make("GetHarnessModels", {
+    payload: { refresh: Schema.Boolean },
+    success: HarnessCatalog,
+  }),
+  Rpc.make("GetSlashCommands", {
+    payload: { harness: HarnessId, cwd: NonBlankString, refresh: Schema.Boolean },
+    success: HarnessCommandList,
+  }),
+  Rpc.make("GetHarnessUsage", {
+    payload: { refresh: Schema.Boolean },
+    success: HarnessUsageSnapshot,
   }),
   Rpc.make("Events", {
     success: OrchestratorEvent,

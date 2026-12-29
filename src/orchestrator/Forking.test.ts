@@ -16,6 +16,8 @@ import {
 import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ClaudeModel,
+  GeminiModel,
   ContextUsage,
   ContextUsageUpdated,
   HarnessError,
@@ -57,7 +59,7 @@ const makeBot = (overrides?: Partial<BotConfig>): BotConfig =>
     id: BotId.make("bot-lead"),
     projectId: project.id,
     name: NonBlankString.make("@lead"),
-    target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+    target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
     role: BotOwnRole.make({
       mode: "default",
       workerSetup: "slim",
@@ -139,7 +141,7 @@ describe("Conversation forking", () => {
         const source = yield* orch.createChatSession({
           projectId: project.id,
           title: NonBlankString.make("Refactor plan"),
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
           mode: "plan",
           systemPrompt: NonBlankString.make("Review only."),
         });
@@ -378,7 +380,7 @@ describe("Conversation forking", () => {
         const freshChat = yield* orch.createChatSession({
           projectId: project.id,
           title: NonBlankString.make("Empty chat"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const noSessionErr = yield* Effect.flip(
@@ -492,7 +494,7 @@ describe("Conversation forking", () => {
         const source = yield* orch.createChatSession({
           projectId: project.id,
           title: NonBlankString.make("Source"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const t1 = yield* orch.sendToChatSession({
@@ -570,7 +572,7 @@ describe("Conversation forking", () => {
           const srcChat = yield* orch.createChatSession({
             projectId: project.id,
             title: NonBlankString.make("Alpha"),
-            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
             mode: "default",
           });
           const srcChatRun = yield* orch.sendToChatSession({
@@ -696,7 +698,7 @@ describe("Conversation forking", () => {
           const source = yield* orch.createChatSession({
             projectId: project.id,
             title: NonBlankString.make("Keeper"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           const runId = yield* orch.sendToChatSession({
@@ -718,7 +720,11 @@ describe("Conversation forking", () => {
           id: "sess-legacy",
           projectId: project.id,
           owner: { _tag: "OneOff", title: "Legacy chat" },
-          target: { _tag: "Claude", model: "claude-sonnet-5-6", sessionId: "old-claude-1" },
+          target: {
+            _tag: "Claude",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
+            sessionId: "old-claude-1",
+          },
           cwd: project.cwd,
           mode: "default",
           archived: false,
@@ -771,7 +777,7 @@ describe("Conversation forking", () => {
         id: "sess-old",
         projectId: project.id,
         owner: { _tag: "OneOff", title: "Old" },
-        target: { _tag: "Gemini", model: "gemini-4-neon" },
+        target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
         cwd: project.cwd,
         mode: "plan",
         createdAt: 1,
@@ -839,7 +845,7 @@ describe("Conversation forking", () => {
         yield* orch.updateBot({
           botId: bot.id,
           name: bot.name,
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         const sameHarnessFork = yield* orch.forkChatSession({ chatSessionId: botSession.id });
 
@@ -847,13 +853,13 @@ describe("Conversation forking", () => {
         const chatA = yield* orch.createChatSession({
           projectId: project.id,
           title: NonBlankString.make("Chat A"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const chatB = yield* orch.createChatSession({
           projectId: project.id,
           title: NonBlankString.make("Chat B"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         yield* orch.waitTask(
@@ -881,7 +887,7 @@ describe("Conversation forking", () => {
         yield* orch.updateBot({
           botId: bot.id,
           name: bot.name,
-          target: { _tag: "Gemini", model: "gemini-4-neon" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
         });
         const crossHarnessErr = yield* Effect.flip(
           orch.forkChatSession({ chatSessionId: botSession.id }),

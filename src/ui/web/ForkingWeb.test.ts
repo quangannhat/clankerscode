@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import { Story, type Locator } from "effect/ui/testing";
-import { NonBlankString, SessionId, ToolCallId } from "../../harness/schema.ts";
+import {
+  ClaudeModel,
+  GeminiModel,
+  NonBlankString,
+  SessionId,
+  ToolCallId,
+} from "../../harness/schema.ts";
 import { STARTER_ROLES } from "../../orchestrator/roles.ts";
 import {
   BotConfig,
@@ -44,7 +50,7 @@ const bot = BotConfig.make({
   id: BotId.make("bot-builder"),
   projectId: project.id,
   name: NonBlankString.make("@builder"),
-  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+  target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
   role: BotOwnRole.make({ mode: "default", workerSetup: "slim" }),
   notes: "",
 });
@@ -80,7 +86,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: BotSessionOwner.make({ botId: bot.id }),
           target: {
             _tag: "Claude",
-            model: "claude-sonnet-5-6",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: SessionId.make("claude-s1"),
           },
           cwd: project.cwd,
@@ -116,7 +122,7 @@ describe("ControlPlaneWeb forking", () => {
         // 3. Bot switched to a different harness since its last session -> Fork disabled until a turn runs.
         const switchedBot = BotConfig.make({
           ...bot,
-          target: { _tag: "Gemini", model: "gemini-4-neon" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
         });
         const switchedScene = yield* HtmlScene.make(ControlPlaneWeb, {});
         switchedScene.resolve(
@@ -145,7 +151,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: BotSessionOwner.make({ botId: bot.id }),
           target: {
             _tag: "Claude",
-            model: "claude-sonnet-5-6",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: SessionId.make("claude-s1"),
           },
           cwd: project.cwd,
@@ -191,7 +197,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: OneOffSessionOwner.make({ title: NonBlankString.make("Fork of @builder") }),
           target: {
             _tag: "Claude",
-            model: "claude-sonnet-5-6",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: SessionId.make("claude-fork-1"),
           },
           cwd: project.cwd,
@@ -277,7 +283,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: OneOffSessionOwner.make({ title: NonBlankString.make("Fork of Deleted chat") }),
           target: {
             _tag: "Gemini",
-            model: "gemini-4-neon",
+            model: GeminiModel.make("gemini-4-neon"),
             sessionId: SessionId.make("gem-fork-1"),
           },
           cwd: project.cwd,
@@ -343,7 +349,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: OneOffSessionOwner.make({ title: NonBlankString.make("Original") }),
           target: {
             _tag: "Claude",
-            model: "claude-sonnet-5-6",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: SessionId.make("c-1"),
           },
           cwd: project.cwd,
@@ -359,7 +365,7 @@ describe("ControlPlaneWeb forking", () => {
           owner: OneOffSessionOwner.make({ title: NonBlankString.make("Fork of Original") }),
           target: {
             _tag: "Claude",
-            model: "claude-sonnet-5-6",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: SessionId.make("c-2"),
           },
           cwd: project.cwd,

@@ -2,14 +2,25 @@ import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { Story } from "effect/ui/testing";
+import {
+  HarnessCommandsReady,
+  HarnessUsageAvailable,
+  HarnessUsageSnapshot,
+  HarnessUsageUnavailable,
+  SlashCommandOption,
+  usageWarningsOf,
+} from "../harness/controlsSchema.ts";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { STARTER_ROLES } from "../orchestrator/roles.ts";
 import {
+  NonBlankString,
   SessionId,
   SessionReady,
   TextDelta,
   ToolCallId,
   TurnCompleted,
+  UsageWindow,
 } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
@@ -23,6 +34,7 @@ import {
   BotConfig,
   ChatSession,
   ProjectConfig,
+  RateLimitObserved,
   RoleId,
   TaskId,
   TaskRecord,
@@ -61,9 +73,12 @@ import {
   UpdateChatSession,
   ImportJiraIssues,
   LinkJiraProject,
+  LoadHarnessModels,
+  LoadHarnessUsage,
   LoadJiraLinks,
   LoadJiraProjects,
   LoadJiraStatuses,
+  LoadSlashCommands,
   SyncJiraCopies,
   UnlinkJiraProject,
   LoadSnapshot,
@@ -75,6 +90,7 @@ import {
   DispatchWorkTask,
   ResolveApproval,
   UpdateWorkTask,
+  activeSlashMenu,
 } from "./ControlPlaneLogic.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
@@ -131,7 +147,12 @@ describe("ControlPlaneLogic", () => {
           }),
         );
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
-        expect(s.subscriptions).toEqual(["orchestrator-events", "jira-copies", "routines-changed"]);
+        expect(s.subscriptions).toEqual([
+          "orchestrator-events",
+          "jira-copies",
+          "routines-changed",
+          "harness-models-init",
+        ]);
 
         // Blank prompt is ignored
         s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "   " })).send(
@@ -256,7 +277,8 @@ describe("ControlPlaneLogic", () => {
         expect(s.pending).toHaveLength(0);
         s.send(ControlPlaneMessage.ChangedEditName({ value: " @renamed " }))
           .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-helium" }))
-          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/gemini-9" }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Bogus/gemini-9" }))
+          .send(ControlPlaneMessage.PickedEditModel({ value: "Gemini/   " }))
           .send(ControlPlaneMessage.SubmittedEdit())
           .expectExact(UpdateBot);
         expect(s.pending[0]?.command.args).toEqual({
@@ -631,7 +653,9 @@ describe("ControlPlaneLogic", () => {
           },
         });
 
-        s.send(ControlPlaneMessage.ChangedNewBotField({ field: "harness", value: "gemini" }))
+        s.send(
+          ControlPlaneMessage.ChangedNewBotField({ field: "model", value: "Gemini/gemini-4-neon" }),
+        )
           .send(
             ControlPlaneMessage.ChangedNewBotField({
               field: "systemPrompt",
@@ -800,6 +824,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
     const rpcServerLayer = OrchestratorRpcHandlersLayer.pipe(
       Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -1720,6 +1745,130 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
             ControlPlaneMessage.LoadedTaskTrace({ taskId: retryId, traces: [] }),
           );
         expect(s.model.toolTraces[retryId]?.loadStatus).toBe("loaded");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("loads slash commands lazily per harness+cwd, navigates/accepts/dismisses, and gates usage refresh to the Usage view", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot, geminiBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+
+        // Typing '/' triggers LoadSlashCommands once for (claude, /tmp/project).
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/" })).expectExact(LoadSlashCommands);
+        expect(s.pending[0]?.command.args).toEqual({
+          harness: "claude",
+          cwd: mainProject.cwd,
+          refresh: false,
+        });
+        s.resolve(
+          LoadSlashCommands,
+          ControlPlaneMessage.LoadedSlashCommands({
+            harness: "claude",
+            cwd: mainProject.cwd,
+            list: HarnessCommandsReady.make({
+              commands: [
+                SlashCommandOption.make({
+                  name: NonBlankString.make("compact"),
+                  description: "Compact conversation",
+                }),
+                SlashCommandOption.make({
+                  name: NonBlankString.make("code-review"),
+                  description: "Review diff",
+                }),
+              ],
+              fetchedAt: 100,
+            }),
+          }),
+        );
+
+        // Filtering and cycling selection works; cached commands do not re-fetch.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
+        expect(s.pending).toHaveLength(0);
+        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
+          "compact",
+          "code-review",
+        ]);
+        s.send(ControlPlaneMessage.MovedSlashSelection({ delta: 1 }));
+        expect(activeSlashMenu(s.model).activeIndex).toBe(1);
+        s.send(ControlPlaneMessage.AcceptedSlashCommand());
+        expect(s.model.prompt).toBe("/code-review ");
+        expect(activeSlashMenu(s.model).open).toBe(false);
+
+        // Escape dismisses; ordinary text never opens the menu.
+        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/c" }));
+        expect(activeSlashMenu(s.model).open).toBe(true);
+        s.send(ControlPlaneMessage.DismissedSlashMenu());
+        expect(activeSlashMenu(s.model).open).toBe(false);
+
+        // Usage view refreshes on open and enables usage-view-refresh ONLY while open.
+        expect(s.subscriptions).not.toContain("usage-view-refresh");
+        s.send(ControlPlaneMessage.SelectedUsageView()).expectExact(LoadHarnessUsage);
+        expect(s.subscriptions).toContain("usage-view-refresh");
+        s.resolve(
+          LoadHarnessUsage,
+          ControlPlaneMessage.LoadedHarnessUsage({
+            usage: HarnessUsageSnapshot.make({
+              claude: HarnessUsageAvailable.make({
+                windows: [
+                  UsageWindow.make({
+                    id: NonBlankString.make("five_hour"),
+                    label: NonBlankString.make("5-hour session"),
+                    usedPercent: 30,
+                    limitHit: false,
+                  }),
+                ],
+                plan: NonBlankString.make("Team"),
+                checkedAt: 500,
+              }),
+              gemini: HarnessUsageUnavailable.make({
+                reason: NonBlankString.make("Sign in with Google."),
+                checkedAt: 500,
+              }),
+            }),
+          }),
+        );
+
+        // Leaving Usage view removes the refresh subscription (zero background polling).
+        s.send(ControlPlaneMessage.SelectedProject({ projectId: mainProject.id }));
+        expect(s.subscriptions).not.toContain("usage-view-refresh");
+
+        // Live RateLimitObserved updates harnessUsage and triggers warnings at >= 80%.
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: RateLimitObserved.make({
+              harness: "claude",
+              window: UsageWindow.make({
+                id: NonBlankString.make("five_hour"),
+                label: NonBlankString.make("5-hour session"),
+                usedPercent: 85,
+                resetsAt: 1800000000000,
+                limitHit: false,
+              }),
+              observedAt: 600,
+            }),
+          }),
+        );
+        expect(usageWarningsOf(s.model.harnessUsage)).toHaveLength(1);
+
+        // Manual model refresh dispatches LoadHarnessModels({ refresh: true }).
+        s.send(ControlPlaneMessage.RequestedRefreshModels()).expectExact(LoadHarnessModels);
+        expect(s.pending[0]?.command.args).toEqual({ refresh: true });
+        s.resolve(
+          LoadHarnessModels,
+          ControlPlaneMessage.LoadedHarnessModels({ catalog: s.model.harnessCatalog }),
+        );
       }).pipe(Effect.scoped),
     );
   });

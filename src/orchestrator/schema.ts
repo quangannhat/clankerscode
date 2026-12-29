@@ -11,6 +11,8 @@ import {
   SessionSetup,
   Subagent,
   ToolCallId,
+  UsageHarnessId,
+  UsageWindow,
 } from "../harness/schema.ts";
 
 export const ProjectId = Schema.NonEmptyString.pipe(Schema.brand("ProjectId"));
@@ -556,12 +558,18 @@ export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
 export const BotSaved = Schema.TaggedStruct("BotSaved", { bot: BotConfig });
 export const RoleSaved = Schema.TaggedStruct("RoleSaved", { role: Role });
 export const RoleRemoved = Schema.TaggedStruct("RoleRemoved", { roleId: RoleId });
+export const RateLimitObserved = Schema.TaggedStruct("RateLimitObserved", {
+  harness: UsageHarnessId,
+  window: UsageWindow,
+  observedAt: Schema.Finite,
+});
 
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
   BotSaved,
   RoleSaved,
   RoleRemoved,
+  RateLimitObserved,
   WorkTaskUpdated,
   ChatSessionUpdated,
   TaskTextDelta,

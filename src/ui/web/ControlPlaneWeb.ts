@@ -2,13 +2,23 @@ import { Match, Option, Predicate, Schema } from "effect";
 import { Html } from "effect/ui/html";
 import { Dialog, DialogTrigger } from "effect/ui/kit";
 import {
-  ClaudeModel,
+  type HarnessModelStatus,
+  type HarnessUsageStatus,
+  displayNameForTarget,
+  formatResetTime,
+  isSavedModelMissing,
+  resolveEffectiveThinking,
+  SUBSCRIPTION_LABELS,
+  harnessIdOfTarget,
+  usageWarningsOf,
+} from "../../harness/controlsSchema.ts";
+import {
   type ContextUsage,
-  type NonBlankString,
-  GeminiModel,
-  type HarnessId,
+  type UsageHarnessId,
   type HarnessTarget,
+  type NonBlankString,
   type Subagent,
+  type ThinkingLevel,
 } from "../../harness/schema.ts";
 import { botGear, NO_GEAR, sharedRoleOf } from "../../orchestrator/roles.ts";
 import type {
@@ -38,6 +48,7 @@ import {
 } from "../../orchestrator/schema.ts";
 import {
   activeRunForWorkTask,
+  activeSlashMenu,
   actorLabel,
   ArchiveChatSession,
   botForkAvailability,
@@ -69,6 +80,8 @@ import {
   DispatchWorkTask,
   ImportJiraIssues,
   LinkJiraProject,
+  LoadHarnessModels,
+  LoadHarnessUsage,
   LoadRoutines,
   ResetBotSession,
   DeleteChatSession,
@@ -108,6 +121,16 @@ const decodeWorkTaskStatus = Schema.decodeUnknownOption(WorkTaskStatus);
 const JIRA_DIALOG_ID = "jira-dialog";
 const ROLES_DIALOG_ID = "roles-dialog";
 const CREATE_DIALOG_ID = "create-dialog";
+const SLASH_MENU_ID = "slash-command-listbox";
+const slashOptionId = (name: string): string => `slash-command-opt-${name}`;
+
+const THINKING_LABELS: Readonly<Record<ThinkingLevel, string>> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
 
 const HAT_LABELS: Record<RoleGear["hat"], string> = {
   none: "No hat",
@@ -388,6 +411,122 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .class("new-bot-role-summary")
         .children("OpenCode settings control which tools ask for approval.");
 
+    const renderModelAndThinkingPicker = (opts: {
+      readonly target: HarnessTarget;
+      readonly modelLabel: string;
+      readonly onModelChange: (value: string) => ControlPlaneMessage;
+      readonly onThinkingChange: (value: string) => ControlPlaneMessage;
+      readonly compact?: boolean;
+    }) => {
+      const catalog = model.harnessCatalog;
+      const thinking = resolveEffectiveThinking(catalog, opts.target);
+      const missingModel = isSavedModelMissing(catalog, opts.target);
+      const renderGroupOptions = (tag: HarnessTarget["_tag"], status: HarnessModelStatus) => {
+        const list = status.models;
+        const hasSaved = opts.target._tag === tag && !list.some((m) => m.id === opts.target.model);
+        const savedLabel =
+          status._tag === "Ready" ? `${opts.target.model} (no longer offered)` : opts.target.model;
+        return [
+          ...list.map((m) =>
+            h.option.key(`${tag}/${m.id}`).attr("value", `${tag}/${m.id}`).children(m.displayName),
+          ),
+          ...(hasSaved
+            ? [
+                h.option
+                  .key(`${tag}/${opts.target.model}`)
+                  .attr("value", `${tag}/${opts.target.model}`)
+                  .children(savedLabel),
+              ]
+            : []),
+        ];
+      };
+      const groups = [
+        { tag: "Claude", harness: "claude" },
+        { tag: "Gemini", harness: "gemini" },
+        { tag: "OpenCode", harness: "opencode" },
+      ] as const;
+      const fallbackNotes = groups.flatMap(({ harness }) => {
+        const status = catalog[harness];
+        return status._tag === "Fallback" && status.fetchedAt > 0
+          ? [`${SUBSCRIPTION_LABELS[harness]}: ${status.reason}`]
+          : [];
+      });
+
+      return h.div
+        .class(opts.compact === true ? "model-picker-inline" : "model-picker-block")
+        .children(
+          h.div.class("form-row model-picker-row").children(
+            h.select
+              .attr("aria-label", opts.modelLabel)
+              .value(targetChoice(opts.target))
+              .on("change", ({ value }) => opts.onModelChange(value))
+              .children(
+                ...groups.map(({ tag, harness }) =>
+                  h.optgroup
+                    .key(tag)
+                    .attr("label", SUBSCRIPTION_LABELS[harness])
+                    .children(...renderGroupOptions(tag, catalog[harness])),
+                ),
+              ),
+            thinking.supported.length > 0
+              ? h.select
+                  .attr("aria-label", "Thinking")
+                  .value(thinking.effective ?? thinking.saved)
+                  .on("change", ({ value }) => opts.onThinkingChange(value))
+                  .children(
+                    ...thinking.supported.map((level) =>
+                      h.option
+                        .key(level)
+                        .attr("value", level)
+                        .children(`Thinking: ${THINKING_LABELS[level]}`),
+                    ),
+                  )
+              : h.select
+                  .attr("aria-label", "Thinking")
+                  .disabled(true)
+                  .value("")
+                  .children(h.option.attr("value", "").children("Thinking: Off")),
+            h.button
+              .attr("type", "button")
+              .class("btn btn-sm")
+              .attr("aria-label", "Refresh models")
+              .attr("title", "Refresh model lists from harnesses")
+              .disabled(h.isRunning(LoadHarnessModels))
+              .on("click", ControlPlaneMessage.RequestedRefreshModels())
+              .children(h.isRunning(LoadHarnessModels) ? "…" : "↻"),
+          ),
+          missingModel &&
+            h.p
+              .class("model-warn-note")
+              .children(`Saved model "${opts.target.model}" is no longer offered by this harness.`),
+          thinking.clamped &&
+            Predicate.isNotUndefined(thinking.effective) &&
+            h.p
+              .class("model-hint-note")
+              .children(
+                `Using ${THINKING_LABELS[thinking.effective]} thinking (${THINKING_LABELS[thinking.saved]} is not supported by this model).`,
+              ),
+          ...fallbackNotes.map((note, idx) =>
+            h.p
+              .key(`fallback-${idx}`)
+              .class("model-hint-note")
+              .children(`${note} (using defaults)`),
+          ),
+        );
+    };
+
+    const renderThinkingChip = (target: HarnessTarget) => {
+      const thinking = resolveEffectiveThinking(model.harnessCatalog, target);
+      if (Predicate.isUndefined(thinking.effective)) return false;
+      const label = thinking.clamped
+        ? `${thinking.effective} (from ${thinking.saved})`
+        : thinking.effective;
+      const title = thinking.clamped
+        ? `Thinking: ${THINKING_LABELS[thinking.effective]} (saved as ${THINKING_LABELS[thinking.saved]}, clamped to nearest supported level)`
+        : `Thinking: ${THINKING_LABELS[thinking.effective]}`;
+      return h.span.class("chip chip-thinking").attr("title", title).children(label);
+    };
+
     /** Under the header: the rename and model form, or the delete question. */
     const renderItemEditPanel = (label: string, current: HarnessTarget) =>
       Match.value(shownEdit).pipe(
@@ -403,34 +542,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .attr("aria-label", "Name")
                   .value(edit.name)
                   .on("input", ({ value }) => ControlPlaneMessage.ChangedEditName({ value })),
-                h.select
-                  .attr("aria-label", "Model")
-                  .value(targetChoice(edit.target))
-                  .on("change", ({ value }) => ControlPlaneMessage.PickedEditModel({ value }))
-                  .children(
-                    h.optgroup
-                      .attr("label", "Claude")
-                      .children(
-                        ...ClaudeModel.literals.map((m) =>
-                          h.option.key(`Claude/${m}`).attr("value", `Claude/${m}`).children(m),
-                        ),
-                      ),
-                    h.optgroup
-                      .attr("label", "Gemini")
-                      .children(
-                        ...GeminiModel.literals.map((m) =>
-                          h.option.key(`Gemini/${m}`).attr("value", `Gemini/${m}`).children(m),
-                        ),
-                      ),
-                    h.optgroup
-                      .attr("label", "OpenCode")
-                      .children(
-                        h.option.attr("value", "OpenCode/default").children("OpenCode-managed"),
-                        current._tag === "OpenCode" &&
-                          current.model !== "default" &&
-                          h.option.attr("value", targetChoice(current)).children(current.model),
-                      ),
-                  ),
+                renderModelAndThinkingPicker({
+                  target: edit.target,
+                  modelLabel: "Model",
+                  onModelChange: (value) => ControlPlaneMessage.PickedEditModel({ value }),
+                  onThinkingChange: (value) => ControlPlaneMessage.PickedEditThinking({ value }),
+                  compact: true,
+                }),
                 edit.target._tag === "OpenCode" && openCodePermissionNote(),
                 edit.target._tag !== current._tag &&
                   h.span
@@ -526,7 +644,17 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 ...Option.toArray(
                   Option.map(roleLabel, (label) => h.span.class("bot-role").children(label)),
                 ),
-                h.span.class("bot-card-model").children(bot.target.model),
+                h.span.class("bot-card-model").children(
+                  (() => {
+                    const thinking = resolveEffectiveThinking(model.harnessCatalog, bot.target);
+                    const base = Predicate.isNotUndefined(thinking.effective)
+                      ? `${bot.target.model} · ${thinking.effective}`
+                      : bot.target.model;
+                    return isSavedModelMissing(model.harnessCatalog, bot.target)
+                      ? `${base} (not offered)`
+                      : base;
+                  })(),
+                ),
               ),
           ),
           h.span.id(descId("status")).class(status.badgeClass).children(status.badgeText),
@@ -588,6 +716,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               Predicate.isNotUndefined(session.forkedFrom) &&
                 h.span.class("chip chip-fork").children("fork"),
               h.span.class("chip").children(session.target.model),
+              renderThinkingChip(session.target),
+              isSavedModelMissing(model.harnessCatalog, session.target) &&
+                h.span.class("badge badge-warn").children("not offered"),
               session.mode === "plan" &&
                 (session.target._tag === "OpenCode"
                   ? h.span.class("chip").children("plan")
@@ -1000,9 +1131,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       return "none";
     };
 
+    const usageWarnings = usageWarningsOf(model.harnessUsage);
+
     const renderProjectRail = () => {
       const isFormOpen = model.newProjectForm._tag === "Open";
       const onRoutines = model.workspaceArea === "routines";
+      const onUsage = model.workspaceArea === "usage";
+      const hasUsageLimitHit = usageWarnings.some((w) => w.window.limitHit);
       return h.nav
         .attr("aria-label", "Projects")
         .class("project-rail")
@@ -1018,9 +1153,28 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             )
             .on("click", ControlPlaneMessage.SelectedRoutinesView())
             .children("⏱"),
+          h.button
+            .attr("type", "button")
+            .attr("aria-label", "Usage & limits")
+            .attr("aria-current", onUsage ? "true" : undefined)
+            .attr("title", "Subscription usage & limits")
+            .class(onUsage ? "rail-tile rail-usage rail-tile-active" : "rail-tile rail-usage")
+            .on("click", ControlPlaneMessage.SelectedUsageView())
+            .children(
+              "◔",
+              usageWarnings.length > 0 &&
+                h.span
+                  .class(
+                    hasUsageLimitHit
+                      ? "rail-pulse rail-pulse-danger"
+                      : "rail-pulse rail-pulse-warn",
+                  )
+                  .attr("aria-hidden", "true"),
+            ),
           h.span.class("rail-divider").attr("aria-hidden", "true"),
           ...model.projects.map((project) => {
-            const isSelected = !onRoutines && project.id === model.selectedProjectId && !isFormOpen;
+            const isSelected =
+              !onRoutines && !onUsage && project.id === model.selectedProjectId && !isFormOpen;
             const pulse = projectPulse(project.id);
             const pulseText =
               pulse === "warn" ? ", needs you" : pulse === "info" ? ", bots working" : "";
@@ -1045,7 +1199,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .attr("aria-expanded", isFormOpen ? "true" : "false")
             .attr("title", "New project")
             .class(
-              !onRoutines && isFormOpen
+              !onRoutines && !onUsage && isFormOpen
                 ? "rail-tile rail-add rail-tile-active"
                 : "rail-tile rail-add",
             )
@@ -1094,6 +1248,172 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 .attr("title", formatTimestamp(routine.nextRunAt))
                 .children(`Next ${formatTimeUntil(routine.nextRunAt)}`),
           ),
+        );
+    };
+
+    const renderUsageSubscriptionCard = (
+      harness: UsageHarnessId,
+      status: HarnessUsageStatus | undefined,
+    ) => {
+      const title = SUBSCRIPTION_LABELS[harness];
+      return h.article
+        .key(harness)
+        .class("usage-card")
+        .attr("aria-label", title)
+        .children(
+          h.header
+            .class("usage-card-head")
+            .children(
+              h.div
+                .class("row-gap")
+                .children(
+                  h.h3.class("usage-card-title").children(title),
+                  Predicate.isNotUndefined(status) &&
+                    status._tag === "Available" &&
+                    Predicate.isNotUndefined(status.plan) &&
+                    h.span.class("chip").children(status.plan),
+                ),
+              Predicate.isNotUndefined(status) &&
+                status.checkedAt > 0 &&
+                h.span
+                  .class("muted-text usage-checked")
+                  .children(`Read ${formatTimestamp(status.checkedAt)}`),
+            ),
+          Predicate.isUndefined(status)
+            ? h.p.attr("role", "status").class("muted-text").children("Loading usage…")
+            : Match.type<HarnessUsageStatus>().pipe(
+                Match.tagsExhaustive({
+                  Unavailable: ({ reason }) =>
+                    h.div
+                      .class("usage-unavailable")
+                      .children(
+                        h.span.class("badge badge-muted").children("Unavailable"),
+                        h.p.class("muted-text").children(reason),
+                      ),
+                  Available: ({ windows }) =>
+                    h.div.class("usage-windows").children(
+                      ...windows.map((win) => {
+                        const pct = Math.min(100, Math.max(0, Math.round(win.usedPercent)));
+                        const tone = win.limitHit
+                          ? " usage-meter-danger"
+                          : pct >= 80
+                            ? " usage-meter-warn"
+                            : "";
+                        return h.div
+                          .key(win.id)
+                          .class("usage-window")
+                          .children(
+                            h.div
+                              .class("usage-window-head")
+                              .children(
+                                h.span.class("usage-window-label").children(win.label),
+                                h.span
+                                  .class(
+                                    win.limitHit
+                                      ? "badge badge-danger"
+                                      : pct >= 80
+                                        ? "badge badge-warn"
+                                        : "usage-window-pct",
+                                  )
+                                  .children(
+                                    win.limitHit ? `${pct}% · Limit reached` : `${pct}% used`,
+                                  ),
+                              ),
+                            h.div
+                              .class(`usage-meter${tone}`)
+                              .attr("role", "progressbar")
+                              .attr("aria-label", `${title} ${win.label}`)
+                              .attr("aria-valuemin", "0")
+                              .attr("aria-valuemax", "100")
+                              .attr("aria-valuenow", String(pct))
+                              .children(
+                                h.span.class("usage-meter-fill").attr("style", `width: ${pct}%`),
+                              ),
+                            (Predicate.isNotUndefined(win.resetsAt) || win.usedPercent === 0) &&
+                              h.span
+                                .class("muted-text usage-reset")
+                                .children(
+                                  Predicate.isNotUndefined(win.resetsAt)
+                                    ? `Resets ${formatResetTime(win.resetsAt)}`
+                                    : "Window has not started",
+                                ),
+                          );
+                      }),
+                    ),
+                }),
+              )(status),
+        );
+    };
+
+    const renderUsageSidebar = () => {
+      const refreshing = h.isRunning(LoadHarnessUsage);
+      const summaryRow = (harness: UsageHarnessId, status: HarnessUsageStatus | undefined) => {
+        const badge = Predicate.isUndefined(status)
+          ? { cls: "badge badge-muted", text: "Loading…" }
+          : status._tag === "Unavailable"
+            ? { cls: "badge badge-muted", text: "Unavailable" }
+            : status.windows.some((w) => w.limitHit)
+              ? { cls: "badge badge-danger", text: "Limit hit" }
+              : status.windows.some((w) => w.usedPercent >= 80)
+                ? { cls: "badge badge-warn", text: "High" }
+                : { cls: "badge badge-ok", text: "OK" };
+        return h.div
+          .key(harness)
+          .class("usage-sidebar-row")
+          .children(
+            h.span.class("bot-name").children(SUBSCRIPTION_LABELS[harness]),
+            h.span.class(badge.cls).children(badge.text),
+          );
+      };
+      return h.div.class("project-pane").children(
+        h.header.class("project-head").children(
+          h.div.class("routine-head-row").children(
+            h.h2.class("project-title").children("Usage & limits"),
+            h.button
+              .attr("type", "button")
+              .class("btn btn-sm")
+              .disabled(refreshing)
+              .on("click", ControlPlaneMessage.RequestedRefreshUsage())
+              .children(refreshing ? "Refreshing…" : "Refresh"),
+          ),
+        ),
+        h.div
+          .class("sidebar-list")
+          .children(
+            summaryRow("claude", model.harnessUsage?.claude),
+            summaryRow("gemini", model.harnessUsage?.gemini),
+          ),
+      );
+    };
+
+    const renderUsageMainView = () => {
+      const refreshing = h.isRunning(LoadHarnessUsage);
+      return h.section
+        .attr("aria-label", "Usage & limits")
+        .class("task-view")
+        .children(
+          h.header.class("chat-header").children(
+            h.div.class("chat-header-row").children(
+              h.strong.class("chat-title").children("Usage & limits"),
+              h.button
+                .attr("type", "button")
+                .class("btn btn-sm")
+                .disabled(refreshing)
+                .on("click", ControlPlaneMessage.RequestedRefreshUsage())
+                .children(refreshing ? "Refreshing…" : "Refresh"),
+            ),
+          ),
+          h.div
+            .class("usage-grid")
+            .children(
+              renderUsageSubscriptionCard("claude", model.harnessUsage?.claude),
+              renderUsageSubscriptionCard("gemini", model.harnessUsage?.gemini),
+              h.p
+                .class("muted-text")
+                .children(
+                  "OpenCode doesn't report usage. Check the provider you signed in to OpenCode with.",
+                ),
+            ),
         );
     };
 
@@ -2557,26 +2877,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     };
 
     const renderNewBotFormFields = (form: NewBotForm) => {
-      const {
-        harnessValue,
-        models,
-      }: { readonly harnessValue: HarnessId; readonly models: ReadonlyArray<string> } =
-        Match.type<HarnessTarget>().pipe(
-          Match.tagsExhaustive({
-            Claude: () => ({
-              harnessValue: "claude" as const,
-              models: ClaudeModel.literals,
-            }),
-            Gemini: () => ({
-              harnessValue: "gemini" as const,
-              models: GeminiModel.literals,
-            }),
-            OpenCode: (): { harnessValue: HarnessId; models: ReadonlyArray<string> } => ({
-              harnessValue: "opencode",
-              models: ["default"],
-            }),
-          }),
-        )(form.target);
       return h.form
         .class("create-dialog-form")
         .on("submit", ControlPlaneMessage.SubmittedNewBot())
@@ -2589,33 +2889,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               ControlPlaneMessage.ChangedNewBotField({ field: "name", value }),
             ),
           renderAvatarPicker(form),
-          h.div.class("form-row").children(
-            h.select
-              .attr("aria-label", "Harness")
-              .value(harnessValue)
-              .on("change", ({ value }) =>
-                ControlPlaneMessage.ChangedNewBotField({ field: "harness", value }),
-              )
-              .children(
-                h.option.attr("value", "claude").children("Claude"),
-                h.option.attr("value", "gemini").children("Gemini"),
-                h.option.attr("value", "opencode").children("OpenCode"),
-              ),
-            h.select
-              .attr("aria-label", "Model")
-              .value(form.target.model)
-              .on("change", ({ value }) =>
-                ControlPlaneMessage.ChangedNewBotField({ field: "model", value }),
-              )
-              .children(
-                ...models.map((m) =>
-                  h.option
-                    .key(m)
-                    .attr("value", m)
-                    .children(m === "default" ? "OpenCode-managed" : m),
-                ),
-              ),
-          ),
+          renderModelAndThinkingPicker({
+            target: form.target,
+            modelLabel: "Model",
+            onModelChange: (value) =>
+              ControlPlaneMessage.ChangedNewBotField({ field: "model", value }),
+            onThinkingChange: (value) =>
+              ControlPlaneMessage.ChangedNewBotField({ field: "thinkingLevel", value }),
+          }),
           form.target._tag === "OpenCode" && openCodePermissionNote(),
           h.div.class("form-row").children(
             h.select
@@ -2731,26 +3012,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const renderNewSessionFormFields = (form: NewSessionForm) => {
       const projectName =
         model.projects.find((p) => p.id === form.projectId)?.name ?? form.projectId;
-      const {
-        harnessValue,
-        models,
-      }: { readonly harnessValue: HarnessId; readonly models: ReadonlyArray<string> } =
-        Match.type<HarnessTarget>().pipe(
-          Match.tagsExhaustive({
-            Claude: () => ({
-              harnessValue: "claude" as const,
-              models: ClaudeModel.literals,
-            }),
-            Gemini: () => ({
-              harnessValue: "gemini" as const,
-              models: GeminiModel.literals,
-            }),
-            OpenCode: (): { harnessValue: HarnessId; models: ReadonlyArray<string> } => ({
-              harnessValue: "opencode",
-              models: ["default"],
-            }),
-          }),
-        )(form.target);
       return h.form
         .attr("aria-label", `New one-off chat in ${projectName}`)
         .class("create-dialog-form")
@@ -2763,43 +3024,24 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .on("input", ({ value }) =>
               ControlPlaneMessage.ChangedNewSessionField({ field: "title", value }),
             ),
-          h.div.class("form-row").children(
-            h.select
-              .attr("aria-label", "Chat harness")
-              .value(harnessValue)
-              .on("change", ({ value }) =>
-                ControlPlaneMessage.ChangedNewSessionField({ field: "harness", value }),
-              )
-              .children(
-                h.option.attr("value", "claude").children("Claude"),
-                h.option.attr("value", "gemini").children("Gemini"),
-                h.option.attr("value", "opencode").children("OpenCode"),
-              ),
-            h.select
-              .attr("aria-label", "Chat mode")
-              .value(form.mode)
-              .on("change", ({ value }) =>
-                ControlPlaneMessage.ChangedNewSessionField({ field: "mode", value }),
-              )
-              .children(
-                h.option.attr("value", "default").children("default"),
-                h.option.attr("value", "auto").children("auto"),
-                h.option.attr("value", "plan").children("plan"),
-              ),
-          ),
-          h.select
-            .attr("aria-label", "Chat model")
-            .value(form.target.model)
-            .on("change", ({ value }) =>
+          renderModelAndThinkingPicker({
+            target: form.target,
+            modelLabel: "Chat model",
+            onModelChange: (value) =>
               ControlPlaneMessage.ChangedNewSessionField({ field: "model", value }),
+            onThinkingChange: (value) =>
+              ControlPlaneMessage.ChangedNewSessionField({ field: "thinkingLevel", value }),
+          }),
+          h.select
+            .attr("aria-label", "Chat mode")
+            .value(form.mode)
+            .on("change", ({ value }) =>
+              ControlPlaneMessage.ChangedNewSessionField({ field: "mode", value }),
             )
             .children(
-              ...models.map((m) =>
-                h.option
-                  .key(m)
-                  .attr("value", m)
-                  .children(m === "default" ? "OpenCode-managed" : m),
-              ),
+              h.option.attr("value", "default").children("default"),
+              h.option.attr("value", "auto").children("auto"),
+              h.option.attr("value", "plan").children("plan"),
             ),
           form.target._tag === "OpenCode" && openCodePermissionNote(),
           Predicate.isNotNull(model.error) &&
@@ -3397,65 +3639,104 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 .children("Inspect"),
             ),
           ),
+      model.workspaceArea !== "usage" &&
+        (() => {
+          const top = usageWarnings[0];
+          if (Predicate.isUndefined(top)) return false as const;
+          const who = top.harness === "claude" ? "Claude" : "Antigravity";
+          const pct = Math.round(top.window.usedPercent);
+          const resetPart = Predicate.isNotUndefined(top.window.resetsAt)
+            ? ` · resets ${formatResetTime(top.window.resetsAt)}`
+            : "";
+          const morePart = usageWarnings.length > 1 ? ` (+${usageWarnings.length - 1} more)` : "";
+          const summary = top.window.limitHit
+            ? `${who} ${top.window.label} limit reached${resetPart}${morePart}`
+            : `${who} ${top.window.label} at ${pct}%${resetPart}${morePart}`;
+          return h.div
+            .attr("role", "status")
+            .attr("aria-label", "Usage limit warning")
+            .class(top.window.limitHit ? "usage-warn-bar usage-warn-bar-danger" : "usage-warn-bar")
+            .children(
+              h.span.class("usage-warn-text").children(summary),
+              h.button
+                .attr("type", "button")
+                .class("btn btn-sm")
+                .on("click", ControlPlaneMessage.SelectedUsageView())
+                .children("Usage & limits"),
+            );
+        })(),
       h.main.class("shell").children(
         renderProjectRail(),
         h.aside
-          .attr("aria-label", model.workspaceArea === "routines" ? "Routines" : "Project")
+          .attr(
+            "aria-label",
+            model.workspaceArea === "routines"
+              ? "Routines"
+              : model.workspaceArea === "usage"
+                ? "Usage & limits"
+                : "Project",
+          )
           .class("sidebar")
           .children(
             model.workspaceArea === "routines"
               ? renderRoutinesSidebar()
-              : model.newProjectForm._tag === "Open"
-                ? renderNewProjectForm(model.newProjectForm)
-                : Predicate.isNotUndefined(selectedProject)
-                  ? renderProjectSidebar(selectedProject)
-                  : h.div
-                      .class("empty-chat")
-                      .children(
-                        h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                        h.p.children("No projects yet. Pick a folder to start one."),
-                        h.button
-                          .attr("type", "button")
-                          .class("btn btn-primary")
-                          .on("click", ControlPlaneMessage.ToggledNewProjectForm())
-                          .children("New project"),
-                      ),
+              : model.workspaceArea === "usage"
+                ? renderUsageSidebar()
+                : model.newProjectForm._tag === "Open"
+                  ? renderNewProjectForm(model.newProjectForm)
+                  : Predicate.isNotUndefined(selectedProject)
+                    ? renderProjectSidebar(selectedProject)
+                    : h.div
+                        .class("empty-chat")
+                        .children(
+                          h.img
+                            .class("mascot")
+                            .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                          h.p.children("No projects yet. Pick a folder to start one."),
+                          h.button
+                            .attr("type", "button")
+                            .class("btn btn-primary")
+                            .on("click", ControlPlaneMessage.ToggledNewProjectForm())
+                            .children("New project"),
+                        ),
           ),
         model.workspaceArea === "routines"
           ? renderRoutineMainView()
-          : model.sidebarTab === "tasks"
-            ? Predicate.isNotUndefined(selectedWorkTask)
-              ? renderWorkTaskReadOnlyView(selectedWorkTask)
+          : model.workspaceArea === "usage"
+            ? renderUsageMainView()
+            : model.sidebarTab === "tasks"
+              ? Predicate.isNotUndefined(selectedWorkTask)
+                ? renderWorkTaskReadOnlyView(selectedWorkTask)
+                : h.section
+                    .attr("aria-label", "Tasks")
+                    .class("task-view")
+                    .children(
+                      h.header
+                        .class("chat-header")
+                        .children(
+                          h.div
+                            .class("chat-header-row")
+                            .children(h.strong.class("chat-title").children("Tasks")),
+                        ),
+                      Predicate.isNotNull(model.error) &&
+                        h.p.attr("role", "alert").class("error-banner").children(model.error),
+                      h.div
+                        .class("empty-chat")
+                        .children(
+                          h.img
+                            .class("mascot")
+                            .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                          "Create a task with + Task and hand it to a bot. Review its report here, accept it, or send it back with a comment. Select a task in the sidebar to inspect it.",
+                        ),
+                    )
               : h.section
                   .attr("aria-label", "Tasks")
-                  .class("task-view")
+                  .class("chat")
                   .children(
-                    h.header
-                      .class("chat-header")
-                      .children(
-                        h.div
-                          .class("chat-header-row")
-                          .children(h.strong.class("chat-title").children("Tasks")),
-                      ),
-                    Predicate.isNotNull(model.error) &&
-                      h.p.attr("role", "alert").class("error-banner").children(model.error),
-                    h.div
-                      .class("empty-chat")
-                      .children(
-                        h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                        "Create a task with + Task and hand it to a bot. Review its report here, accept it, or send it back with a comment. Select a task in the sidebar to inspect it.",
-                      ),
-                  )
-            : h.section
-                .attr("aria-label", "Tasks")
-                .class("chat")
-                .children(
-                  h.header.class("chat-header").children(
-                    Predicate.isNotUndefined(selectedChatSession)
-                      ? h.div.class("chat-header-row").children(
-                          h.div
-                            .class("row-gap")
-                            .children(
+                    h.header.class("chat-header").children(
+                      Predicate.isNotUndefined(selectedChatSession)
+                        ? h.div.class("chat-header-row").children(
+                            h.div.class("row-gap").children(
                               h.strong
                                 .class("chat-title")
                                 .children(
@@ -3466,177 +3747,315 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                               h.span.class("chip").children("one-off"),
                               Predicate.isNotUndefined(selectedChatSession.forkedFrom) &&
                                 h.span.class("chip chip-fork").children("fork"),
-                              h.span.class("chip").children(selectedChatSession.target.model),
+                              h.span
+                                .class("chip")
+                                .attr(
+                                  "title",
+                                  `${SUBSCRIPTION_LABELS[harnessIdOfTarget(selectedChatSession.target)]} · ${displayNameForTarget(model.harnessCatalog, selectedChatSession.target)}`,
+                                )
+                                .children(selectedChatSession.target.model),
+                              renderThinkingChip(selectedChatSession.target),
+                              isSavedModelMissing(
+                                model.harnessCatalog,
+                                selectedChatSession.target,
+                              ) &&
+                                h.span
+                                  .class("badge badge-warn")
+                                  .children("Model no longer offered"),
                               h.span
                                 .class(sessionStatus(selectedChatSession.id).badgeClass)
                                 .children(sessionStatus(selectedChatSession.id).badgeText),
                             ),
-                          h.div.class("row-gap").children(
-                            renderContextMeter(selectedChatSession.contextUsage),
-                            renderForkButton(
-                              oneOffForkAvailability(selectedChatSession, model.tasks, isForking),
-                            ),
-                            ...renderItemButtons(
-                              EditedChatSession.make({ chatSessionId: selectedChatSession.id }),
-                              selectedChatSession.owner._tag === "OneOff"
-                                ? selectedChatSession.owner.title
-                                : selectedChatSession.id,
-                            ),
-                            h.button
-                              .attr("type", "button")
-                              .class("btn btn-sm")
-                              .disabled(h.isRunning(ArchiveChatSession))
-                              .on(
-                                "click",
-                                ControlPlaneMessage.RequestedArchiveSession({
-                                  chatSessionId: selectedChatSession.id,
-                                }),
-                              )
-                              .children("Close chat"),
-                          ),
-                        )
-                      : Predicate.isNotUndefined(selectedBot)
-                        ? h.div.class("chat-header-row").children(
                             h.div.class("row-gap").children(
-                              clankerAvatar(h, {
-                                seed: avatarSeedOf(selectedBot.id),
-                                gear: gearOf(selectedBot.id),
-                                mood: selectedBotMood,
-                                size: "lg",
-                              }),
-                              h.strong.class("chat-title").children(selectedBot.name),
-                              h.span
-                                .class(botStatus(selectedBot.id).badgeClass)
-                                .children(botStatus(selectedBot.id).badgeText),
-                              h.span.class("chip").children(selectedBot.target.model),
-                            ),
-                            h.div.class("row-gap").children(
-                              renderContextMeter(botConversation?.contextUsage),
+                              renderContextMeter(selectedChatSession.contextUsage),
                               renderForkButton(
-                                botForkAvailability(
-                                  selectedBot,
-                                  botConversation,
-                                  model.tasks,
-                                  isForking,
-                                ),
+                                oneOffForkAvailability(selectedChatSession, model.tasks, isForking),
                               ),
-                              openBotSessions.length > 0 &&
-                                h.button
-                                  .attr("type", "button")
-                                  .class("btn btn-sm")
-                                  .disabled(h.isRunning(ResetBotSession))
-                                  .on(
-                                    "click",
-                                    ControlPlaneMessage.RequestedResetBotSession({
-                                      botId: selectedBot.id,
-                                    }),
-                                  )
-                                  .children("Reset session"),
                               ...renderItemButtons(
-                                EditedBot.make({ botId: selectedBot.id }),
-                                selectedBot.name,
+                                EditedChatSession.make({ chatSessionId: selectedChatSession.id }),
+                                selectedChatSession.owner._tag === "OneOff"
+                                  ? selectedChatSession.owner.title
+                                  : selectedChatSession.id,
                               ),
+                              h.button
+                                .attr("type", "button")
+                                .class("btn btn-sm")
+                                .disabled(h.isRunning(ArchiveChatSession))
+                                .on(
+                                  "click",
+                                  ControlPlaneMessage.RequestedArchiveSession({
+                                    chatSessionId: selectedChatSession.id,
+                                  }),
+                                )
+                                .children("Close chat"),
                             ),
                           )
-                        : h.div
-                            .class("chat-header-row")
-                            .children(
-                              h.span
-                                .class("muted-text")
-                                .children("Select a bot or start a one-off chat"),
-                            ),
-                    Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
-                      renderForkBanner(selectedChatSession.forkedFrom),
-                    Predicate.isNotUndefined(selectedChatSession)
-                      ? renderItemEditPanel(
-                          selectedChatSession.owner._tag === "OneOff"
-                            ? selectedChatSession.owner.title
-                            : selectedChatSession.id,
-                          selectedChatSession.target,
-                        )
-                      : Predicate.isNotUndefined(selectedBot) &&
-                          renderItemEditPanel(selectedBot.name, selectedBot.target),
-                  ),
-                  // Scrolls from the bottom (see .messages). Keyed so each conversation opens on
-                  // its latest turn instead of inheriting the last one's scroll position.
-                  h.div
-                    .key(selectedChatSession?.id ?? selectedBot?.id ?? "none")
-                    .class("messages")
-                    .children(
-                      h.div.class("messages-inner").children(
-                        visibleTurns.length === 0 &&
-                          h.div.class("empty-chat").children(
-                            Predicate.isNotUndefined(selectedBot)
-                              ? clankerAvatar(h, {
+                        : Predicate.isNotUndefined(selectedBot)
+                          ? h.div.class("chat-header-row").children(
+                              h.div.class("row-gap").children(
+                                clankerAvatar(h, {
                                   seed: avatarSeedOf(selectedBot.id),
                                   gear: gearOf(selectedBot.id),
                                   mood: selectedBotMood,
-                                  size: "xl",
-                                })
-                              : h.img
-                                  .class("mascot")
-                                  .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                            h.p.children(
-                              Predicate.isNotUndefined(selectedChatSession)
-                                ? Predicate.isNotUndefined(selectedChatSession.forkedFrom)
-                                  ? `Forked from ${selectedChatSession.forkedFrom.sourceName}. Both conversations share the same project files.`
-                                  : "One-off session ready. Send a prompt — it stays separate from your bots' context."
-                                : Predicate.isNotUndefined(selectedBot)
-                                  ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
-                                  : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
-                            ),
-                          ),
-                        ...inheritedTurns.map(renderSessionTurn),
-                        Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
-                          inheritedTurns.length > 0 &&
-                          h.div
-                            .class("fork-divider")
-                            .attr("role", "separator")
-                            .attr(
-                              "aria-label",
-                              `Forked from ${selectedChatSession.forkedFrom.sourceName}`,
+                                  size: "lg",
+                                }),
+                                h.strong.class("chat-title").children(selectedBot.name),
+                                h.span
+                                  .class(botStatus(selectedBot.id).badgeClass)
+                                  .children(botStatus(selectedBot.id).badgeText),
+                                h.span
+                                  .class("chip")
+                                  .attr(
+                                    "title",
+                                    `${SUBSCRIPTION_LABELS[harnessIdOfTarget(selectedBot.target)]} · ${displayNameForTarget(model.harnessCatalog, selectedBot.target)}`,
+                                  )
+                                  .children(selectedBot.target.model),
+                                renderThinkingChip(selectedBot.target),
+                                isSavedModelMissing(model.harnessCatalog, selectedBot.target) &&
+                                  h.span
+                                    .class("badge badge-warn")
+                                    .children("Model no longer offered"),
+                              ),
+                              h.div.class("row-gap").children(
+                                renderContextMeter(botConversation?.contextUsage),
+                                renderForkButton(
+                                  botForkAvailability(
+                                    selectedBot,
+                                    botConversation,
+                                    model.tasks,
+                                    isForking,
+                                  ),
+                                ),
+                                openBotSessions.length > 0 &&
+                                  h.button
+                                    .attr("type", "button")
+                                    .class("btn btn-sm")
+                                    .disabled(h.isRunning(ResetBotSession))
+                                    .on(
+                                      "click",
+                                      ControlPlaneMessage.RequestedResetBotSession({
+                                        botId: selectedBot.id,
+                                      }),
+                                    )
+                                    .children("Reset session"),
+                                ...renderItemButtons(
+                                  EditedBot.make({ botId: selectedBot.id }),
+                                  selectedBot.name,
+                                ),
+                              ),
                             )
-                            .children(
-                              h.span.children(
-                                `Earlier turns from ${selectedChatSession.forkedFrom.sourceName} · New messages below stay in this fork`,
+                          : h.div
+                              .class("chat-header-row")
+                              .children(
+                                h.span
+                                  .class("muted-text")
+                                  .children("Select a bot or start a one-off chat"),
+                              ),
+                      Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
+                        renderForkBanner(selectedChatSession.forkedFrom),
+                      Predicate.isNotUndefined(selectedChatSession)
+                        ? renderItemEditPanel(
+                            selectedChatSession.owner._tag === "OneOff"
+                              ? selectedChatSession.owner.title
+                              : selectedChatSession.id,
+                            selectedChatSession.target,
+                          )
+                        : Predicate.isNotUndefined(selectedBot) &&
+                            renderItemEditPanel(selectedBot.name, selectedBot.target),
+                    ),
+                    // Scrolls from the bottom (see .messages). Keyed so each conversation opens on
+                    // its latest turn instead of inheriting the last one's scroll position.
+                    h.div
+                      .key(selectedChatSession?.id ?? selectedBot?.id ?? "none")
+                      .class("messages")
+                      .children(
+                        h.div.class("messages-inner").children(
+                          visibleTurns.length === 0 &&
+                            h.div.class("empty-chat").children(
+                              Predicate.isNotUndefined(selectedBot)
+                                ? clankerAvatar(h, {
+                                    seed: avatarSeedOf(selectedBot.id),
+                                    gear: gearOf(selectedBot.id),
+                                    mood: selectedBotMood,
+                                    size: "xl",
+                                  })
+                                : h.img
+                                    .class("mascot")
+                                    .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                              h.p.children(
+                                Predicate.isNotUndefined(selectedChatSession)
+                                  ? Predicate.isNotUndefined(selectedChatSession.forkedFrom)
+                                    ? `Forked from ${selectedChatSession.forkedFrom.sourceName}. Both conversations share the same project files.`
+                                    : "One-off session ready. Send a prompt — it stays separate from your bots' context."
+                                  : Predicate.isNotUndefined(selectedBot)
+                                    ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
+                                    : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
                               ),
                             ),
-                        ...ownTurns.map(renderSessionTurn),
-                      ),
-                    ),
-                  Predicate.isNotNull(model.error) &&
-                    h.p.attr("role", "alert").class("error-banner").children(model.error),
-                  h.form
-                    .class("composer")
-                    .on("submit", ControlPlaneMessage.SubmittedPrompt())
-                    .children(
-                      h.input
-                        .attr("aria-label", "Prompt")
-                        .attr(
-                          "placeholder",
-                          Predicate.isNotUndefined(selectedChatSession)
-                            ? `Message ${selectedChatSession.owner._tag === "OneOff" ? selectedChatSession.owner.title : selectedChatSession.id}...`
-                            : Predicate.isNotUndefined(selectedBot)
-                              ? `Message ${selectedBot.name}...`
-                              : "Select a bot or chat to send a message...",
-                        )
-                        .class("composer-input")
-                        .value(model.prompt)
-                        .on("input", ({ value }) =>
-                          ControlPlaneMessage.ChangedPrompt({ prompt: value }),
+                          ...inheritedTurns.map(renderSessionTurn),
+                          Predicate.isNotUndefined(selectedChatSession?.forkedFrom) &&
+                            inheritedTurns.length > 0 &&
+                            h.div
+                              .class("fork-divider")
+                              .attr("role", "separator")
+                              .attr(
+                                "aria-label",
+                                `Forked from ${selectedChatSession.forkedFrom.sourceName}`,
+                              )
+                              .children(
+                                h.span.children(
+                                  `Earlier turns from ${selectedChatSession.forkedFrom.sourceName} · New messages below stay in this fork`,
+                                ),
+                              ),
+                          ...ownTurns.map(renderSessionTurn),
                         ),
-                      h.button
-                        .attr("type", "submit")
-                        .class("btn btn-primary")
-                        .disabled(
-                          (Predicate.isUndefined(selectedBot) &&
-                            Predicate.isUndefined(selectedChatSession)) ||
-                            h.isRunning(DelegateTask) ||
-                            h.isRunning(SendToChatSession),
-                        )
-                        .children("Send"),
-                    ),
-                ),
+                      ),
+                    Predicate.isNotNull(model.error) &&
+                      h.p.attr("role", "alert").class("error-banner").children(model.error),
+                    (() => {
+                      const slashMenu = activeSlashMenu(model);
+                      return h.div.class("composer-wrap").children(
+                        slashMenu.open &&
+                          h.div.class("slash-menu").children(
+                            slashMenu.loading
+                              ? h.p
+                                  .attr("role", "status")
+                                  .class("slash-menu-note")
+                                  .children("Loading slash commands…")
+                              : Predicate.isNotUndefined(slashMenu.unavailableReason)
+                                ? h.p
+                                    .attr("role", "status")
+                                    .class("slash-menu-note")
+                                    .children(slashMenu.unavailableReason)
+                                : slashMenu.matches.length === 0
+                                  ? h.p
+                                      .attr("role", "status")
+                                      .class("slash-menu-note")
+                                      .children("No matching commands")
+                                  : h.ul
+                                      .id(SLASH_MENU_ID)
+                                      .attr("role", "listbox")
+                                      .attr("aria-label", "Slash commands")
+                                      .class("slash-menu-list")
+                                      .children(
+                                        ...slashMenu.matches.map((cmd, idx) => {
+                                          const isActive = idx === slashMenu.activeIndex;
+                                          return h.li
+                                            .key(cmd.name)
+                                            .id(slashOptionId(cmd.name))
+                                            .attr("role", "option")
+                                            .attr("aria-selected", isActive ? "true" : "false")
+                                            .class(
+                                              isActive
+                                                ? "slash-option slash-option-active"
+                                                : "slash-option",
+                                            )
+                                            .on(
+                                              "click",
+                                              ControlPlaneMessage.PickedSlashCommand({
+                                                name: cmd.name,
+                                              }),
+                                            )
+                                            .children(
+                                              h.span
+                                                .class("slash-option-head")
+                                                .children(
+                                                  h.span
+                                                    .class("slash-option-name")
+                                                    .children(`/${cmd.name}`),
+                                                  Predicate.isNotUndefined(cmd.argumentHint) &&
+                                                    h.span
+                                                      .class("slash-option-hint")
+                                                      .children(cmd.argumentHint),
+                                                ),
+                                              cmd.description.length > 0 &&
+                                                h.span
+                                                  .class("slash-option-desc")
+                                                  .children(cmd.description),
+                                            );
+                                        }),
+                                      ),
+                          ),
+                        h.form
+                          .class("composer")
+                          .on("submit", ControlPlaneMessage.SubmittedPrompt())
+                          .children(
+                            (() => {
+                              const listboxRendered =
+                                slashMenu.open &&
+                                !slashMenu.loading &&
+                                Predicate.isUndefined(slashMenu.unavailableReason) &&
+                                slashMenu.matches.length > 0;
+                              const activeCmd = listboxRendered
+                                ? slashMenu.matches[slashMenu.activeIndex]
+                                : undefined;
+                              return h.input
+                                .attr("aria-label", "Prompt")
+                                .attr("role", slashMenu.open ? "combobox" : undefined)
+                                .attr("aria-haspopup", slashMenu.open ? "listbox" : undefined)
+                                .attr("aria-autocomplete", slashMenu.open ? "list" : undefined)
+                                .attr("aria-expanded", slashMenu.open ? "true" : undefined)
+                                .attr("aria-controls", listboxRendered ? SLASH_MENU_ID : undefined)
+                                .attr(
+                                  "aria-activedescendant",
+                                  Predicate.isNotUndefined(activeCmd)
+                                    ? slashOptionId(activeCmd.name)
+                                    : undefined,
+                                )
+                                .attr(
+                                  "placeholder",
+                                  Predicate.isNotUndefined(selectedChatSession)
+                                    ? `Message ${selectedChatSession.owner._tag === "OneOff" ? selectedChatSession.owner.title : selectedChatSession.id}...`
+                                    : Predicate.isNotUndefined(selectedBot)
+                                      ? `Message ${selectedBot.name}...`
+                                      : "Select a bot or chat to send a message...",
+                                )
+                                .class("composer-input")
+                                .value(model.prompt)
+                                .on("input", ({ value }) =>
+                                  ControlPlaneMessage.ChangedPrompt({ prompt: value }),
+                                )
+                                .on(
+                                  "keydown",
+                                  ({ key, alt, ctrl, meta, shift, composing }) => {
+                                    if (!slashMenu.open || composing || alt || ctrl || meta) {
+                                      return undefined;
+                                    }
+                                    if (key === "ArrowDown") {
+                                      return ControlPlaneMessage.MovedSlashSelection({ delta: 1 });
+                                    }
+                                    if (key === "ArrowUp") {
+                                      return ControlPlaneMessage.MovedSlashSelection({ delta: -1 });
+                                    }
+                                    if (key === "Escape") {
+                                      return ControlPlaneMessage.DismissedSlashMenu();
+                                    }
+                                    if (
+                                      (key === "Enter" || key === "Tab") &&
+                                      !shift &&
+                                      slashMenu.matches.length > 0
+                                    ) {
+                                      return ControlPlaneMessage.AcceptedSlashCommand();
+                                    }
+                                    return undefined;
+                                  },
+                                  { preventDefault: true },
+                                );
+                            })(),
+                            h.button
+                              .attr("type", "submit")
+                              .class("btn btn-primary")
+                              .disabled(
+                                (Predicate.isUndefined(selectedBot) &&
+                                  Predicate.isUndefined(selectedChatSession)) ||
+                                  h.isRunning(DelegateTask) ||
+                                  h.isRunning(SendToChatSession),
+                              )
+                              .children("Send"),
+                          ),
+                      );
+                    })(),
+                  ),
       ),
       renderJiraDialog(),
       renderCreateDialog(),

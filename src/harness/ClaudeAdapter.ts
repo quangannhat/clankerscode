@@ -9,14 +9,18 @@ import {
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { Deferred, Effect, Layer, Match, Option, Predicate, Ref, Schema, Stream } from "effect";
+import { decodeClaudeRateLimitEvent } from "./claudeInfo.ts";
+import { clampThinkingLevel, detectUsageLimitFailure } from "./controlsSchema.ts";
 import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
   ContextCompacted,
+  DEFAULT_THINKING_LEVEL,
   HarnessError,
   InvalidConfig,
   NonBlankString,
+  RateLimitUpdated,
   SessionId,
   SessionReady,
   StartupFailed,
@@ -30,11 +34,15 @@ import {
   TurnCompleted,
   TurnFailed,
   type ForkRequest,
+  type ClaudeModel,
+  type ClaudeThinkingLevel,
   type HarnessEvent,
   type McpServerSpec,
   type PermissionMode,
   type SessionSetup,
+  type ThinkingLevel,
   type TurnRequest,
+  type UsageWindow,
 } from "./schema.ts";
 
 /** Minimal subset of the Claude SDK `Query` handle needed by the adapter. */
@@ -158,6 +166,7 @@ const applySetup = (options: ClaudeOptions, setup: SessionSetup, mode: Permissio
 
 const buildClaudeOptions = (
   request: TurnRequest & { target: { _tag: "Claude" } },
+  effort: ClaudeThinkingLevel | undefined,
   turnClosed: Deferred.Deferred<void>,
   runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
   onApproval?: ApprovalHandler,
@@ -168,6 +177,9 @@ const buildClaudeOptions = (
     permissionMode: request.mode,
     includePartialMessages: true,
   };
+  if (Predicate.isNotUndefined(effort)) {
+    options.effort = effort;
+  }
   applySetup(options, request.setup, request.mode);
   if (Predicate.isNotUndefined(request.systemPrompt)) {
     options.systemPrompt = {
@@ -267,6 +279,8 @@ interface TurnRefs {
   readonly subagents: Ref.Ref<ReadonlyMap<string, Subagent>>;
   /** Latest result; background subagents make Claude report more than one per turn. */
   readonly completed: Ref.Ref<Option.Option<TurnCompleted>>;
+  /** Last rejected rate-limit window on this turn, used to word usage-limit errors plainly. */
+  readonly rejectedLimit: Ref.Ref<Option.Option<UsageWindow>>;
 }
 
 /** Drops an earlier result once the reply goes on, so only a result that ends the turn counts. */
@@ -419,10 +433,21 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     return events;
   }
 
+  if (msg.type === "rate_limit_event") {
+    const decoded = decodeClaudeRateLimitEvent(msg.rate_limit_info);
+    if (Option.isNone(decoded)) return [];
+    if (decoded.value.rejected) {
+      yield* Ref.set(refs.rejectedLimit, Option.some(decoded.value.window));
+    }
+    return [RateLimitUpdated.make({ harness: "claude", window: decoded.value.window })];
+  }
+
   if (msg.type === "result") {
     if (msg.subtype !== "success") {
       const detail = msg.errors.join("; ") || `Claude turn ended with ${msg.subtype}`;
-      return yield* toTurnFailed(detail);
+      const rejected = Option.getOrUndefined(yield* Ref.get(refs.rejectedLimit));
+      const limitMessage = detectUsageLimitFailure("claude", detail, rejected);
+      return yield* toTurnFailed(limitMessage ?? detail);
     }
 
     if (msg.is_error === true) {
@@ -430,7 +455,9 @@ const mapSdkMessage = Effect.fnUntraced(function* (
         Predicate.isString(msg.result) && msg.result.trim().length > 0
           ? msg.result.trim()
           : "Claude turn ended with error";
-      return yield* toTurnFailed(detail);
+      const rejected = Option.getOrUndefined(yield* Ref.get(refs.rejectedLimit));
+      const limitMessage = detectUsageLimitFailure("claude", detail, rejected);
+      return yield* toTurnFailed(limitMessage ?? detail);
     }
 
     const storedSession = yield* Ref.get(refs.session);
@@ -470,10 +497,18 @@ const mapSdkMessage = Effect.fnUntraced(function* (
   return [];
 });
 
+export interface ClaudeAdapterOptions {
+  readonly forkSession?: ClaudeForkSessionFn;
+  /** Optional lookup of supported thinking levels for a Claude model (used for clamping). */
+  readonly resolveSupportedThinking?: (
+    model: ClaudeModel,
+  ) => Effect.Effect<ReadonlyArray<ThinkingLevel> | undefined>;
+}
+
 /** Build a `HarnessAdapter` backed by the Claude Agent SDK `query` and `forkSession` functions. */
 export const makeClaudeAdapter = (
   queryFn: ClaudeQueryFn = query,
-  forkSessionFn: ClaudeForkSessionFn = sdkForkSession,
+  adapterOptions?: ClaudeAdapterOptions,
 ): HarnessAdapter["Service"] => ({
   forkSession: Effect.fn("ClaudeAdapter.forkSession")(function* (request: ForkRequest) {
     if (request._tag !== "Claude") {
@@ -489,7 +524,7 @@ export const makeClaudeAdapter = (
       options.title = request.title;
     }
     const result = yield* Effect.tryPromise({
-      try: () => forkSessionFn(request.sessionId, options),
+      try: () => (adapterOptions?.forkSession ?? sdkForkSession)(request.sessionId, options),
       catch: (cause) =>
         toTurnFailed(
           `Failed to fork Claude session: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
@@ -530,10 +565,20 @@ export const makeClaudeAdapter = (
           lastUsedTokens: yield* Ref.make(Option.none<number>()),
           subagents: yield* Ref.make<ReadonlyMap<string, Subagent>>(new Map()),
           completed: yield* Ref.make(Option.none<TurnCompleted>()),
+          rejectedLimit: yield* Ref.make(Option.none<UsageWindow>()),
         };
         const turnClosed = yield* Deferred.make<void>();
+        const requestedThinking: ClaudeThinkingLevel =
+          claudeTarget.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+        const supportedThinking = Predicate.isNotUndefined(adapterOptions?.resolveSupportedThinking)
+          ? yield* adapterOptions.resolveSupportedThinking(claudeTarget.model)
+          : undefined;
+        const effort: ClaudeThinkingLevel | undefined = Predicate.isNotUndefined(supportedThinking)
+          ? clampThinkingLevel(requestedThinking, supportedThinking)
+          : requestedThinking;
         const options = buildClaudeOptions(
           { ...request, target: claudeTarget },
+          effort,
           turnClosed,
           runPromise,
           onApproval,
@@ -565,6 +610,22 @@ export const makeClaudeAdapter = (
           Stream.concat(
             Stream.fromIterableEffect(Ref.get(refs.completed).pipe(Effect.map(Option.toArray))),
           ),
+          Stream.catch((err) =>
+            Stream.unwrap(
+              Ref.get(refs.rejectedLimit).pipe(
+                Effect.map((rejected) => {
+                  const limitMessage = detectUsageLimitFailure(
+                    "claude",
+                    err.reason.message,
+                    Option.getOrUndefined(rejected),
+                  );
+                  return Stream.fail(
+                    Predicate.isNotUndefined(limitMessage) ? toTurnFailed(limitMessage) : err,
+                  );
+                }),
+              ),
+            ),
+          ),
         );
       }),
     );
@@ -573,8 +634,8 @@ export const makeClaudeAdapter = (
 
 export const makeClaudeAdapterLayer = (
   queryFn: ClaudeQueryFn = query,
-  forkSessionFn: ClaudeForkSessionFn = sdkForkSession,
+  adapterOptions?: ClaudeAdapterOptions,
 ): Layer.Layer<HarnessAdapter> =>
-  Layer.succeed(HarnessAdapter, makeClaudeAdapter(queryFn, forkSessionFn));
+  Layer.succeed(HarnessAdapter, makeClaudeAdapter(queryFn, adapterOptions));
 
 export const ClaudeAdapterLayer: Layer.Layer<HarnessAdapter> = makeClaudeAdapterLayer();

@@ -21,6 +21,7 @@ import {
   Struct,
 } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "../harness/HarnessAdapter.ts";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import {
   buildForkedChatSession,
   buildForkRequest,
@@ -37,6 +38,7 @@ import {
 } from "../mcp/names.ts";
 import {
   ClaudeTarget,
+  DEFAULT_THINKING_LEVEL,
   GeminiTarget,
   OpenCodeTarget,
   NonBlankString,
@@ -91,6 +93,7 @@ import {
   OrchestratorError,
   PendingApproval,
   ProjectNotFound,
+  RateLimitObserved,
   TaskBotOwner,
   TaskCancelled,
   TaskDone,
@@ -317,18 +320,26 @@ const settleAfterRun = (
 const withoutSessionId = (target: HarnessTarget): HarnessTarget =>
   Match.type<HarnessTarget>().pipe(
     Match.tagsExhaustive({
-      Claude: (t) => ClaudeTarget.make({ model: t.model }),
-      Gemini: (t) => GeminiTarget.make({ model: t.model }),
-      OpenCode: (t) => OpenCodeTarget.make({ model: t.model }),
+      Claude: (t) => ClaudeTarget.make(Struct.omit(t, ["sessionId"])),
+      Gemini: (t) => GeminiTarget.make(Struct.omit(t, ["sessionId"])),
+      OpenCode: (t) => OpenCodeTarget.make(Struct.omit(t, ["sessionId"])),
     }),
   )(target);
 
 /**
- * A session moved to the `wanted` model: on the same harness it keeps its
+ * A session moved to the `wanted` model or thinking level: on the same harness it keeps its
  * conversation, on another it starts afresh. Unchanged, it's `current` itself.
  */
 const retarget = (current: HarnessTarget, wanted: HarnessTarget): HarnessTarget => {
-  if (current._tag === wanted._tag && current.model === wanted.model) return current;
+  const currentThinking = current.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+  const wantedThinking = wanted.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+  if (
+    current._tag === wanted._tag &&
+    current.model === wanted.model &&
+    currentThinking === wantedThinking
+  ) {
+    return current;
+  }
   return current._tag === wanted._tag && Predicate.isNotUndefined(current.sessionId)
     ? withTargetSessionId(wanted, current.sessionId)
     : withoutSessionId(wanted);
@@ -700,6 +711,7 @@ export class Orchestrator extends Context.Service<
       Orchestrator,
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
+        const harnessInfo = yield* Effect.serviceOption(HarnessInfo);
         const store = yield* OrchestratorStore;
         const snapshot = yield* store.loadSnapshot();
         yield* store.interruptAllRunningToolCalls();
@@ -2106,6 +2118,17 @@ export class Orchestrator extends Context.Service<
                   contextUsage: e.usage,
                 })),
               ContextCompacted: () => forgetNotesSeen(chatSession.id),
+              RateLimitUpdated: (e) =>
+                Effect.gen(function* () {
+                  const observedAt = yield* Clock.currentTimeMillis;
+                  if (Option.isSome(harnessInfo)) {
+                    yield* harnessInfo.value.recordRateLimit(e.harness, e.window);
+                  }
+                  yield* PubSub.publish(
+                    pubsub,
+                    RateLimitObserved.make({ harness: e.harness, window: e.window, observedAt }),
+                  );
+                }),
               TurnCompleted: (e) =>
                 Effect.gen(function* () {
                   const reply = yield* Ref.get(replyRef);

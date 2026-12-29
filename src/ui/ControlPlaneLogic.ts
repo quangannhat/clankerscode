@@ -8,13 +8,31 @@ import {
   Predicate,
   Schema,
   Stream,
+  Struct,
 } from "effect";
 import { Command, Component, Head, Subscription, UiSchema } from "effect/ui";
+import {
+  DEFAULT_CLAUDE_MODEL,
+  GEMINI_THINKING_LEVELS,
+  HarnessCatalog,
+  HarnessCommandList,
+  HarnessCommandsUnavailable,
+  HarnessUsageSnapshot,
+  HarnessUsageUnavailable,
+  clampThinkingLevel,
+  fallbackCatalog,
+  filterSlashCommands,
+  harnessIdOfTarget,
+  mergeUsageWindow,
+  slashQueryOf,
+  supportedThinkingForTarget,
+  type SlashCommandOption,
+} from "../harness/controlsSchema.ts";
 import {
   ApprovalDecision,
   ClaudeModel,
   ClaudeTarget,
-  GeminiModel,
+  DEFAULT_THINKING_LEVEL,
   GeminiTarget,
   OpenCodeTarget,
   HarnessId,
@@ -23,6 +41,7 @@ import {
   PermissionMode,
   SessionSetup,
   Subagent,
+  ThinkingLevel,
   ToolCallId,
 } from "../harness/schema.ts";
 import {
@@ -97,8 +116,15 @@ export type SidebarTab = typeof SidebarTab.Type;
 export const SidebarGroup = Schema.Literals(["bots", "one_off"]);
 export type SidebarGroup = typeof SidebarGroup.Type;
 
-export const WorkspaceArea = Schema.Literals(["projects", "routines"]);
+export const WorkspaceArea = Schema.Literals(["projects", "routines", "usage"]);
 export type WorkspaceArea = typeof WorkspaceArea.Type;
+
+export const SlashCommandsLoading = Schema.TaggedStruct("Loading", {});
+export const SlashCommandsLoaded = Schema.TaggedStruct("Loaded", { list: HarnessCommandList });
+export const SlashCommandsCacheEntry = Schema.Union([SlashCommandsLoading, SlashCommandsLoaded]);
+export type SlashCommandsCacheEntry = typeof SlashCommandsCacheEntry.Type;
+
+export const slashCommandsKey = (harness: HarnessId, cwd: string): string => `${harness}:${cwd}`;
 
 export const RoutineOutputTab = Schema.Literals(["output", "raw"]);
 export type RoutineOutputTab = typeof RoutineOutputTab.Type;
@@ -240,11 +266,57 @@ export const itemEditFor = (edit: ItemEdit, item: EditedItem): ItemEdit =>
 export const targetChoice = (target: HarnessTarget): string => `${target._tag}/${target.model}`;
 const decodeTarget = Schema.decodeUnknownOption(HarnessTarget);
 const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
-const targetOfChoice = (value: string): Option.Option<HarnessTarget> => {
+const decodeThinkingLevel = Schema.decodeUnknownOption(ThinkingLevel);
+
+/** `target` with another thinking level, or none; the harness's nearest level if it lacks that one. */
+const targetWithThinking = (
+  target: HarnessTarget,
+  thinkingLevel: ThinkingLevel | undefined,
+): HarnessTarget =>
+  Match.type<HarnessTarget>().pipe(
+    Match.tagsExhaustive({
+      Claude: (t) => {
+        const base = Struct.omit(t, ["thinkingLevel"]);
+        return Predicate.isUndefined(thinkingLevel)
+          ? ClaudeTarget.make(base)
+          : ClaudeTarget.make({ ...base, thinkingLevel });
+      },
+      Gemini: (t) => {
+        const base = Struct.omit(t, ["thinkingLevel"]);
+        const level = Predicate.isUndefined(thinkingLevel)
+          ? undefined
+          : clampThinkingLevel(thinkingLevel, GEMINI_THINKING_LEVELS);
+        return Predicate.isUndefined(level)
+          ? GeminiTarget.make(base)
+          : GeminiTarget.make({ ...base, thinkingLevel: level });
+      },
+      OpenCode: (t) => {
+        const base = Struct.omit(t, ["thinkingLevel"]);
+        return Predicate.isUndefined(thinkingLevel)
+          ? OpenCodeTarget.make(base)
+          : OpenCodeTarget.make({ ...base, thinkingLevel });
+      },
+    }),
+  )(target);
+
+/** The target a model select's value names, keeping `previous`'s thinking level where it fits. */
+const targetOfChoice = (
+  value: string,
+  catalog: HarnessCatalog,
+  previous: HarnessTarget,
+): Option.Option<HarnessTarget> => {
   const slash = value.indexOf("/");
-  return slash < 0
-    ? Option.none()
-    : decodeTarget({ _tag: value.slice(0, slash), model: value.slice(slash + 1) });
+  const picked =
+    slash < 0
+      ? Option.none<HarnessTarget>()
+      : decodeTarget({ _tag: value.slice(0, slash), model: value.slice(slash + 1) });
+  return Option.map(picked, (next) => {
+    const requested = previous.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+    const effective = clampThinkingLevel(requested, supportedThinkingForTarget(catalog, next));
+    return Predicate.isUndefined(previous.thinkingLevel) && effective === DEFAULT_THINKING_LEVEL
+      ? next
+      : targetWithThinking(next, effective);
+  });
 };
 
 export const NewProjectField = Schema.Literals(["name", "cwd"]);
@@ -280,8 +352,8 @@ export type NewProjectFormState = typeof NewProjectFormState.Type;
 
 export const NewBotField = Schema.Literals([
   "name",
-  "harness",
   "model",
+  "thinkingLevel",
   "mode",
   "workerSetup",
   "systemPrompt",
@@ -353,7 +425,7 @@ export const RolesDialogOpen = Schema.TaggedStruct("Open", {
 export const RolesDialogState = Schema.Union([RolesDialogClosed, RolesDialogOpen]);
 export type RolesDialogState = typeof RolesDialogState.Type;
 
-export const NewSessionField = Schema.Literals(["title", "harness", "model", "mode"]);
+export const NewSessionField = Schema.Literals(["title", "model", "thinkingLevel", "mode"]);
 export type NewSessionField = typeof NewSessionField.Type;
 
 export const NewSessionForm = Schema.Struct({
@@ -669,13 +741,14 @@ export const importedJiraKeys = (
     ),
   );
 
-const defaultTargetForHarness = (harness: HarnessId): HarnessTarget =>
-  Match.value(harness).pipe(
-    Match.when("claude", () => ClaudeTarget.make({ model: ClaudeModel.literals[0] })),
-    Match.when("gemini", () => GeminiTarget.make({ model: GeminiModel.literals[0] })),
-    Match.when("opencode", () => OpenCodeTarget.make({ model: "default" })),
-    Match.exhaustive,
-  );
+/** What a new bot or chat starts on: our usual Claude model while it's offered, else the first. */
+const defaultTarget = (catalog: HarnessCatalog): HarnessTarget => {
+  const { models } = catalog.claude;
+  const id = models.some((m) => m.id === DEFAULT_CLAUDE_MODEL) ? undefined : models[0]?.id;
+  return ClaudeTarget.make({
+    model: Predicate.isUndefined(id) ? DEFAULT_CLAUDE_MODEL : ClaudeModel.make(id),
+  });
+};
 
 const closedDrawer = (): DrawerState => DrawerClosed.make({});
 const closedJiraImport = (): JiraImportState => JiraImportClosed.make({});
@@ -697,12 +770,13 @@ const openNewBotForm = (
   projectId: ProjectId,
   botCount: number,
   roles: ReadonlyArray<Role>,
+  catalog: HarnessCatalog,
 ): NewBotForm => {
   const defaultRole = roles[0];
   return NewBotForm.make({
     projectId,
     name: defaultRole?.botName ?? "",
-    target: defaultTargetForHarness("claude"),
+    target: defaultTarget(catalog),
     role: Predicate.isUndefined(defaultRole)
       ? ownBotRole()
       : NewBotSharedRole.make({ roleId: defaultRole.id }),
@@ -794,11 +868,11 @@ const withRoles = (model: ControlPlaneModel, roles: ReadonlyArray<Role>) => {
         : create,
   };
 };
-const openNewSessionForm = (projectId: ProjectId): NewSessionForm =>
+const openNewSessionForm = (projectId: ProjectId, catalog: HarnessCatalog): NewSessionForm =>
   NewSessionForm.make({
     projectId,
     title: "",
-    target: defaultTargetForHarness("claude"),
+    target: defaultTarget(catalog),
     mode: "default",
   });
 const closedNewWorkTaskForm = (): NewWorkTaskFormState => NewWorkTaskFormClosed.make({});
@@ -997,6 +1071,7 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedEditName: { value: Schema.String },
   ChangedEditNotes: { value: Schema.String },
   PickedEditModel: { value: Schema.String },
+  PickedEditThinking: { value: Schema.String },
   CancelledEdit: {},
   SubmittedEdit: {},
   BotUpdated: { bot: BotConfig },
@@ -1056,6 +1131,18 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   TaskTraceLoadFailed: { taskId: TaskId, message: Schema.String },
   ToggledToolCall: { taskId: TaskId, toolCallId: ToolCallId },
   ChangedPrompt: { prompt: Schema.String },
+  MovedSlashSelection: { delta: Schema.Int },
+  AcceptedSlashCommand: {},
+  PickedSlashCommand: { name: NonBlankString },
+  DismissedSlashMenu: {},
+  RequestedRefreshModels: {},
+  LoadedHarnessModels: { catalog: HarnessCatalog },
+  LoadedSlashCommands: { harness: HarnessId, cwd: NonBlankString, list: HarnessCommandList },
+  SlashCommandsLoadFailed: { harness: HarnessId, cwd: NonBlankString, message: Schema.String },
+  SelectedUsageView: {},
+  RequestedRefreshUsage: {},
+  LoadedHarnessUsage: { usage: HarnessUsageSnapshot },
+  HarnessUsageLoadFailed: { message: Schema.String },
   SubmittedPrompt: {},
   RequestedCancel: { taskId: TaskId },
   RequestedApproval: { approvalId: ApprovalId, decision: ApprovalDecision },
@@ -1754,8 +1841,67 @@ export class CopyRoutineOutput extends Command.Service<CopyRoutineOutput>()(
   );
 }
 
+export class LoadHarnessModels extends Command.Service<LoadHarnessModels>()(
+  "clankerscode/ui/LoadHarnessModels",
+  { args: { refresh: Schema.Boolean }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ refresh }) =>
+        mapCommand(client.getHarnessModels({ refresh }), (catalog) =>
+          ControlPlaneMessage.LoadedHarnessModels({ catalog }),
+        );
+    }),
+  );
+}
+
+export class LoadSlashCommands extends Command.Service<LoadSlashCommands>()(
+  "clankerscode/ui/LoadSlashCommands",
+  {
+    args: { harness: HarnessId, cwd: NonBlankString, refresh: Schema.Boolean },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ harness, cwd, refresh }) =>
+        client.getSlashCommands({ harness, cwd, refresh }).pipe(
+          Effect.match({
+            onSuccess: (list) => ControlPlaneMessage.LoadedSlashCommands({ harness, cwd, list }),
+            onFailure: (err) =>
+              ControlPlaneMessage.SlashCommandsLoadFailed({ harness, cwd, message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
+export class LoadHarnessUsage extends Command.Service<LoadHarnessUsage>()(
+  "clankerscode/ui/LoadHarnessUsage",
+  { args: { refresh: Schema.Boolean }, success: ControlPlaneMessage, mode: "switch" },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ refresh }) =>
+        client.getHarnessUsage({ refresh }).pipe(
+          Effect.match({
+            onSuccess: (usage) => ControlPlaneMessage.LoadedHarnessUsage({ usage }),
+            onFailure: (err) =>
+              ControlPlaneMessage.HarnessUsageLoadFailed({ message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
 export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadSnapshot.layer,
+  LoadHarnessModels.layer,
+  LoadSlashCommands.layer,
+  LoadHarnessUsage.layer,
   LoadRoutines.layer,
   LoadRoutineRuns.layer,
   RunRoutine.layer,
@@ -1817,6 +1963,11 @@ export const ControlPlaneModel = Schema.Struct({
   /** Helpers a harness ran natively inside a run; live only. */
   subagents: Schema.Record(TaskId, Schema.Array(Subagent)),
   prompt: Schema.String,
+  harnessCatalog: HarnessCatalog,
+  slashCommandsByKey: Schema.Record(Schema.String, SlashCommandsCacheEntry),
+  slashMenuIndex: Schema.Int,
+  slashMenuDismissed: Schema.Boolean,
+  harnessUsage: Schema.NullOr(HarnessUsageSnapshot),
   newProjectForm: NewProjectFormState,
   createDialog: CreateDialogState,
   rolesDialog: RolesDialogState,
@@ -2079,7 +2230,111 @@ const routinesSub = Subscription.make(
   ),
 );
 
-const decodeHarness = Schema.decodeUnknownOption(HarnessId);
+const harnessModelsSub = Subscription.make(
+  "harness-models-init",
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return Stream.fromEffect(client.getHarnessModels({ refresh: false })).pipe(
+        Stream.map((catalog) => ControlPlaneMessage.LoadedHarnessModels({ catalog })),
+        Stream.catch(() => Stream.empty),
+      );
+    }),
+  ),
+);
+
+/** Refreshes usage at most every 3 minutes, ONLY while the Usage view is open. */
+const usageRefreshSub = Subscription.make(
+  "usage-view-refresh",
+  Stream.tick("3 minutes").pipe(
+    Stream.drop(1),
+    Stream.map(() => ControlPlaneMessage.RequestedRefreshUsage()),
+  ),
+);
+
+export const activeComposerContext = (
+  model: ControlPlaneModel,
+): Option.Option<{ readonly harness: HarnessId; readonly cwd: NonBlankString }> => {
+  const sel = model.selection;
+  if (sel._tag === "Bot") {
+    const bot = model.bots.find((b) => b.id === sel.botId);
+    if (Predicate.isUndefined(bot)) return Option.none();
+    const project = model.projects.find((p) => p.id === bot.projectId);
+    const cwd = bot.cwd ?? project?.cwd;
+    if (Predicate.isUndefined(cwd)) return Option.none();
+    return Option.some({ harness: harnessIdOfTarget(bot.target), cwd });
+  }
+  if (sel._tag === "ChatSession") {
+    const session = model.chatSessions.find(
+      (s) => s.id === sel.chatSessionId && !s.archived && s.owner._tag === "OneOff",
+    );
+    if (Predicate.isUndefined(session)) return Option.none();
+    return Option.some({ harness: harnessIdOfTarget(session.target), cwd: session.cwd });
+  }
+  return Option.none();
+};
+
+export interface ActiveSlashMenuState {
+  readonly open: boolean;
+  readonly query: string;
+  readonly loading: boolean;
+  readonly unavailableReason: string | undefined;
+  readonly matches: ReadonlyArray<SlashCommandOption>;
+  readonly activeIndex: number;
+}
+
+/** Pure view-model of the composer slash-command menu. */
+export const activeSlashMenu = (model: ControlPlaneModel): ActiveSlashMenuState => {
+  const closed: ActiveSlashMenuState = {
+    open: false,
+    query: "",
+    loading: false,
+    unavailableReason: undefined,
+    matches: [],
+    activeIndex: 0,
+  };
+  if (model.slashMenuDismissed) return closed;
+  const queryOpt = slashQueryOf(model.prompt);
+  if (Option.isNone(queryOpt)) return closed;
+  const ctxOpt = activeComposerContext(model);
+  if (Option.isNone(ctxOpt)) return closed;
+  const key = slashCommandsKey(ctxOpt.value.harness, ctxOpt.value.cwd);
+  const entry = model.slashCommandsByKey[key];
+  if (Predicate.isUndefined(entry) || entry._tag === "Loading") {
+    return {
+      open: true,
+      query: queryOpt.value,
+      loading: true,
+      unavailableReason: undefined,
+      matches: [],
+      activeIndex: 0,
+    };
+  }
+  if (entry.list._tag === "Unavailable") {
+    return {
+      open: true,
+      query: queryOpt.value,
+      loading: false,
+      unavailableReason: entry.list.reason,
+      matches: [],
+      activeIndex: 0,
+    };
+  }
+  const matches = filterSlashCommands(entry.list.commands, queryOpt.value);
+  const activeIndex =
+    matches.length === 0
+      ? 0
+      : ((model.slashMenuIndex % matches.length) + matches.length) % matches.length;
+  return {
+    open: true,
+    query: queryOpt.value,
+    loading: false,
+    unavailableReason: undefined,
+    matches,
+    activeIndex,
+  };
+};
+
 const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
 const decodeSessionChoice = Schema.decodeUnknownOption(SessionChoice);
 const decodeSessionSetup = Schema.decodeUnknownOption(SessionSetup);
@@ -2120,6 +2375,11 @@ export const ControlPlaneLogic = Component.define({
       expandedToolCalls: [],
       subagents: {},
       prompt: "",
+      harnessCatalog: fallbackCatalog(),
+      slashCommandsByKey: {},
+      slashMenuIndex: 0,
+      slashMenuDismissed: false,
+      harnessUsage: null,
       newProjectForm: closedNewProjectForm(),
       createDialog: closedCreateDialog(),
       rolesDialog: RolesDialogClosed.make({}),
@@ -2139,7 +2399,13 @@ export const ControlPlaneLogic = Component.define({
       copiedRoutineRunId: null,
       error: null,
     }).run(LoadSnapshot.make({})),
-  subscriptions: () => [eventSub, jiraCopiesSub, routinesSub],
+  subscriptions: ({ model }) => [
+    eventSub,
+    jiraCopiesSub,
+    routinesSub,
+    harnessModelsSub,
+    ...(model.workspaceArea === "usage" ? [usageRefreshSub] : []),
+  ],
   update: {
     SelectedTab: ($, { tab }) => $.evolve({ sidebarTab: tab }),
     ToggledSidebarGroup: ($, { group }) => {
@@ -2155,6 +2421,8 @@ export const ControlPlaneLogic = Component.define({
         ...switchProject($.model, projectId),
         workspaceArea: "projects",
         newProjectForm: closedNewProjectForm(),
+        slashMenuIndex: 0,
+        slashMenuDismissed: $.model.prompt.startsWith("/"),
       }),
     SelectedBot: ($, { botId }) => {
       const bot = $.model.bots.find((b) => b.id === botId);
@@ -2163,6 +2431,8 @@ export const ControlPlaneLogic = Component.define({
         ...switchProject($.model, bot.projectId),
         selection: SelectionBot.make({ botId }),
         itemEdit: itemEditFor($.model.itemEdit, EditedBot.make({ botId })),
+        slashMenuIndex: 0,
+        slashMenuDismissed: $.model.prompt.startsWith("/"),
         error: null,
       });
     },
@@ -2176,6 +2446,8 @@ export const ControlPlaneLogic = Component.define({
         selection: SelectionChatSession.make({ chatSessionId }),
         sidebarTab: "sessions",
         itemEdit: itemEditFor($.model.itemEdit, EditedChatSession.make({ chatSessionId })),
+        slashMenuIndex: 0,
+        slashMenuDismissed: $.model.prompt.startsWith("/"),
         error: null,
       });
     },
@@ -2347,12 +2619,17 @@ export const ControlPlaneLogic = Component.define({
       const next: CreateDialogState = Match.value(kind).pipe(
         Match.when("bot", () =>
           CreateDialogBot.make({
-            form: openNewBotForm(dialog.projectId, $.model.bots.length, $.model.roles),
+            form: openNewBotForm(
+              dialog.projectId,
+              $.model.bots.length,
+              $.model.roles,
+              $.model.harnessCatalog,
+            ),
           }),
         ),
         Match.when("one_off", () =>
           CreateDialogOneOff.make({
-            form: openNewSessionForm(dialog.projectId),
+            form: openNewSessionForm(dialog.projectId, $.model.harnessCatalog),
           }),
         ),
         Match.exhaustive,
@@ -2527,17 +2804,18 @@ export const ControlPlaneLogic = Component.define({
             : form,
         ),
         Match.when("model", () =>
-          Option.match(targetOfChoice(`${form.target._tag}/${value}`), {
+          Option.match(targetOfChoice(value, $.model.harnessCatalog, form.target), {
             onNone: () => form,
             onSome: (target) => NewBotForm.make({ ...form, target }),
           }),
         ),
-        Match.when("harness", () => {
-          const parsed = decodeHarness(value);
-          return Option.isSome(parsed)
-            ? NewBotForm.make({ ...form, target: defaultTargetForHarness(parsed.value) })
-            : form;
-        }),
+        Match.when("thinkingLevel", () =>
+          Option.match(decodeThinkingLevel(value), {
+            onNone: () => form,
+            onSome: (level) =>
+              NewBotForm.make({ ...form, target: targetWithThinking(form.target, level) }),
+          }),
+        ),
         // Mode, worker setup and prompt are a shared role's to set; only a bot's own settings change here.
         Match.when("mode", () => {
           const parsed = decodePermissionMode(value);
@@ -2632,17 +2910,18 @@ export const ControlPlaneLogic = Component.define({
       const nextForm: NewSessionForm = Match.value(field).pipe(
         Match.when("title", () => NewSessionForm.make({ ...form, title: value })),
         Match.when("model", () =>
-          Option.match(targetOfChoice(`${form.target._tag}/${value}`), {
+          Option.match(targetOfChoice(value, $.model.harnessCatalog, form.target), {
             onNone: () => form,
             onSome: (target) => NewSessionForm.make({ ...form, target }),
           }),
         ),
-        Match.when("harness", () => {
-          const parsed = decodeHarness(value);
-          return Option.isSome(parsed)
-            ? NewSessionForm.make({ ...form, target: defaultTargetForHarness(parsed.value) })
-            : form;
-        }),
+        Match.when("thinkingLevel", () =>
+          Option.match(decodeThinkingLevel(value), {
+            onNone: () => form,
+            onSome: (level) =>
+              NewSessionForm.make({ ...form, target: targetWithThinking(form.target, level) }),
+          }),
+        ),
         Match.when("mode", () => {
           const parsed = decodePermissionMode(value);
           return Option.isSome(parsed)
@@ -2741,9 +3020,23 @@ export const ControlPlaneLogic = Component.define({
     PickedEditModel: ($, { value }) => {
       const edit = $.model.itemEdit;
       if (edit._tag !== "Editing") return $.model;
-      return Option.match(targetOfChoice(value), {
+      return Option.match(targetOfChoice(value, $.model.harnessCatalog, edit.target), {
         onNone: () => $.model,
         onSome: (target) => $.evolve({ itemEdit: ItemEditing.make({ ...edit, target }) }),
+      });
+    },
+    PickedEditThinking: ($, { value }) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "Editing") return $.model;
+      return Option.match(decodeThinkingLevel(value), {
+        onNone: () => $.model,
+        onSome: (level) =>
+          $.evolve({
+            itemEdit: ItemEditing.make({
+              ...edit,
+              target: targetWithThinking(edit.target, level),
+            }),
+          }),
       });
     },
     CancelledEdit: ($) => $.evolve({ itemEdit: ItemEditClosed.make({}), error: null }),
@@ -3428,7 +3721,107 @@ export const ControlPlaneLogic = Component.define({
           : [...expanded, key],
       });
     },
-    ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
+    ChangedPrompt: ($, { prompt }) => {
+      const base = $.evolve({ prompt, slashMenuIndex: 0, slashMenuDismissed: false });
+      const queryOpt = slashQueryOf(prompt);
+      if (Option.isNone(queryOpt)) return base;
+      const ctxOpt = activeComposerContext($.model);
+      if (Option.isNone(ctxOpt)) return base;
+      const key = slashCommandsKey(ctxOpt.value.harness, ctxOpt.value.cwd);
+      const existing = $.model.slashCommandsByKey[key];
+      const shouldRetryUnavailable =
+        Predicate.isNotUndefined(existing) &&
+        existing._tag === "Loaded" &&
+        existing.list._tag === "Unavailable" &&
+        prompt === "/";
+      if (Predicate.isNotUndefined(existing) && !shouldRetryUnavailable) return base;
+      return $.evolve({
+        prompt,
+        slashMenuIndex: 0,
+        slashMenuDismissed: false,
+        slashCommandsByKey: {
+          ...$.model.slashCommandsByKey,
+          [key]: SlashCommandsLoading.make({}),
+        },
+      }).run(
+        LoadSlashCommands.make({
+          harness: ctxOpt.value.harness,
+          cwd: ctxOpt.value.cwd,
+          refresh: shouldRetryUnavailable,
+        }),
+      );
+    },
+    MovedSlashSelection: ($, { delta }) => {
+      const menu = activeSlashMenu($.model);
+      if (!menu.open || menu.matches.length === 0) return $.model;
+      const next =
+        (((menu.activeIndex + delta) % menu.matches.length) + menu.matches.length) %
+        menu.matches.length;
+      return $.evolve({ slashMenuIndex: next });
+    },
+    AcceptedSlashCommand: ($) => {
+      const menu = activeSlashMenu($.model);
+      const chosen = menu.matches[menu.activeIndex];
+      if (!menu.open || Predicate.isUndefined(chosen)) return $.model;
+      return $.evolve({
+        prompt: `/${chosen.name} `,
+        slashMenuIndex: 0,
+        slashMenuDismissed: false,
+      });
+    },
+    PickedSlashCommand: ($, { name }) =>
+      $.evolve({
+        prompt: `/${name} `,
+        slashMenuIndex: 0,
+        slashMenuDismissed: false,
+      }),
+    DismissedSlashMenu: ($) => $.evolve({ slashMenuDismissed: true }),
+    RequestedRefreshModels: ($) => $.run(LoadHarnessModels.make({ refresh: true })),
+    LoadedHarnessModels: ($, { catalog }) => $.evolve({ harnessCatalog: catalog }),
+    LoadedSlashCommands: ($, { harness, cwd, list }) => {
+      const key = slashCommandsKey(harness, cwd);
+      return $.evolve({
+        slashCommandsByKey: {
+          ...$.model.slashCommandsByKey,
+          [key]: SlashCommandsLoaded.make({ list }),
+        },
+      });
+    },
+    SlashCommandsLoadFailed: ($, { harness, cwd, message }) => {
+      const key = slashCommandsKey(harness, cwd);
+      const reason = Option.getOrElse(decodeNonBlankOption(message.trim()), () =>
+        NonBlankString.make("Failed to load slash commands."),
+      );
+      return $.evolve({
+        slashCommandsByKey: {
+          ...$.model.slashCommandsByKey,
+          [key]: SlashCommandsLoaded.make({
+            list: HarnessCommandsUnavailable.make({ reason, fetchedAt: 0 }),
+          }),
+        },
+      });
+    },
+    SelectedUsageView: ($) =>
+      $.evolve({
+        workspaceArea: "usage",
+        newProjectForm: closedNewProjectForm(),
+        error: null,
+      }).run(LoadHarnessUsage.make({ refresh: true })),
+    RequestedRefreshUsage: ($) => $.run(LoadHarnessUsage.make({ refresh: true })),
+    LoadedHarnessUsage: ($, { usage }) => $.evolve({ harnessUsage: usage }),
+    HarnessUsageLoadFailed: ($, { message }) => {
+      const reason = Option.getOrElse(decodeNonBlankOption(message.trim()), () =>
+        NonBlankString.make("Usage unavailable."),
+      );
+      return $.evolve({
+        harnessUsage:
+          $.model.harnessUsage ??
+          HarnessUsageSnapshot.make({
+            claude: HarnessUsageUnavailable.make({ reason, checkedAt: 0 }),
+            gemini: HarnessUsageUnavailable.make({ reason, checkedAt: 0 }),
+          }),
+      });
+    },
     SubmittedPrompt: ($) => {
       const promptOpt = decodeNonBlankOption($.model.prompt.trim());
       if (Option.isNone(promptOpt)) {
@@ -3438,13 +3831,19 @@ export const ControlPlaneLogic = Component.define({
         Match.tagsExhaustive({
           None: () => $.model,
           Bot: ({ botId }) =>
-            $.evolve({ prompt: "", error: null }).run(
-              DelegateTask.make({ botId, prompt: promptOpt.value }),
-            ),
+            $.evolve({
+              prompt: "",
+              slashMenuIndex: 0,
+              slashMenuDismissed: false,
+              error: null,
+            }).run(DelegateTask.make({ botId, prompt: promptOpt.value })),
           ChatSession: ({ chatSessionId }) =>
-            $.evolve({ prompt: "", error: null }).run(
-              SendToChatSession.make({ chatSessionId, prompt: promptOpt.value }),
-            ),
+            $.evolve({
+              prompt: "",
+              slashMenuIndex: 0,
+              slashMenuDismissed: false,
+              error: null,
+            }).run(SendToChatSession.make({ chatSessionId, prompt: promptOpt.value })),
         }),
       )($.model.selection);
     },
@@ -3526,6 +3925,32 @@ export const ControlPlaneLogic = Component.define({
                 $.model.roles.filter((r) => r.id !== roleId),
               ),
             ),
+          RateLimitObserved: ({ harness, window, observedAt }) => {
+            const base =
+              $.model.harnessUsage ??
+              HarnessUsageSnapshot.make({
+                claude: HarnessUsageUnavailable.make({
+                  reason: NonBlankString.make("Not checked yet."),
+                  checkedAt: 0,
+                }),
+                gemini: HarnessUsageUnavailable.make({
+                  reason: NonBlankString.make("Not checked yet."),
+                  checkedAt: 0,
+                }),
+              });
+            return $.evolve({
+              harnessUsage: HarnessUsageSnapshot.make({
+                claude:
+                  harness === "claude"
+                    ? mergeUsageWindow(base.claude, window, observedAt)
+                    : base.claude,
+                gemini:
+                  harness === "gemini"
+                    ? mergeUsageWindow(base.gemini, window, observedAt)
+                    : base.gemini,
+              }),
+            });
+          },
           TaskTextDelta: ({ taskId, text }) =>
             $.evolve({
               deltas: {

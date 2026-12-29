@@ -7,6 +7,8 @@ import {
   GeminiForkRequest,
   NonBlankString,
   OpenCodeForkRequest,
+  ClaudeModel,
+  GeminiModel,
   SessionId,
   SessionReady,
   TurnCompleted,
@@ -42,7 +44,7 @@ describe("RoutingAdapter", () => {
     const onApproval: ApprovalHandler = () => Effect.succeed("allow");
 
     const claudeReq: TurnRequest = {
-      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "default",
@@ -51,7 +53,7 @@ describe("RoutingAdapter", () => {
     };
 
     const geminiReq: TurnRequest = {
-      target: { _tag: "Gemini", model: "gemini-4-neon" },
+      target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "plan",

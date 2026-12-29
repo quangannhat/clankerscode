@@ -5,6 +5,8 @@ import { Effect, FileSystem, Layer, Path, Schema, Scope, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ClaudeModel,
+  GeminiModel,
   NonBlankString,
   SessionId,
   SessionReady,
@@ -145,7 +147,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const oneOff = yield* orch.createChatSession({
             projectId: project.id,
             title: "Ad-hoc debug",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           const oneOffTaskId = yield* orch.sendToChatSession({
@@ -334,7 +336,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const chat = yield* orch.createChatSession({
             projectId: project.id,
             title: decodeNonBlank("Scratch"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           yield* orch.waitTask(
@@ -346,18 +348,18 @@ describe("OrchestratorStore (SQLite)", () => {
           const kept = yield* orch.createChatSession({
             projectId: project.id,
             title: decodeNonBlank("Kept"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           yield* orch.updateChatSession({
             chatSessionId: kept.id,
             title: decodeNonBlank("Kept, renamed"),
-            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
           });
           yield* orch.updateBot({
             botId: keeper.id,
             name: decodeNonBlank("@keeper2"),
-            target: { _tag: "Claude", model: "claude-opus-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
           });
           yield* orch.removeBot(bot.id);
           yield* orch.deleteChatSession(chat.id);
@@ -825,7 +827,7 @@ describe("OrchestratorStore (SQLite)", () => {
           const chat = yield* orch.createChatSession({
             projectId: project.id,
             title: decodeNonBlank("Trace chat"),
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
           const chatRunId = yield* orch.sendToChatSession({

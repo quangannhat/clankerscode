@@ -34,9 +34,9 @@ export type ForkableSessionOwner = typeof BotSessionOwner.Type | typeof OneOffSe
 export const withTargetSessionId = (target: HarnessTarget, sessionId: SessionId): HarnessTarget =>
   Match.type<HarnessTarget>().pipe(
     Match.tagsExhaustive({
-      Claude: (t) => ClaudeTarget.make({ model: t.model, sessionId }),
-      Gemini: (t) => GeminiTarget.make({ model: t.model, sessionId }),
-      OpenCode: (t) => OpenCodeTarget.make({ model: t.model, sessionId }),
+      Claude: (t) => ClaudeTarget.make({ ...t, sessionId }),
+      Gemini: (t) => GeminiTarget.make({ ...t, sessionId }),
+      OpenCode: (t) => OpenCodeTarget.make({ ...t, sessionId }),
     }),
   )(target);
 

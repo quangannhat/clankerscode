@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import { Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { RpcTest } from "effect/rpc";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import {
+  ClaudeModel,
   NonBlankString,
   SessionId,
   SessionReady,
@@ -38,7 +40,7 @@ const bot = decodeBot({
   id: "bot-rpc",
   projectId: project.id,
   name: "@lead",
-  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+  target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
   role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
@@ -58,6 +60,7 @@ describe("OrchestratorRpcs", () => {
     const serverLayer = OrchestratorRpcHandlersLayer.pipe(
       Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -126,6 +129,7 @@ describe("OrchestratorRpcs", () => {
     const serverLayer = OrchestratorRpcHandlersLayer.pipe(
       Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -218,6 +222,7 @@ describe("OrchestratorRpcs", () => {
     const serverLayer = OrchestratorRpcHandlersLayer.pipe(
       Layer.provide(fakeRoutines()),
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
       Layer.provide(OrchestratorStore.layerMemory),
       Layer.provide(fakeAdapter),
@@ -233,7 +238,7 @@ describe("OrchestratorRpcs", () => {
         const source = yield* client.CreateChatSession({
           projectId: project.id,
           title: decodeNonBlank("Original chat"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const srcRunId = yield* client.SendToChatSession({

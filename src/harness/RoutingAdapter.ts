@@ -1,8 +1,9 @@
-import { Effect, Layer, Match, Predicate } from "effect";
+import { Effect, Layer, Match, Option, Predicate } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { makeClaudeAdapter } from "./ClaudeAdapter.ts";
 import { makeGeminiAdapter, spawnAcpProcess } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
+import { HarnessInfo } from "./HarnessInfo.ts";
 import { makeOpenCodeAdapter, spawnOpenCode } from "./OpenCodeAdapter.ts";
 import {
   HarnessError,
@@ -63,11 +64,19 @@ export const RoutingAdapterLayer: Layer.Layer<
   ChildProcessSpawner.ChildProcessSpawner
 > = Layer.effect(
   HarnessAdapter,
-  Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
-    makeRoutingAdapter({
-      claude: makeClaudeAdapter(),
+  Effect.gen(function* () {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const info = yield* Effect.serviceOption(HarnessInfo);
+    return makeRoutingAdapter({
+      claude: Option.match(info, {
+        onNone: () => makeClaudeAdapter(),
+        onSome: ({ supportedThinkingLevels }) =>
+          makeClaudeAdapter(undefined, {
+            resolveSupportedThinking: (model) => supportedThinkingLevels("claude", model),
+          }),
+      }),
       gemini: makeGeminiAdapter((cwd) => spawnAcpProcess(spawner, cwd)),
       opencode: makeOpenCodeAdapter((cwd) => spawnOpenCode(spawner, cwd)),
-    }),
-  ),
+    });
+  }),
 );

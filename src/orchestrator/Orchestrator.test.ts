@@ -16,9 +16,12 @@ import {
 } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ClaudeModel,
   ContextCompacted,
+  GeminiModel,
   HarnessError,
   NonBlankString,
+  RateLimitUpdated,
   SessionId,
   SessionReady,
   SubagentUpdated,
@@ -29,6 +32,7 @@ import {
   ToolStarted,
   ToolSucceeded,
   TurnCompleted,
+  UsageWindow,
   type TurnRequest,
 } from "../harness/schema.ts";
 import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator.ts";
@@ -66,7 +70,7 @@ const claudeBot = decodeBot({
   id: "bot-claude",
   projectId: mainProject.id,
   name: "Claude Reviewer",
-  target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+  target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
   role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
@@ -74,7 +78,7 @@ const geminiBot = decodeBot({
   id: "bot-gemini",
   projectId: mainProject.id,
   name: "Gemini Builder",
-  target: { _tag: "Gemini", model: "gemini-4-neon" },
+  target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
   role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 
@@ -820,7 +824,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Scratchpad",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
 
@@ -900,7 +904,7 @@ describe("Orchestrator", () => {
           const session = yield* orch.createChatSession({
             projectId: mainProject.id,
             title: "Busy check",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             mode: "default",
           });
 
@@ -1021,7 +1025,7 @@ describe("Orchestrator", () => {
         const session = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: "Slow teardown",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         const oneOffTask = yield* orch.sendToChatSession({
@@ -1091,21 +1095,21 @@ describe("Orchestrator", () => {
           id: "bot-master",
           projectId: mainProject.id,
           name: "@master",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         const dev1 = decodeBot({
           id: "bot-dev-1",
           projectId: mainProject.id,
           name: "@dev1",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         const dev2 = decodeBot({
           id: "bot-dev-2",
           projectId: mainProject.id,
           name: "@dev2",
-          target: { _tag: "Gemini", model: "gemini-4-neon" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         yield* orch.registerBot(master);
@@ -1353,14 +1357,14 @@ describe("Orchestrator", () => {
             id: "bot-builder",
             projectId: mainProject.id,
             name: "@builder",
-            target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
           });
           const reviewer = decodeBot({
             id: "bot-rev",
             projectId: mainProject.id,
             name: "@reviewer",
-            target: { _tag: "Gemini", model: "gemini-4-neon" },
+            target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
             role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
           });
           yield* orch.registerBot(builder);
@@ -1469,7 +1473,7 @@ describe("Orchestrator", () => {
           id: "bot-reviewer",
           projectId: mainProject.id,
           name: "@reviewer",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Shared", roleId: reviewer.id },
         });
         yield* orch.registerBot(bot);
@@ -1568,7 +1572,7 @@ describe("Orchestrator", () => {
           id: "bot-lead",
           projectId: mainProject.id,
           name: "@lead",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         yield* orch.registerBot(lead);
@@ -1578,14 +1582,14 @@ describe("Orchestrator", () => {
         const renamed = yield* orch.updateBot({
           botId: lead.id,
           name: decodeNonBlank("@boss"),
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Two" }));
         // Another harness starts afresh
         yield* orch.updateBot({
           botId: lead.id,
           name: renamed.name,
-          target: { _tag: "Gemini", model: "gemini-helium" },
+          target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
         });
         yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Three" }));
 
@@ -1621,7 +1625,7 @@ describe("Orchestrator", () => {
         const chat = yield* orch.createChatSession({
           projectId: mainProject.id,
           title: decodeNonBlank("Scratch"),
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           mode: "default",
         });
         yield* orch.waitTask(
@@ -1630,7 +1634,7 @@ describe("Orchestrator", () => {
         const editedChat = yield* orch.updateChatSession({
           chatSessionId: chat.id,
           title: decodeNonBlank("Renamed"),
-          target: { _tag: "Claude", model: "claude-opus-5-6" },
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         yield* orch.deleteChatSession(chat.id);
         const deletedChat = yield* Effect.exit(orch.getChatSession(chat.id));
@@ -1672,7 +1676,7 @@ describe("Orchestrator", () => {
     // Same harness: the chat keeps its conversation
     expect(outcome.editedChat.target).toEqual({
       _tag: "Claude",
-      model: "claude-opus-5-6",
+      model: ClaudeModel.make("claude-opus-5-6"),
       sessionId: "harness-5",
     });
     expect(reasonOf(outcome.deletedChat)).toBe("ChatSessionNotFound");
@@ -1939,7 +1943,7 @@ describe("bot notes", () => {
         // Another harness starts a new conversation; another model on the same one doesn't
         const moveTo = (target: BotConfig["target"]) =>
           orch.updateBot({ botId: claudeBot.id, name: claudeBot.name, target });
-        yield* moveTo({ _tag: "Claude", model: "claude-opus-5-6" });
+        yield* moveTo({ _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") });
         yield* turn("same harness");
         expect(prompts.at(-1)).toBe("same harness");
         yield* moveTo(geminiBot.target);
@@ -2295,6 +2299,82 @@ describe("bot notes", () => {
         yield* orch.removeBot(claudeBot.id);
         const missing = yield* Effect.flip(orch.getTaskTrace(run1));
         expect(missing.reason._tag).toBe("TaskNotFound");
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("applies a bot's updated thinkingLevel from the next turn without losing sessionId, and forwards RateLimitUpdated", async () => {
+    const seenTargets: Array<TurnRequest["target"]> = [];
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        seenTargets.push(request.target);
+        const sid = request.target.sessionId ?? decodeSessionId("sess-think-1");
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId: sid }),
+          RateLimitUpdated.make({
+            harness: "claude",
+            window: UsageWindow.make({
+              id: decodeNonBlank("five_hour"),
+              label: decodeNonBlank("5-hour session"),
+              usedPercent: 85,
+              resetsAt: 1800000000000,
+              limitHit: false,
+            }),
+          }),
+          TextDelta.make({ text: "done" }),
+          TurnCompleted.make({ sessionId: sid }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const rateLimitFiber = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "RateLimitObserved"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("first") }),
+        );
+        yield* orch.updateBot({
+          botId: claudeBot.id,
+          name: claudeBot.name,
+          target: {
+            _tag: "Claude",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
+            thinkingLevel: "xhigh",
+          },
+        });
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("second") }),
+        );
+
+        const observed = yield* Fiber.join(rateLimitFiber);
+        expect(observed).toHaveLength(1);
+        expect(seenTargets).toEqual([
+          { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+          {
+            _tag: "Claude",
+            model: ClaudeModel.make("claude-sonnet-5-6"),
+            thinkingLevel: "xhigh",
+            sessionId: "sess-think-1",
+          },
+        ]);
       }).pipe(
         Effect.provide(
           Orchestrator.layer.pipe(

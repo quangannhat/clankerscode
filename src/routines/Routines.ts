@@ -186,6 +186,7 @@ const makeRoutineLlm = (adapter: HarnessAdapter["Service"], defaultCwd: string) 
                     SubagentUpdated: () => acc,
                     ContextUsageUpdated: () => acc,
                     ContextCompacted: () => acc,
+                    RateLimitUpdated: () => acc,
                     TurnCompleted: () => acc,
                   }),
                 )(event),

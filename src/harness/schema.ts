@@ -15,20 +15,37 @@ export type SubagentId = typeof SubagentId.Type;
 export const HarnessId = Schema.Literals(["claude", "gemini", "opencode"]);
 export type HarnessId = typeof HarnessId.Type;
 
-export const ClaudeModel = Schema.Literals(["claude-sonnet-5-6", "claude-opus-5-6"]);
+/** Harnesses that report how much of a subscription is used. OpenCode doesn't. */
+export const UsageHarnessId = Schema.Literals(["claude", "gemini"]);
+export type UsageHarnessId = typeof UsageHarnessId.Type;
+
+export const ClaudeModel = NonBlankString.pipe(Schema.brand("ClaudeModel"));
 export type ClaudeModel = typeof ClaudeModel.Type;
 
-export const GeminiModel = Schema.Literals(["gemini-4-neon", "gemini-helium"]);
+export const GeminiModel = NonBlankString.pipe(Schema.brand("GeminiModel"));
 export type GeminiModel = typeof GeminiModel.Type;
+
+export const ClaudeThinkingLevel = Schema.Literals(["low", "medium", "high", "xhigh", "max"]);
+export type ClaudeThinkingLevel = typeof ClaudeThinkingLevel.Type;
+
+export const GeminiThinkingLevel = Schema.Literals(["low", "medium", "high", "xhigh"]);
+export type GeminiThinkingLevel = typeof GeminiThinkingLevel.Type;
+
+export const ThinkingLevel = Schema.Literals(["low", "medium", "high", "xhigh", "max"]);
+export type ThinkingLevel = typeof ThinkingLevel.Type;
+
+export const DEFAULT_THINKING_LEVEL: GeminiThinkingLevel = "medium";
 
 export const ClaudeTarget = Schema.TaggedStruct("Claude", {
   model: ClaudeModel,
+  thinkingLevel: Schema.optionalKey(ClaudeThinkingLevel),
   sessionId: Schema.optionalKey(SessionId),
 });
 export type ClaudeTarget = typeof ClaudeTarget.Type;
 
 export const GeminiTarget = Schema.TaggedStruct("Gemini", {
   model: GeminiModel,
+  thinkingLevel: Schema.optionalKey(GeminiThinkingLevel),
   sessionId: Schema.optionalKey(SessionId),
 });
 export type GeminiTarget = typeof GeminiTarget.Type;
@@ -40,6 +57,7 @@ export const OpenCodeModel = Schema.Union([
 
 export const OpenCodeTarget = Schema.TaggedStruct("OpenCode", {
   model: OpenCodeModel,
+  thinkingLevel: Schema.optionalKey(ThinkingLevel),
   sessionId: Schema.optionalKey(SessionId),
 });
 export type OpenCodeTarget = typeof OpenCodeTarget.Type;
@@ -178,6 +196,25 @@ export type ContextUsageUpdated = typeof ContextUsageUpdated.Type;
 export const ContextCompacted = Schema.TaggedStruct("ContextCompacted", {});
 export type ContextCompacted = typeof ContextCompacted.Type;
 
+/** Live rate-limit window reported by a harness during a run. */
+export const UsageWindow = Schema.Struct({
+  id: NonBlankString,
+  label: NonBlankString,
+  /** Percentage of the window used, 0 to 100. */
+  usedPercent: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  /** Epoch milliseconds when this window resets, if known. */
+  resetsAt: Schema.optionalKey(Schema.Finite),
+  /** True when the harness explicitly reported this window as rejected / hit. */
+  limitHit: Schema.Boolean,
+});
+export type UsageWindow = typeof UsageWindow.Type;
+
+export const RateLimitUpdated = Schema.TaggedStruct("RateLimitUpdated", {
+  harness: UsageHarnessId,
+  window: UsageWindow,
+});
+export type RateLimitUpdated = typeof RateLimitUpdated.Type;
+
 /** The last event of a turn, once any background subagents have reported back too. */
 export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
   sessionId: SessionId,
@@ -194,6 +231,7 @@ export const HarnessEvent = Schema.Union([
   SubagentUpdated,
   ContextUsageUpdated,
   ContextCompacted,
+  RateLimitUpdated,
   TurnCompleted,
 ]);
 export type HarnessEvent = typeof HarnessEvent.Type;

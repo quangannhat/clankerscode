@@ -1,4 +1,4 @@
-import { Effect, Stream } from "effect";
+import { Effect, Predicate, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
 import type { AcpProcess } from "./AcpAdapter.ts";
@@ -17,6 +17,50 @@ const fakeAcp = ({ onClose, ...proc }: AcpProcess & { readonly onClose?: () => v
   Effect.acquireRelease(Effect.succeed<AcpProcess>(proc), () => Effect.sync(() => onClose?.()));
 
 describe("OpenCodeAdapter", () => {
+  it("sets the nearest thinking level the picked model has", async () => {
+    const effortsSentFor = async (...offered: ReadonlyArray<string>) => {
+      const sent: Array<Record<string, unknown>> = [];
+      const model = { id: "model", category: "model", currentValue: "a/one" };
+      const effort = (values: ReadonlyArray<string>) => ({
+        id: "effort",
+        category: "thought_level",
+        currentValue: "default",
+        options: values.map((value) => ({ value })),
+      });
+      const responses = [
+        {},
+        { sessionId: "ses_example", configOptions: [model, effort(["low", "medium", "high"])] },
+        { configOptions: offered.length > 0 ? [model, effort(offered)] : [model] },
+        // The last two answer the thinking change, when there is one, and the prompt.
+        { stopReason: "end_turn" },
+        { stopReason: "end_turn" },
+      ];
+      const adapter = makeOpenCodeAdapter(() =>
+        fakeAcp({
+          lines: Stream.fromIterable(
+            responses.map((result, i) => JSON.stringify({ id: i + 1, result })),
+          ),
+          send: (message) => Effect.sync(() => void sent.push(message)),
+        }),
+      );
+      await Effect.runPromise(
+        Stream.runDrain(
+          adapter.runTurn({
+            ...request,
+            target: { _tag: "OpenCode", model: "b/two", thinkingLevel: "medium" },
+          }),
+        ),
+      );
+      return sent.flatMap(({ params }) =>
+        Predicate.isObject(params) && params.configId === "effort" ? [params.value] : [],
+      );
+    };
+
+    expect(await effortsSentFor("low", "medium", "max")).toEqual(["medium"]);
+    expect(await effortsSentFor("high", "max", "default")).toEqual(["high"]);
+    expect(await effortsSentFor()).toEqual([]);
+  });
+
   it("forks a conversation when OpenCode advertises it, and says so when it doesn't", async () => {
     const forkWith = (sessionCapabilities: Record<string, unknown>) =>
       makeOpenCodeAdapter(() =>

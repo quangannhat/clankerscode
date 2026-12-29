@@ -14,6 +14,8 @@ import {
   ClaudeForkRequest,
   GeminiForkRequest,
   NonBlankString,
+  ClaudeModel,
+  GeminiModel,
   SessionId,
   SessionReady,
   TextDelta,
@@ -64,7 +66,7 @@ const runWithAdapter = <A, E>(spawnFn: AcpSpawnFn, effect: Effect.Effect<A, E, H
   Effect.runPromise(effect.pipe(Effect.provide(makeGeminiAdapterLayer(spawnFn))));
 
 const baseRequest: TurnRequest = {
-  target: { _tag: "Gemini", model: "gemini-4-neon" },
+  target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
   prompt: "Hello Gemini",
   cwd: "/tmp/project",
   mode: "plan",
@@ -213,8 +215,8 @@ describe("GeminiAdapter", () => {
             adapter.runTurn({
               ...baseRequest,
               target: resumed
-                ? { _tag: "Gemini", model: "gemini-4-neon", sessionId }
-                : { _tag: "Gemini", model: "gemini-4-neon" },
+                ? { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon"), sessionId }
+                : { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
               systemPrompt: "Be brief",
             }),
           );
@@ -380,7 +382,11 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({
             ...baseRequest,
-            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              sessionId: prevSession,
+            },
             mode: "plan",
           }),
         );
@@ -432,7 +438,11 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({
             ...baseRequest,
-            target: { _tag: "Gemini", model: "gemini-4-neon", sessionId: prevSession },
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              sessionId: prevSession,
+            },
             mode: "plan",
           }),
         );
@@ -607,7 +617,7 @@ describe("GeminiAdapter", () => {
           Stream.runCollect(
             adapter.runTurn({
               ...baseRequest,
-              target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+              target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             }),
           ),
         );
@@ -621,6 +631,158 @@ describe("GeminiAdapter", () => {
       expect(err?._tag).toBe("Fail");
       if (err?._tag === "Fail") {
         expect(err.error.reason._tag).toBe("InvalidConfig");
+      }
+    }
+  });
+
+  it("sets default and clamped thought_level via session/set_config_option", async () => {
+    const sentDefault: Array<Record<string, unknown>> = [];
+    const defaultLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-t1",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon" }],
+            },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "high",
+              options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(defaultLines, { onSend: (m) => sentDefault.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runDrain(adapter.runTurn(baseRequest));
+      }),
+    );
+
+    expect(sentDefault[2]?.method).toBe("session/set_config_option");
+    expect(sentDefault[2]?.params).toEqual({
+      sessionId: "gem-t1",
+      configId: "thought_level",
+      value: "medium",
+    });
+
+    // Switching model returns narrower thought_level options; xhigh clamps to high.
+    const sentClamped: Array<Record<string, unknown>> = [];
+    const clampedLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          sessionId: "gem-t2",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              currentValue: "gemini-helium",
+              options: [{ value: "gemini-4-neon" }, { value: "gemini-helium" }],
+            },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "low",
+              options: [
+                { value: "low" },
+                { value: "medium" },
+                { value: "high" },
+                { value: "xhigh" },
+              ],
+            },
+          ],
+        },
+      }),
+      // Response to setting model returns updated configOptions where xhigh is unsupported.
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: "gemini-4-neon" },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "low",
+              options: [{ value: "low" }, { value: "high" }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } }),
+    ];
+
+    await runWithAdapter(
+      () => makeFakeAcp(clampedLines, { onSend: (m) => sentClamped.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runDrain(
+          adapter.runTurn({
+            ...baseRequest,
+            target: {
+              _tag: "Gemini",
+              model: GeminiModel.make("gemini-4-neon"),
+              thinkingLevel: "xhigh",
+            },
+          }),
+        );
+      }),
+    );
+
+    expect(sentClamped[3]?.method).toBe("session/set_config_option");
+    expect(sentClamped[3]?.params).toEqual({
+      sessionId: "gem-t2",
+      configId: "thought_level",
+      value: "high",
+    });
+  });
+
+  it("formats Gemini quota/usage-limit prompt errors in plain words with reset time", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-rl" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        error: {
+          code: 429,
+          message: "RESOURCE_EXHAUSTED: quota exceeded, resets at 2026-12-29T20:00:00Z",
+        },
+      }),
+    ];
+
+    const exit = await runWithAdapter(
+      () => makeFakeAcp(lines),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        return yield* Effect.exit(Stream.runCollect(adapter.runTurn(baseRequest)));
+      }),
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = exit.cause.reasons[0];
+      expect(err?._tag).toBe("Fail");
+      if (err?._tag === "Fail") {
+        expect(err.error.reason.message).toContain("Google Antigravity usage limit reached");
+        expect(err.error.reason.message).toContain("Resets");
       }
     }
   });

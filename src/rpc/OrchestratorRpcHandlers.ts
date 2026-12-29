@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { UserActor } from "../orchestrator/schema.ts";
 import { Routines } from "../routines/Routines.ts";
@@ -10,6 +11,7 @@ import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
 export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
   Effect.gen(function* () {
     const orch = yield* Orchestrator;
+    const harnessInfo = yield* HarnessInfo;
     const directories = yield* DirectoryBrowser;
     const jira = yield* JiraMirror;
     const routines = yield* Routines;
@@ -61,6 +63,9 @@ export const OrchestratorRpcHandlersLayer = OrchestratorRpcs.toLayer(
       RunRoutine: ({ routineId }) => routines.runNow(routineId, "manual"),
       SetRoutinePaused: ({ routineId, paused }) => routines.setPaused(routineId, paused),
       RoutinesChanged: () => routines.changes,
+      GetHarnessModels: ({ refresh }) => harnessInfo.getModels({ refresh }),
+      GetSlashCommands: (input) => harnessInfo.getCommands(input),
+      GetHarnessUsage: ({ refresh }) => harnessInfo.getUsage({ refresh }),
       Events: () => orch.events,
     });
   }),

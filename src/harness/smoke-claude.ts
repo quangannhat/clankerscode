@@ -18,6 +18,8 @@ const logEvent = Match.type<HarnessEvent>().pipe(
       Effect.logInfo(
         `context: ${e.usage.usedTokens}${Predicate.isNotUndefined(e.usage.maxTokens) ? `/${e.usage.maxTokens}` : ""}`,
       ),
+    RateLimitUpdated: (e) =>
+      Effect.logInfo(`rate limit (${e.harness}): ${e.window.label} ${e.window.usedPercent}%`),
     TurnCompleted: (e) =>
       Effect.logInfo(
         `turn completed: ${e.sessionId}${Predicate.isNotUndefined(e.costUsd) ? ` ($${e.costUsd.toFixed(4)})` : ""}`,
