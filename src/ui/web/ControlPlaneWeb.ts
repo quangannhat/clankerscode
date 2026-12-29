@@ -3235,32 +3235,36 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       : Predicate.isNotUndefined(selectedBot) &&
                           renderItemEditPanel(selectedBot.name, selectedBot.target),
                   ),
-                  // Scrolls from the bottom (see .messages), so it opens on the latest turn.
-                  h.div.class("messages").children(
-                    h.div.class("messages-inner").children(
-                      visibleTurns.length === 0 &&
-                        h.div.class("empty-chat").children(
-                          Predicate.isNotUndefined(selectedBot)
-                            ? clankerAvatar(h, {
-                                seed: avatarSeedOf(selectedBot.id),
-                                gear: gearOf(selectedBot.id),
-                                mood: selectedBotMood,
-                                size: "xl",
-                              })
-                            : h.img
-                                .class("mascot")
-                                .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                          h.p.children(
-                            Predicate.isNotUndefined(selectedChatSession)
-                              ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
-                              : Predicate.isNotUndefined(selectedBot)
-                                ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
-                                : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
+                  // Scrolls from the bottom (see .messages). Keyed so each conversation opens on
+                  // its latest turn instead of inheriting the last one's scroll position.
+                  h.div
+                    .key(selectedChatSession?.id ?? selectedBot?.id ?? "none")
+                    .class("messages")
+                    .children(
+                      h.div.class("messages-inner").children(
+                        visibleTurns.length === 0 &&
+                          h.div.class("empty-chat").children(
+                            Predicate.isNotUndefined(selectedBot)
+                              ? clankerAvatar(h, {
+                                  seed: avatarSeedOf(selectedBot.id),
+                                  gear: gearOf(selectedBot.id),
+                                  mood: selectedBotMood,
+                                  size: "xl",
+                                })
+                              : h.img
+                                  .class("mascot")
+                                  .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                            h.p.children(
+                              Predicate.isNotUndefined(selectedChatSession)
+                                ? "One-off session ready. Send a prompt — it stays separate from your bots' context."
+                                : Predicate.isNotUndefined(selectedBot)
+                                  ? `${selectedBot.name} is warmed up and slightly rattling. Give it something to do.`
+                                  : "No clanker selected. Click + New in the sidebar to add a bot or start a chat.",
+                            ),
                           ),
-                        ),
-                      ...visibleTurns.map(renderSessionTurn),
+                        ...visibleTurns.map(renderSessionTurn),
+                      ),
                     ),
-                  ),
                   Predicate.isNotNull(model.error) &&
                     h.p.attr("role", "alert").class("error-banner").children(model.error),
                   h.form

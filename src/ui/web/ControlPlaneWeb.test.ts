@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
-import type { Locator } from "effect/ui/testing";
+import { Locator } from "effect/ui/testing";
 import { NonBlankString, SessionId } from "../../harness/schema.ts";
 import {
   RoutineId,
@@ -65,6 +65,7 @@ const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
+const decodeKeyed = Schema.decodeUnknownSync(Schema.Struct({ elementKey: Schema.String }));
 const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
 
 const mainProject = decodeProject({
@@ -132,6 +133,33 @@ describe("ControlPlaneWeb", () => {
         });
         s.resolve(DelegateTask, ControlPlaneMessage.CommandFailed({ message: "Offline" }));
         s.expect(HtmlLocator.role("alert")).toHaveText("Offline");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("gives each conversation its own message list, so none inherits another's scroll", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot, geminiBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        const messageListKey = () =>
+          decodeKeyed(Locator.elements(s.root).find((node) => node.attrs?.["class"] === "messages"))
+            .elementKey;
+
+        s.click(HtmlLocator.role("button", { name: "Claude Bot (Claude)" }));
+        expect(messageListKey()).toBe(claudeBot.id);
+        s.click(HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" }));
+        expect(messageListKey()).toBe(geminiBot.id);
       }).pipe(Effect.scoped),
     );
   });
