@@ -6,6 +6,8 @@ import { botSettings, sharedRoleOf } from "../orchestrator/roles.ts";
 import {
   BotActor,
   BotId,
+  BotNotes,
+  MAX_BOT_NOTES,
   OrchestratorError,
   SessionChoice,
   TaskId,
@@ -48,6 +50,8 @@ const describeOrchestratorError = (err: OrchestratorError): string =>
       BotBusy: (r) =>
         `Bot ${r.botId} is busy with run ${r.activeTaskId}; try again later or pick another bot.`,
       BotNotFound: (r) => `No bot ${r.botId} in this project. Call list_bots to see who exists.`,
+      BotNotesChanged: (r) =>
+        `Your notes changed since you last saw them, so nothing was saved. Merge your changes into the current text and call update_notes again:\n\n${r.current || "(empty)"}`,
       TaskNotFound: (r) => `Run not found: ${r.taskId}`,
       WorkTaskNotFound: (r) => `Work task not found: ${r.workTaskId}`,
       WorkTaskBusy: (r) =>
@@ -132,7 +136,7 @@ const DelegateWorkTask = Tool.make("delegate_work_task", {
     }),
     session: Schema.optionalKey(SessionChoice).annotate({
       description:
-        "'resume' (default) continues the bot's earlier session on this task, or its main conversation. 'new' starts a fresh worker with the bot's role but no memory: cheaper, and best for self-contained work.",
+        "'resume' (default) continues the bot's earlier session on this task, or its main conversation. 'new' starts a fresh worker with the bot's role and notes but none of its conversation: cheaper, and best for self-contained work.",
     }),
     wait: Schema.optionalKey(Schema.Boolean).annotate({
       description: "false returns at once and sends the answer to your inbox. Default true.",
@@ -151,6 +155,17 @@ const MessageBot = Tool.make("message_bot", {
   }),
 });
 
+const UpdateNotes = Tool.make("update_notes", {
+  ...toolOptions,
+  description:
+    "Replace your own notes: what you will still know after your conversation is reset. Keep lasting facts (preferences, conventions, decisions, open work), not details of a single task.",
+  parameters: Schema.Struct({
+    notes: BotNotes.annotate({
+      description: `Your full notes in markdown, at most ${MAX_BOT_NOTES} characters; replaces the old text`,
+    }),
+  }),
+});
+
 export const OrchestratorToolkit = Toolkit.make(
   ListBots,
   ListWorkTasks,
@@ -159,6 +174,7 @@ export const OrchestratorToolkit = Toolkit.make(
   UpdateWorkTask,
   DelegateWorkTask,
   MessageBot,
+  UpdateNotes,
 );
 
 // ---------------------------------------------------------------------------
@@ -339,6 +355,12 @@ export const OrchestratorToolkitHandlers = OrchestratorToolkit.toLayer(
             },
           }),
         )(reply);
+      }),
+
+      update_notes: Effect.fn("Mcp.update_notes")(function* ({ notes }) {
+        const { runId } = yield* McpCaller;
+        yield* orch.updateNotes(runId, notes).pipe(Effect.mapError(toToolFailure));
+        return "Notes saved.";
       }),
 
       message_bot: Effect.fn("Mcp.message_bot")(function* ({ botId, message, workTaskId }) {

@@ -232,6 +232,11 @@ describe("Orchestrator MCP endpoint", () => {
           }),
         ]);
 
+        // Its notes came with the first message, and it can replace them
+        expect(leadRequest?.prompt).toContain("[Your Notes]");
+        yield* Effect.promise(() => client.callTool("update_notes", { notes: "Tabs, not spaces" }));
+        expect((yield* orch.getBot(lead.id)).notes).toBe("Tabs, not spaces");
+
         const foreignRead = toolText(
           (yield* Effect.promise(() => client.callTool("get_work_task", { id: foreign.id })))
             .result,

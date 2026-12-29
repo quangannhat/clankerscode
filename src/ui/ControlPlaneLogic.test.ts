@@ -241,6 +241,7 @@ describe("ControlPlaneLogic", () => {
           item: botItem,
           name: "Claude Bot",
           target: claudeBot.target,
+          notes: { before: "", after: "" },
         });
         s.send(ControlPlaneMessage.ChangedEditName({ value: "  " })).send(
           ControlPlaneMessage.SubmittedEdit(),

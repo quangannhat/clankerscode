@@ -16,6 +16,7 @@ import {
 } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ContextCompacted,
   HarnessError,
   NonBlankString,
   SessionId,
@@ -1850,4 +1851,111 @@ describe("delegateAndWait", () => {
         }
       }),
     ));
+});
+
+describe("bot notes", () => {
+  it("reach each conversation once, survive a reset, and never overwrite someone else's edit", async () => {
+    const prompts: Array<string> = [];
+    const gate = Deferred.makeUnsafe<void>();
+    const holding = Deferred.makeUnsafe<void>();
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        prompts.push(request.prompt);
+        const sessionId = request.target.sessionId ?? decodeSessionId(`h-${prompts.length}`);
+        return Stream.make(SessionReady.make({ sessionId })).pipe(
+          Stream.concat(
+            request.prompt.endsWith("hold")
+              ? Stream.fromEffectDrain(
+                  Deferred.succeed(holding, undefined).pipe(Effect.andThen(Deferred.await(gate))),
+                )
+              : request.prompt === "compact"
+                ? Stream.make(ContextCompacted.make({}))
+                : request.prompt.endsWith("fail")
+                  ? Stream.fail(
+                      new HarnessError({
+                        reason: new StartupFailed({ harness: "claude", message: "no quota" }),
+                      }),
+                    )
+                  : Stream.empty,
+          ),
+          Stream.concat(Stream.make(TurnCompleted.make({ sessionId }))),
+        );
+      },
+    });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const start = (prompt: string) =>
+          orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank(prompt) });
+        const turn = (prompt: string) => Effect.flatMap(start(prompt), orch.waitTask);
+        const userEdit = (before: string, after: string) =>
+          orch.updateBot({
+            botId: claudeBot.id,
+            name: claudeBot.name,
+            target: claudeBot.target,
+            notes: { before, after },
+          });
+
+        yield* userEdit("", "Use tabs.");
+        yield* turn("one");
+        yield* turn("two");
+        expect(prompts[0]).toContain("[Your Notes]");
+        expect(prompts[0]).toContain("Use tabs.");
+        expect(prompts[1]).toBe("two");
+
+        // A user edit mid-turn wins over the bot's older copy; the bot then merges
+        const held = yield* start("hold");
+        yield* Deferred.await(holding);
+        yield* userEdit("Use tabs.", "Use spaces.");
+        const refused = yield* Effect.flip(orch.updateNotes(held, "Use tabs. Be brief."));
+        expect(refused.reason).toMatchObject({ _tag: "BotNotesChanged", current: "Use spaces." });
+        yield* orch.updateNotes(held, "Use spaces. Be brief.");
+        expect((yield* Effect.flip(userEdit("Use spaces.", "Mine"))).reason._tag).toBe(
+          "BotNotesChanged",
+        );
+        yield* Deferred.succeed(gate, undefined);
+        yield* orch.waitTask(held);
+
+        // It wrote them itself, so they aren't repeated; a user's edit is announced
+        yield* turn("three");
+        expect(prompts.at(-1)).toBe("three");
+        yield* userEdit("Use spaces. Be brief.", "Be brief.");
+        yield* turn("four");
+        expect(prompts.at(-1)).toContain("changed since you last saw them");
+
+        // Sent again once compaction may have dropped them, or a turn carrying them failed
+        yield* turn("compact");
+        yield* turn("fail");
+        yield* turn("after");
+        for (const sent of prompts.slice(-2)) expect(sent).toContain("[Your Notes]");
+
+        // Another harness starts a new conversation; another model on the same one doesn't
+        const moveTo = (target: BotConfig["target"]) =>
+          orch.updateBot({ botId: claudeBot.id, name: claudeBot.name, target });
+        yield* moveTo({ _tag: "Claude", model: "claude-opus-5-6" });
+        yield* turn("same harness");
+        expect(prompts.at(-1)).toBe("same harness");
+        yield* moveTo(geminiBot.target);
+        yield* turn("new harness");
+        expect(prompts.at(-1)).toContain("[Your Notes]");
+
+        yield* orch.resetBotSession(claudeBot.id);
+        // A slash command must stay first, so the notes wait a turn
+        yield* turn("/review");
+        expect(prompts.at(-1)).toBe("/review");
+        yield* turn("five");
+        expect(prompts.at(-1)).toContain("[Your Notes]");
+        expect(prompts.at(-1)).toContain("Be brief.");
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
 });

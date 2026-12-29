@@ -13,6 +13,7 @@ const logEvent = Match.type<HarnessEvent>().pipe(
     ToolFailed: (e) => Effect.logWarning(`tool failed: ${e.toolCallId} -> ${e.error}`),
     SubagentUpdated: ({ subagent }) =>
       Effect.logInfo(`subagent ${subagent.status}: ${subagent.description}`),
+    ContextCompacted: () => Effect.logInfo("context compacted"),
     ContextUsageUpdated: (e) =>
       Effect.logInfo(
         `context: ${e.usage.usedTokens}${Predicate.isNotUndefined(e.usage.maxTokens) ? `/${e.usage.maxTokens}` : ""}`,

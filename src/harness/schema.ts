@@ -147,6 +147,10 @@ export const ContextUsageUpdated = Schema.TaggedStruct("ContextUsageUpdated", {
 });
 export type ContextUsageUpdated = typeof ContextUsageUpdated.Type;
 
+/** The harness summarised its history to save space, so earlier messages may be lost. */
+export const ContextCompacted = Schema.TaggedStruct("ContextCompacted", {});
+export type ContextCompacted = typeof ContextCompacted.Type;
+
 /** The last event of a turn, once any background subagents have reported back too. */
 export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
   sessionId: SessionId,
@@ -162,6 +166,7 @@ export const HarnessEvent = Schema.Union([
   ToolFailed,
   SubagentUpdated,
   ContextUsageUpdated,
+  ContextCompacted,
   TurnCompleted,
 ]);
 export type HarnessEvent = typeof HarnessEvent.Type;

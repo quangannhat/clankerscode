@@ -12,6 +12,7 @@ import {
 } from "./ClaudeAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
+  ContextCompacted,
   SessionId,
   SessionReady,
   SubagentUpdated,
@@ -200,6 +201,7 @@ describe("ClaudeAdapter", () => {
         description: "Read the code",
       },
       { type: "system", subtype: "task_started", task_id: "sh-1", task_type: "local_bash" },
+      { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto" } },
       text("Started a reader."),
       { type: "result", subtype: "success", total_cost_usd: 0.1, session_id: "sess-bg" },
       text("subagent chatter", "tool-1"),
@@ -247,6 +249,7 @@ describe("ClaudeAdapter", () => {
     expect(events).toEqual([
       SessionReady.make({ sessionId }),
       subagent("running", 0),
+      ContextCompacted.make({}),
       TextDelta.make({ text: "Started a reader." }),
       subagent("running", 900),
       subagent("completed", 900),

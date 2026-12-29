@@ -25,7 +25,7 @@ import type {
 } from "../../orchestrator/schema.ts";
 import { describeCron, formatTimeUntil } from "../../routines/describeCron.ts";
 import type { RoutineRun, RoutineSummary } from "../../routines/schema.ts";
-import { type Role, type RoleGear, RoleId } from "../../orchestrator/schema.ts";
+import { MAX_BOT_NOTES, type Role, type RoleGear, RoleId } from "../../orchestrator/schema.ts";
 import {
   actorLabel,
   ArchiveChatSession,
@@ -424,6 +424,16 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .class("btn btn-sm")
                   .on("click", ControlPlaneMessage.CancelledEdit())
                   .children("Cancel"),
+                Predicate.isNotNull(edit.notes) &&
+                  h.label.class("item-edit-notes").children(
+                    "Notes: what it remembers after a reset. It updates them too.",
+                    h.textarea
+                      .attr("aria-label", "Notes")
+                      .attr("rows", "8")
+                      .attr("maxlength", String(MAX_BOT_NOTES))
+                      .value(edit.notes.after)
+                      .on("input", ({ value }) => ControlPlaneMessage.ChangedEditNotes({ value })),
+                  ),
               ),
           ConfirmingDelete: (edit) =>
             h.div

@@ -36,6 +36,7 @@ import {
   SessionChoice,
   TaskId,
   TaskRecord,
+  BotNotesEdit,
   UpdateBotInput,
   UpdateChatSessionInput,
   WorkTask,
@@ -123,6 +124,8 @@ export const ItemEditing = Schema.TaggedStruct("Editing", {
   item: EditedItem,
   name: Schema.String,
   target: HarnessTarget,
+  /** The bot's notes, before and after; null for a chat, which has none. */
+  notes: Schema.NullOr(Schema.Struct({ ...BotNotesEdit.fields, after: Schema.String })),
 });
 /** Asked to delete, waiting for a yes. */
 export const ItemConfirmingDelete = Schema.TaggedStruct("ConfirmingDelete", { item: EditedItem });
@@ -899,6 +902,7 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   RequestedResetBotSession: { botId: BotId },
   StartedEditing: { item: EditedItem },
   ChangedEditName: { value: Schema.String },
+  ChangedEditNotes: { value: Schema.String },
   PickedEditModel: { value: Schema.String },
   CancelledEdit: {},
   SubmittedEdit: {},
@@ -2382,27 +2386,34 @@ export const ControlPlaneLogic = Component.define({
             Option.map(Option.fromUndefinedOr($.model.bots.find((b) => b.id === botId)), (bot) => ({
               name: bot.name,
               target: bot.target,
+              notes: { before: bot.notes, after: bot.notes },
             })),
           ChatSession: ({ chatSessionId }) =>
             Option.flatMap(
               Option.fromUndefinedOr($.model.chatSessions.find((cs) => cs.id === chatSessionId)),
               (session) =>
                 session.owner._tag === "OneOff"
-                  ? Option.some({ name: session.owner.title, target: session.target })
+                  ? Option.some({ name: session.owner.title, target: session.target, notes: null })
                   : Option.none(),
             ),
         }),
       );
       return Option.match(current, {
         onNone: () => $.model,
-        onSome: ({ name, target }) =>
-          $.evolve({ itemEdit: ItemEditing.make({ item, name, target }), error: null }),
+        onSome: ({ name, target, notes }) =>
+          $.evolve({ itemEdit: ItemEditing.make({ item, name, target, notes }), error: null }),
       });
     },
     ChangedEditName: ($, { value }) => {
       const edit = $.model.itemEdit;
       if (edit._tag !== "Editing") return $.model;
       return $.evolve({ itemEdit: ItemEditing.make({ ...edit, name: value }) });
+    },
+    ChangedEditNotes: ($, { value }) => {
+      const edit = $.model.itemEdit;
+      if (edit._tag !== "Editing" || Predicate.isNull(edit.notes)) return $.model;
+      const notes = { before: edit.notes.before, after: value };
+      return $.evolve({ itemEdit: ItemEditing.make({ ...edit, notes }) });
     },
     PickedEditModel: ($, { value }) => {
       const edit = $.model.itemEdit;
@@ -2424,7 +2435,15 @@ export const ControlPlaneLogic = Component.define({
               Bot: ({ botId }) =>
                 $.evolve({ error: null }).run(
                   UpdateBot.make({
-                    input: UpdateBotInput.make({ botId, name, target: edit.target }),
+                    input:
+                      Predicate.isNull(edit.notes) || edit.notes.after === edit.notes.before
+                        ? UpdateBotInput.make({ botId, name, target: edit.target })
+                        : UpdateBotInput.make({
+                            botId,
+                            name,
+                            target: edit.target,
+                            notes: edit.notes,
+                          }),
                   }),
                 ),
               ChatSession: ({ chatSessionId }) =>
@@ -3045,6 +3064,7 @@ export const ControlPlaneLogic = Component.define({
           WorkTaskUpdated: ({ workTask }) =>
             $.evolve({ workTasks: upsertWorkTask($.model.workTasks, workTask) }),
           ChatSessionUpdated: ({ session }) => $.evolve(applyChatSessionUpdate($.model, session)),
+          BotSaved: ({ bot }) => $.evolve({ bots: upsertById($.model.bots, bot) }),
           RoleSaved: ({ role }) => $.evolve(withRoles($.model, upsertById($.model.roles, role))),
           RoleRemoved: ({ roleId }) =>
             $.evolve(

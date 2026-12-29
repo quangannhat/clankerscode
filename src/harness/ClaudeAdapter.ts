@@ -10,6 +10,7 @@ import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
+  ContextCompacted,
   HarnessError,
   InvalidConfig,
   NonBlankString,
@@ -334,6 +335,10 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     // Claude announces the session again each time a background subagent wakes it.
     const previous = yield* Ref.getAndSet(refs.session, Option.some(sessionId));
     return Option.contains(previous, sessionId) ? [] : [SessionReady.make({ sessionId })];
+  }
+
+  if (msg.type === "system" && msg.subtype === "compact_boundary") {
+    return [ContextCompacted.make({})];
   }
 
   if (msg.type === "system") {

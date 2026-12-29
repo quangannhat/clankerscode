@@ -49,6 +49,9 @@ import {
   ApprovalResolved,
   AutoTurnLimitReached,
   BotBusy,
+  BotNotesChanged,
+  BotSaved,
+  MAX_BOT_NOTES,
   BotMessageDelivered,
   BotMessageQueued,
   BotNotFound,
@@ -120,6 +123,7 @@ import {
   type SendToChatSessionInput,
   type TaskOwner,
   type TaskState,
+  type BotNotesEdit,
   type UpdateBotInput,
   type UpdateChatSessionInput,
   type UpdateWorkTaskInput,
@@ -154,6 +158,19 @@ const buildWorkTaskPrompt = (workTask: WorkTask, note: string | undefined): stri
   );
   return sections.join("\n\n");
 };
+
+/**
+ * What a turn starts with if its conversation hasn't seen the bot's notes as they
+ * are now. Sent with the message, as changing the system prompt mid-conversation
+ * would make the harness reprocess all of it.
+ */
+const withNotes = (prompt: string, notes: string, seen: string | undefined): string =>
+  [
+    Predicate.isUndefined(seen) ? "[Your Notes]" : "[Your Notes, changed since you last saw them]",
+    `These outlive this conversation; you and the user both edit them. When you learn something worth knowing next time (a preference, a convention, a decision, work left open), save it with \`update_notes\` (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"). That replaces the whole text, up to ${MAX_BOT_NOTES} characters, never changes the project, and is fine in plan (read-only) mode.`,
+    notes.trim().length > 0 ? notes.trim() : "(empty)",
+    `[Message]\n${prompt}`,
+  ].join("\n\n");
 
 /**
  * Pure application of a progress report to a work task, appending activity
@@ -596,6 +613,11 @@ export class Orchestrator extends Context.Service<
     readonly resetBotSession: (botId: BotId) => Effect.Effect<void, OrchestratorError>;
     /** Its sessions take the new model from their next turn. */
     readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotConfig, OrchestratorError>;
+    /**
+     * Replaces the notes of the bot running `runId`. If they changed since its
+     * conversation saw them, fails with the current text, which then counts as seen.
+     */
+    readonly updateNotes: (runId: TaskId, notes: string) => Effect.Effect<void, OrchestratorError>;
     /** Removes the bot with its sessions and runs, and unassigns its tasks. Refused mid-turn. */
     readonly removeBot: (botId: BotId) => Effect.Effect<void, OrchestratorError>;
     /** One-off chats only. */
@@ -1064,6 +1086,30 @@ export class Orchestrator extends Context.Service<
           );
         }, sessionLock.withPermits(1));
 
+        /** Saves `f(session)`, from its latest copy; nothing if the session is gone. */
+        const modifyChatSession = Effect.fnUntraced(function* (
+          id: ChatSessionId,
+          f: (current: ChatSession) => ChatSession,
+        ) {
+          const now = yield* Clock.currentTimeMillis;
+          const updated = yield* Ref.modify(chatSessionsRef, (m) => {
+            const current = m.get(id);
+            if (Predicate.isUndefined(current)) return [Option.none<ChatSession>(), m] as const;
+            const session = ChatSession.make({ ...f(current), updatedAt: now });
+            return [Option.some(session), new Map(m).set(id, session)] as const;
+          });
+          if (Option.isSome(updated)) yield* commitChatSession(updated.value);
+        });
+
+        const markNotesSeen = (id: ChatSessionId | undefined, notesSeen: string) =>
+          Predicate.isUndefined(id)
+            ? Effect.void
+            : modifyChatSession(id, (current) => ({ ...current, notesSeen }));
+
+        /** Has the conversation's next turn send the notes again. */
+        const forgetNotesSeen = (id: ChatSessionId) =>
+          modifyChatSession(id, Struct.omit(["notesSeen"]));
+
         /** How a bot runs right now: its own settings, or its shared role's as they are now. */
         const settingsFor = Effect.fnUntraced(function* (bot: BotConfig) {
           const roles = yield* Ref.get(rolesRef);
@@ -1103,7 +1149,13 @@ export class Orchestrator extends Context.Service<
           // A turn in flight still reports its harness session for the target it began with.
           if ((yield* Ref.get(activeSessionTasksRef)).has(session.id)) return session;
           const base = {
-            ...Struct.omit(session, ["systemPrompt"]),
+            // Without its harness session it starts afresh, so it has yet to see the notes.
+            ...Struct.omit(
+              session,
+              Predicate.isUndefined(target.sessionId)
+                ? ["systemPrompt", "notesSeen"]
+                : ["systemPrompt"],
+            ),
             mode: settings.mode,
             setup,
             target,
@@ -1270,16 +1322,56 @@ export class Orchestrator extends Context.Service<
           return found;
         });
 
+        const commitBot = Effect.fnUntraced(function* (bot: BotConfig) {
+          yield* store.saveBot(bot);
+          yield* mapSet(botsRef, bot.id, bot);
+          yield* PubSub.publish(pubsub, BotSaved.make({ bot }));
+        }, Effect.uninterruptible);
+
+        const editedNotes = Effect.fnUntraced(function* (bot: BotConfig, edit: BotNotesEdit) {
+          if (bot.notes !== edit.before) {
+            return yield* new OrchestratorError({
+              reason: new BotNotesChanged({ botId: bot.id, current: bot.notes }),
+            });
+          }
+          return edit.after;
+        });
+
         const updateBot = Effect.fn("Orchestrator.updateBot")(function* (input: UpdateBotInput) {
           const bot = yield* getBot(input.botId);
+          const notes = Predicate.isUndefined(input.notes)
+            ? bot.notes
+            : yield* editedNotes(bot, input.notes);
           const updated = BotConfig.make({
             ...bot,
             name: input.name,
             target: withoutSessionId(input.target),
+            notes,
           });
-          yield* store.saveBot(updated);
-          yield* mapSet(botsRef, bot.id, updated);
+          yield* commitBot(updated);
           return updated;
+        }, sessionLock.withPermits(1));
+
+        const updateNotes = Effect.fn("Orchestrator.updateNotes")(function* (
+          runId: TaskId,
+          notes: string,
+        ) {
+          const { owner } = yield* getTask(runId);
+          if (owner._tag !== "Bot") {
+            return yield* new OrchestratorError({ reason: new TaskNotFound({ taskId: runId }) });
+          }
+          const bot = yield* getBot(owner.botId);
+          const session = Predicate.isUndefined(owner.chatSessionId)
+            ? undefined
+            : (yield* Ref.get(chatSessionsRef)).get(owner.chatSessionId);
+          const edit = { before: session?.notesSeen ?? "", after: notes };
+          yield* editedNotes(bot, edit).pipe(
+            Effect.tapError(() => markNotesSeen(owner.chatSessionId, bot.notes)),
+          );
+          yield* commitBot(BotConfig.make({ ...bot, notes })).pipe(
+            Effect.andThen(markNotesSeen(owner.chatSessionId, notes)),
+            Effect.uninterruptible,
+          );
         }, sessionLock.withPermits(1));
 
         /** A run matching `ranHere` that hasn't fully finished yet. */
@@ -1492,6 +1584,25 @@ export class Orchestrator extends Context.Service<
           assignedBotId: BotId | undefined,
           prompt: NonBlankString,
         ) {
+          const bot = Predicate.isUndefined(assignedBotId)
+            ? undefined
+            : (yield* Ref.get(botsRef)).get(assignedBotId);
+          const mcpServers =
+            Predicate.isNotUndefined(mcpUrl) && Predicate.isNotUndefined(assignedBotId)
+              ? [orchestratorMcpServer(mcpUrl, taskId)]
+              : [];
+          /**
+           * The bot's notes, if this turn should carry them: they're news to the conversation,
+           * and either say something or can be filled in. A slash command must come first in
+           * its message, so there they wait for the next turn.
+           */
+          const sentNotes =
+            Predicate.isNotUndefined(bot) &&
+            bot.notes !== chatSession.notesSeen &&
+            (bot.notes.length > 0 || mcpServers.length > 0) &&
+            !prompt.startsWith("/")
+              ? bot.notes
+              : undefined;
           const replyRef = yield* Ref.make<Reply>({
             output: "",
             answerStart: 0,
@@ -1556,24 +1667,12 @@ export class Orchestrator extends Context.Service<
               SessionReady: (e) =>
                 Effect.gen(function* () {
                   yield* Ref.set(sessionRef, Option.some(e.sessionId));
-                  const now = yield* Clock.currentTimeMillis;
-                  const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
-                    const current = m.get(chatSession.id);
-                    if (Predicate.isUndefined(current)) {
-                      return [Option.none<ChatSession>(), m] as const;
-                    }
-                    const nextSession = ChatSession.make({
-                      ...current,
-                      target: withSessionId(current.target, e.sessionId),
-                      updatedAt: now,
-                    });
-                    const next = new Map(m);
-                    next.set(chatSession.id, nextSession);
-                    return [Option.some(nextSession), next] as const;
+                  yield* modifyChatSession(chatSession.id, (current) => {
+                    const target = withSessionId(current.target, e.sessionId);
+                    return Predicate.isUndefined(sentNotes)
+                      ? { ...current, target }
+                      : { ...current, target, notesSeen: sentNotes };
                   });
-                  if (Option.isSome(updatedSession)) {
-                    yield* commitChatSession(updatedSession.value);
-                  }
                 }),
               TextDelta: (e) =>
                 Effect.gen(function* () {
@@ -1602,26 +1701,11 @@ export class Orchestrator extends Context.Service<
               SubagentUpdated: (e) =>
                 PubSub.publish(pubsub, TaskSubagentUpdated.make({ taskId, subagent: e.subagent })),
               ContextUsageUpdated: (e) =>
-                Effect.gen(function* () {
-                  const now = yield* Clock.currentTimeMillis;
-                  const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
-                    const current = m.get(chatSession.id);
-                    if (Predicate.isUndefined(current)) {
-                      return [Option.none<ChatSession>(), m] as const;
-                    }
-                    const nextSession = ChatSession.make({
-                      ...current,
-                      contextUsage: e.usage,
-                      updatedAt: now,
-                    });
-                    const next = new Map(m);
-                    next.set(chatSession.id, nextSession);
-                    return [Option.some(nextSession), next] as const;
-                  });
-                  if (Option.isSome(updatedSession)) {
-                    yield* commitChatSession(updatedSession.value);
-                  }
-                }),
+                modifyChatSession(chatSession.id, (current) => ({
+                  ...current,
+                  contextUsage: e.usage,
+                })),
+              ContextCompacted: () => forgetNotesSeen(chatSession.id),
               TurnCompleted: (e) =>
                 Effect.gen(function* () {
                   const reply = yield* Ref.get(replyRef);
@@ -1633,12 +1717,13 @@ export class Orchestrator extends Context.Service<
             }),
           );
 
-          const mcpServers =
-            Predicate.isNotUndefined(mcpUrl) && Predicate.isNotUndefined(assignedBotId)
-              ? [orchestratorMcpServer(mcpUrl, taskId)]
-              : [];
+          const sentPrompt = Predicate.isUndefined(sentNotes)
+            ? prompt
+            : yield* decodeNonBlank(withNotes(prompt, sentNotes, chatSession.notesSeen)).pipe(
+                Effect.orDie,
+              );
           yield* adapter
-            .runTurn(buildTurnRequest(chatSession, prompt, mcpServers), onApproval)
+            .runTurn(buildTurnRequest(chatSession, sentPrompt, mcpServers), onApproval)
             .pipe(
               Stream.runForEach(handleEvent),
               Effect.onExit((exit) =>
@@ -1662,6 +1747,10 @@ export class Orchestrator extends Context.Service<
                       taskId,
                       makeFailedState(prompt, formatFailureCause(exit.cause), output, session),
                     );
+                  }
+                  // The harness may not have kept a message whose turn failed.
+                  if (Exit.isFailure(exit) && Predicate.isNotUndefined(sentNotes)) {
+                    yield* forgetNotesSeen(chatSession.id);
                   }
                   yield* finalizeTaskRun(taskId, chatSession.id, assignedBotId);
                 }),
@@ -2235,6 +2324,7 @@ export class Orchestrator extends Context.Service<
 
         return Orchestrator.of({
           updateBot,
+          updateNotes,
           removeBot,
           updateChatSession,
           deleteChatSession,

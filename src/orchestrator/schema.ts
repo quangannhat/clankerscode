@@ -233,6 +233,10 @@ export const BotOwnRole = Schema.TaggedStruct("Own", {
 export const BotRole = Schema.Union([BotSharedRole, BotOwnRole]);
 export type BotRole = typeof BotRole.Type;
 
+/** What a bot remembers when its conversation is reset; kept short since every fresh session reads it. */
+export const MAX_BOT_NOTES = 4000;
+export const BotNotes = Schema.String.check(Schema.isMaxLength(MAX_BOT_NOTES));
+
 export const BotConfig = Schema.Struct({
   id: BotId,
   projectId: ProjectId,
@@ -242,6 +246,8 @@ export const BotConfig = Schema.Struct({
   role: BotRole,
   /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
   avatarSeed: Schema.optionalKey(NonBlankString),
+  /** Written by the bot (`update_notes`) and the user alike. */
+  notes: BotNotes.pipe(Schema.withDecodingDefaultKey(Effect.succeed(""))),
 });
 export type BotConfig = typeof BotConfig.Type;
 
@@ -279,6 +285,8 @@ export const ChatSession = Schema.Struct({
   mode: PermissionMode,
   setup: SessionSetup.pipe(Schema.withDecodingDefaultKey(Effect.succeed("full"))),
   systemPrompt: Schema.optionalKey(NonBlankString),
+  /** The bot's notes as this conversation last saw them; unset until its first turn. */
+  notesSeen: Schema.optionalKey(BotNotes),
   contextUsage: Schema.optionalKey(ContextUsage),
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
@@ -301,11 +309,16 @@ export const SendToChatSessionInput = Schema.Struct({
 });
 export type SendToChatSessionInput = typeof SendToChatSessionInput.Type;
 
+/** An edit of a bot's notes, refused if they no longer read `before`. */
+export const BotNotesEdit = Schema.Struct({ before: Schema.String, after: BotNotes });
+export type BotNotesEdit = typeof BotNotesEdit.Type;
+
 /** Renames a bot and picks its model; its sessions take the model from their next turn. */
 export const UpdateBotInput = Schema.Struct({
   botId: BotId,
   name: NonBlankString,
   target: HarnessTarget,
+  notes: Schema.optionalKey(BotNotesEdit),
 });
 export type UpdateBotInput = typeof UpdateBotInput.Type;
 
@@ -435,11 +448,13 @@ export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
   session: ChatSession,
 });
 
+export const BotSaved = Schema.TaggedStruct("BotSaved", { bot: BotConfig });
 export const RoleSaved = Schema.TaggedStruct("RoleSaved", { role: Role });
 export const RoleRemoved = Schema.TaggedStruct("RoleRemoved", { roleId: RoleId });
 
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
+  BotSaved,
   RoleSaved,
   RoleRemoved,
   WorkTaskUpdated,
@@ -482,6 +497,12 @@ export class RoleInUse extends Schema.TaggedError<RoleInUse>()("RoleInUse", {
 export class BotBusy extends Schema.TaggedError<BotBusy>()("BotBusy", {
   botId: BotId,
   activeTaskId: TaskId,
+}) {}
+
+/** Someone else changed the bot's notes since the caller last read them. */
+export class BotNotesChanged extends Schema.TaggedError<BotNotesChanged>()("BotNotesChanged", {
+  botId: BotId,
+  current: BotNotes,
 }) {}
 
 export class TaskNotFound extends Schema.TaggedError<TaskNotFound>()("TaskNotFound", {
@@ -539,6 +560,7 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       RoleNotFound,
       RoleInUse,
       BotBusy,
+      BotNotesChanged,
       TaskNotFound,
       WorkTaskNotFound,
       WorkTaskBusy,

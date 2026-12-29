@@ -796,12 +796,14 @@ describe("ControlPlaneWeb", () => {
           "Gemini/gemini-helium",
         );
         s.expect(form).toHaveText(/Gemini starts a fresh context/);
+        s.type(HtmlLocator.role("textbox", { name: "Notes" }), "Be brief.");
         s.click(HtmlLocator.role("button", { name: "Save" })).expectExact(UpdateBot);
         expect(s.pending[0]?.command.args).toEqual({
           input: {
             botId: claudeBot.id,
             name: "@renamed",
             target: { _tag: "Gemini", model: "gemini-helium" },
+            notes: { before: "", after: "Be brief." },
           },
         });
         const renamed = decodeBot({
