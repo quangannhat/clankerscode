@@ -37,12 +37,12 @@ const delegateFork = (
 
 /** Route `HarnessAdapter` operations exhaustively by harness/target. */
 export const makeRoutingAdapter = (adapters: RoutingAdapters): HarnessAdapter["Service"] => ({
-  runTurn: (request, onApproval) =>
+  runTurn: (request, onRequest) =>
     Match.type<HarnessTarget>().pipe(
       Match.tagsExhaustive({
-        Claude: () => adapters.claude.runTurn(request, onApproval),
-        Gemini: () => adapters.gemini.runTurn(request, onApproval),
-        OpenCode: () => adapters.opencode.runTurn(request, onApproval),
+        Claude: () => adapters.claude.runTurn(request, onRequest),
+        Gemini: () => adapters.gemini.runTurn(request, onRequest),
+        OpenCode: () => adapters.opencode.runTurn(request, onRequest),
       }),
     )(request.target),
   forkSession: (request) =>

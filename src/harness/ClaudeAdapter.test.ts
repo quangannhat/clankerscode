@@ -2,6 +2,7 @@ import type {
   ForkSessionOptions,
   Options as ClaudeOptions,
   PermissionResult,
+  PermissionUpdate,
   SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, it } from "vitest";
@@ -31,6 +32,23 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "./schema.ts";
+import {
+  ApprovalAllow,
+  ApprovalAllowAlways,
+  ApprovalDeny,
+  ClaudeAcceptEditsGrant,
+  ClaudeAddDirectoriesGrant,
+  ClaudeAllowRulesGrant,
+  ClaudePermissionRule,
+  PlanApprove,
+  PlanFinishReadOnly,
+  PlanKeepPlanning,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionDismissed,
+  type HarnessPrompt,
+  type UserResponse,
+} from "./userRequests.ts";
 
 const makeFakeHandle = (
   messages: ReadonlyArray<SDKMessage>,
@@ -629,13 +647,13 @@ describe("ClaudeAdapter", () => {
     }
   });
 
-  it("bridges canUseTool to onApproval in default mode, denies in plan mode, and aborts on cancel", async () => {
-    const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
+  it("bridges canUseTool to onRequest in default mode, denies in plan mode, and aborts on cancel", async () => {
+    const prompts: Array<HarnessPrompt> = [];
     const results: Array<PermissionResult | null | undefined> = [];
 
     const runWithToolCheck = (
       mode: "plan" | "default",
-      decision: "allow" | "deny",
+      response: UserResponse,
       toolName: string,
       input: Record<string, unknown>,
     ) => {
@@ -670,23 +688,38 @@ describe("ClaudeAdapter", () => {
           return yield* Stream.runCollect(
             adapter.runTurn({ ...baseRequest, mode }, (prompt) => {
               prompts.push(prompt);
-              return Effect.succeed(decision);
+              return Effect.succeed(response);
             }),
           );
         }),
       );
     };
 
-    await runWithToolCheck("plan", "allow", "Edit", { file_path: "a.ts" });
-    expect(results[0]).toEqual({ behavior: "deny", message: "Denied in plan mode" });
+    await runWithToolCheck("plan", ApprovalAllow.make({}), "Edit", { file_path: "a.ts" });
+    expect(results[0]).toEqual({
+      behavior: "deny",
+      message: "Denied in plan mode",
+      toolUseID: "tu-1",
+    });
     expect(prompts).toHaveLength(0);
 
-    await runWithToolCheck("default", "allow", "Edit", { file_path: "a.ts" });
-    expect(results[1]).toEqual({ behavior: "allow" });
-    expect(prompts).toEqual([{ toolName: "Edit", input: { file_path: "a.ts" } }]);
+    await runWithToolCheck("default", ApprovalAllow.make({}), "Edit", { file_path: "a.ts" });
+    expect(results[1]).toEqual({ behavior: "allow", toolUseID: "tu-1" });
+    expect(prompts).toEqual([
+      { _tag: "Approval", toolName: "Edit", input: { file_path: "a.ts" }, takesDenyReason: true },
+    ]);
 
-    await runWithToolCheck("default", "deny", "Bash", { command: "rm -rf" });
-    expect(results[2]).toEqual({ behavior: "deny", message: "Denied by approval handler" });
+    await runWithToolCheck(
+      "default",
+      ApprovalDeny.make({ reason: NonBlankString.make("Too risky") }),
+      "Bash",
+      { command: "rm -rf" },
+    );
+    expect(results[2]).toEqual({
+      behavior: "deny",
+      message: "Too risky",
+      toolUseID: "tu-1",
+    });
 
     // Cancelling the turn fiber aborts a pending canUseTool approval cleanly
     let cancelResult: PermissionResult | null | undefined;
@@ -716,7 +749,7 @@ describe("ClaudeAdapter", () => {
           adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
             Effect.gen(function* () {
               yield* Deferred.succeed(approvalStarted, undefined);
-              const never = yield* Deferred.make<"allow" | "deny">();
+              const never = yield* Deferred.make<UserResponse>();
               return yield* Deferred.await(never);
             }),
           ),
@@ -727,7 +760,11 @@ describe("ClaudeAdapter", () => {
       }),
     );
 
-    expect(cancelResult).toEqual({ behavior: "deny", message: "Turn cancelled" });
+    expect(cancelResult).toEqual({
+      behavior: "deny",
+      message: "Turn cancelled",
+      toolUseID: "tu-cancel",
+    });
   });
 
   it("attaches MCP servers over HTTP and auto-allows their trusted tools, even in plan mode", async () => {
@@ -783,7 +820,7 @@ describe("ClaudeAdapter", () => {
                 },
               ],
             },
-            () => Effect.succeed("allow"),
+            () => Effect.succeed(ApprovalAllow.make({})),
           ),
         );
       }),
@@ -799,12 +836,12 @@ describe("ClaudeAdapter", () => {
     });
     expect(capturedOptions?.allowedTools).toEqual(["mcp__clankers__update_work_task"]);
     expect(permissionResults).toEqual([
-      { behavior: "allow" },
-      { behavior: "deny", message: "Denied in plan mode" },
+      { behavior: "allow", toolUseID: "tu-1" },
+      { behavior: "deny", message: "Denied in plan mode", toolUseID: "tu-1" },
     ]);
   });
 
-  it("auto-allows tool permissions in auto mode without invoking onApproval", async () => {
+  it("auto-allows tool permissions in auto mode without invoking onRequest", async () => {
     let approvalCalls = 0;
     let capturedPermissionMode: string | undefined;
     let permResult: unknown;
@@ -817,7 +854,7 @@ describe("ClaudeAdapter", () => {
             "Bash",
             { command: "bun run test" },
             {
-              signal: new AbortController().signal,
+              signal: AbortSignal.any([]),
               toolUseID: "tu-auto-1",
               requestId: "req-auto-1",
             },
@@ -842,7 +879,7 @@ describe("ClaudeAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "auto" }, () => {
             approvalCalls += 1;
-            return Effect.succeed("deny");
+            return Effect.succeed(ApprovalDeny.make({}));
           }),
         );
       }),
@@ -850,7 +887,402 @@ describe("ClaudeAdapter", () => {
 
     expect(capturedPermissionMode).toBe("auto");
     expect(approvalCalls).toBe(0);
-    expect(permResult).toEqual({ behavior: "allow" });
+    expect(permResult).toEqual({ behavior: "allow", toolUseID: "tu-auto-1" });
+  });
+
+  it("routes AskUserQuestion to the user in plan, default, and auto modes and handles answers and dismiss", async () => {
+    const askInput = {
+      questions: [
+        {
+          question: "Which pet?",
+          header: "Pet",
+          options: [
+            { label: "Cat", description: "Feline" },
+            { label: "Dog", description: "Canine" },
+          ],
+          multiSelect: false,
+        },
+        {
+          question: "Which traits?",
+          header: "Traits",
+          options: [
+            { label: "Fast", description: "Quick" },
+            { label: "Quiet", description: "Calm" },
+          ],
+          multiSelect: true,
+        },
+      ],
+    };
+
+    for (const mode of ["plan", "default", "auto"] as const) {
+      let seenPrompt: HarnessPrompt | undefined;
+      let permResult: PermissionResult | null | undefined;
+      const queryFn: ClaudeQueryFn = ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          permResult = await options.canUseTool?.("AskUserQuestion", askInput, {
+            signal: AbortSignal.any([]),
+            toolUseID: "tu-ask",
+            requestId: "req-ask",
+          });
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-ask",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      });
+
+      await runWithAdapter(
+        queryFn,
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runCollect(
+            adapter.runTurn({ ...baseRequest, mode }, (prompt) => {
+              seenPrompt = prompt;
+              return Effect.succeed(
+                QuestionAnswered.make({
+                  answers: [
+                    QuestionAnswer.make({
+                      questionId: NonBlankString.make("q1"),
+                      selectedLabels: [NonBlankString.make("Dog")],
+                    }),
+                    QuestionAnswer.make({
+                      questionId: NonBlankString.make("q2"),
+                      selectedLabels: [NonBlankString.make("Fast"), NonBlankString.make("Quiet")],
+                      freeText: "Friendly",
+                    }),
+                  ],
+                }),
+              );
+            }),
+          );
+        }),
+      );
+
+      expect(seenPrompt?._tag).toBe("Question");
+      expect(permResult).toEqual({
+        behavior: "allow",
+        toolUseID: "tu-ask",
+        updatedInput: {
+          ...askInput,
+          answers: {
+            "Which pet?": "Dog",
+            "Which traits?": "Fast, Quiet, Friendly",
+          },
+        },
+      });
+    }
+
+    // Dismissing declines cleanly so Claude can continue
+    let dismissedResult: PermissionResult | null | undefined;
+    await runWithAdapter(
+      ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          dismissedResult = await options.canUseTool?.("AskUserQuestion", askInput, {
+            signal: AbortSignal.any([]),
+            toolUseID: "tu-dismiss",
+            requestId: "req-dismiss",
+          });
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-dismiss",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, () =>
+            Effect.succeed(QuestionDismissed.make({})),
+          ),
+        );
+      }),
+    );
+
+    expect(dismissedResult).toEqual({
+      behavior: "deny",
+      message: "The user declined to answer.",
+      toolUseID: "tu-dismiss",
+    });
+  });
+
+  it("offers Always allow from suggestions with session destination and re-applies grants in default mode only", async () => {
+    const suggestions: Array<PermissionUpdate> = [
+      {
+        type: "addRules",
+        rules: [{ toolName: "Bash", ruleContent: "git status" }],
+        behavior: "allow",
+        destination: "localSettings",
+      },
+      {
+        type: "addDirectories",
+        directories: ["/tmp/extra"],
+        destination: "userSettings",
+      },
+      {
+        type: "setMode",
+        mode: "acceptEdits",
+        destination: "projectSettings",
+      },
+    ];
+
+    let capturedPrompt: HarnessPrompt | undefined;
+    let allowAlwaysRes: PermissionResult | null | undefined;
+    await runWithAdapter(
+      ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          allowAlwaysRes = await options.canUseTool?.(
+            "Bash",
+            { command: "git status" },
+            {
+              signal: AbortSignal.any([]),
+              suggestions,
+              toolUseID: "tu-grant",
+              requestId: "req-grant",
+            },
+          );
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-grant",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "default" }, (prompt) => {
+            capturedPrompt = prompt;
+            return Effect.succeed(ApprovalAllowAlways.make({}));
+          }),
+        );
+      }),
+    );
+
+    expect(capturedPrompt?._tag).toBe("Approval");
+    if (capturedPrompt?._tag === "Approval") {
+      expect(capturedPrompt.alwaysAllow?.label).toContain("Bash(git status)");
+      expect(capturedPrompt.alwaysAllow?.label).toContain("/tmp/extra");
+      expect(capturedPrompt.alwaysAllow?.label).toContain("auto-accept file edits");
+    }
+    expect(allowAlwaysRes).toEqual({
+      behavior: "allow",
+      toolUseID: "tu-grant",
+      updatedPermissions: [
+        {
+          type: "addRules",
+          rules: [{ toolName: "Bash", ruleContent: "git status" }],
+          behavior: "allow",
+          destination: "session",
+        },
+        {
+          type: "addDirectories",
+          directories: ["/tmp/extra"],
+          destination: "session",
+        },
+        {
+          type: "setMode",
+          mode: "acceptEdits",
+          destination: "session",
+        },
+      ],
+    });
+
+    const grants = [
+      ClaudeAllowRulesGrant.make({
+        rules: [
+          ClaudePermissionRule.make({
+            toolName: NonBlankString.make("Bash"),
+            ruleContent: "git status",
+          }),
+        ],
+      }),
+      ClaudeAddDirectoriesGrant.make({ directories: [NonBlankString.make("/tmp/extra")] }),
+      ClaudeAcceptEditsGrant.make({}),
+    ];
+
+    let defaultOptions: ClaudeOptions | undefined;
+    let planOptions: ClaudeOptions | undefined;
+
+    await runWithAdapter(
+      ({ options }) => {
+        defaultOptions = options;
+        return makeFakeHandle([
+          { type: "result", subtype: "success", total_cost_usd: 0, session_id: "s1" },
+        ] as unknown as ReadonlyArray<SDKMessage>);
+      },
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(adapter.runTurn({ ...baseRequest, mode: "default", grants }));
+      }),
+    );
+
+    await runWithAdapter(
+      ({ options }) => {
+        planOptions = options;
+        return makeFakeHandle([
+          { type: "result", subtype: "success", total_cost_usd: 0, session_id: "s2" },
+        ] as unknown as ReadonlyArray<SDKMessage>);
+      },
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(adapter.runTurn({ ...baseRequest, mode: "plan", grants }));
+      }),
+    );
+
+    expect(defaultOptions?.allowedTools).toEqual(["Bash(git status)"]);
+    expect(defaultOptions?.additionalDirectories).toEqual(["/tmp/extra"]);
+    expect(defaultOptions?.permissionMode).toBe("acceptEdits");
+    expect(planOptions?.allowedTools).toBeUndefined();
+    expect(planOptions?.additionalDirectories).toBeUndefined();
+    expect(planOptions?.permissionMode).toBe("plan");
+  });
+
+  it("handles ExitPlanMode approval, keep planning feedback, and read-only role finish", async () => {
+    const planInput = { plan: "1. Edit a.ts\n2. Run tests" };
+    const seenPrompts: Array<HarnessPrompt> = [];
+    const results: Array<PermissionResult | null | undefined> = [];
+
+    await runWithAdapter(
+      ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          results.push(
+            await options.canUseTool?.("ExitPlanMode", planInput, {
+              signal: AbortSignal.any([]),
+              toolUseID: "tu-plan",
+              requestId: "req-plan",
+            }),
+          );
+          results.push(
+            await options.canUseTool?.(
+              "Write",
+              { file_path: "a.ts" },
+              {
+                signal: AbortSignal.any([]),
+                toolUseID: "tu-write",
+                requestId: "req-write",
+              },
+            ),
+          );
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-plan",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan", allowPlanApproval: true }, (prompt) => {
+            seenPrompts.push(prompt);
+            return Effect.succeed(
+              prompt._tag === "Plan" ? PlanApprove.make({}) : ApprovalAllow.make({}),
+            );
+          }),
+        );
+      }),
+    );
+
+    expect(seenPrompts[0]).toEqual({
+      _tag: "Plan",
+      plan: "1. Edit a.ts\n2. Run tests",
+      canApprove: true,
+    });
+    expect(seenPrompts[1]?._tag).toBe("Approval");
+    expect(results[0]).toEqual({
+      behavior: "allow",
+      updatedInput: planInput,
+      updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }],
+      toolUseID: "tu-plan",
+    });
+    expect(results[1]).toEqual({ behavior: "allow", toolUseID: "tu-write" });
+
+    let keepPlanningRes: PermissionResult | null | undefined;
+    let readOnlyRes: PermissionResult | null | undefined;
+
+    await runWithAdapter(
+      ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          keepPlanningRes = await options.canUseTool?.("ExitPlanMode", planInput, {
+            signal: AbortSignal.any([]),
+            toolUseID: "tu-keep",
+            requestId: "req-keep",
+          });
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-keep",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan", allowPlanApproval: true }, () =>
+            Effect.succeed(
+              PlanKeepPlanning.make({ feedback: NonBlankString.make("Add error handling") }),
+            ),
+          ),
+        );
+      }),
+    );
+
+    await runWithAdapter(
+      ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          readOnlyRes = await options.canUseTool?.("ExitPlanMode", planInput, {
+            signal: AbortSignal.any([]),
+            toolUseID: "tu-ro",
+            requestId: "req-ro",
+          });
+          yield {
+            type: "result",
+            subtype: "success",
+            total_cost_usd: 0,
+            session_id: "sess-ro",
+          } as unknown as SDKMessage;
+        },
+        interrupt: async () => {},
+        close: () => {},
+      }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan", allowPlanApproval: false }, (prompt) => {
+            expect(prompt._tag).toBe("Plan");
+            if (prompt._tag === "Plan") expect(prompt.canApprove).toBe(false);
+            return Effect.succeed(PlanFinishReadOnly.make({}));
+          }),
+        );
+      }),
+    );
+
+    expect(keepPlanningRes).toEqual({
+      behavior: "deny",
+      message: "Keep planning. User feedback: Add error handling",
+      toolUseID: "tu-keep",
+    });
+    expect(readOnlyRes?.behavior).toBe("deny");
+    if (readOnlyRes?.behavior === "deny") {
+      expect(readOnlyRes.message).toContain("read-only");
+    }
   });
 
   it("forks a Claude session via the SDK forkSession helper and validates the returned id", async () => {

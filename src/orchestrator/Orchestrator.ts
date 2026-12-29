@@ -20,7 +20,7 @@ import {
   Stream,
   Struct,
 } from "effect";
-import { HarnessAdapter, type ApprovalHandler } from "../harness/HarnessAdapter.ts";
+import { HarnessAdapter, type UserRequestHandler } from "../harness/HarnessAdapter.ts";
 import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import {
   buildForkedChatSession,
@@ -42,7 +42,6 @@ import {
   GeminiTarget,
   OpenCodeTarget,
   NonBlankString,
-  type ApprovalDecision,
   type HarnessError,
   type HarnessEvent,
   type HarnessTarget,
@@ -52,6 +51,11 @@ import {
   type ToolCallId,
   type TurnRequest,
 } from "../harness/schema.ts";
+import {
+  mergeSessionGrants,
+  type HarnessPrompt,
+  type UserResponse,
+} from "../harness/userRequests.ts";
 import {
   ApprovalId,
   ApprovalNotFound,
@@ -81,6 +85,7 @@ import {
   DuplicateProject,
   ForkFailed,
   ForkChatSessionResult,
+  InvalidApprovalResponse,
   Role,
   RoleId,
   RoleInput,
@@ -91,7 +96,9 @@ import {
   LocalTaskSource,
   OneOffSessionOwner,
   OrchestratorError,
-  PendingApproval,
+  PendingApprovalRequest,
+  PendingPlanRequest,
+  PendingQuestionRequest,
   ProjectNotFound,
   RateLimitObserved,
   TaskBotOwner,
@@ -133,6 +140,7 @@ import {
   type ChatSessionOwner,
   type CreateChatSessionInput,
   type ForkChatSessionInput,
+  type PendingRequest,
   type ToolCallFinishedOutcome,
   type WorkTaskActivity,
   type WorkTaskActor,
@@ -179,6 +187,7 @@ const buildWorkTaskPrompt = (workTask: WorkTask, note: string | undefined): stri
       `Instructions:`,
       `- Your final reply is saved as the report on "${workTask.id}" and returned to whoever assigned it, so make it complete and self-contained. If you hand this task to another bot, its answer becomes the report instead; to replace that, write \`details\` with \`update_work_task\`.`,
       `- The task moves to "in_review" when you finish. Only if another status fits better ("done", or "blocked" with a note saying why), set it with \`update_work_task\` (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"). That tool never changes the project, so it is fine in plan (read-only) mode.`,
+      `- If you need an answer from the user or the delegating bot to proceed, set the task to "blocked" with \`update_work_task\` and end your reply with the question.`,
     ].join("\n"),
   );
   return sections.join("\n\n");
@@ -345,6 +354,11 @@ const retarget = (current: HarnessTarget, wanted: HarnessTarget): HarnessTarget 
     : withoutSessionId(wanted);
 };
 
+/** Whether moving to `next` starts a new harness conversation, which drops grants and an approved plan. */
+const losesHarnessSession = (current: HarnessTarget, next: HarnessTarget): boolean =>
+  current._tag !== next._tag ||
+  (Predicate.isUndefined(next.sessionId) && Predicate.isNotUndefined(current.sessionId));
+
 const botIdOfOwner = (owner: ChatSessionOwner): BotId | undefined =>
   Match.type<ChatSessionOwner>().pipe(
     Match.tagsExhaustive({
@@ -365,12 +379,18 @@ const orchestratorMcpServer = (url: NonBlankString, runId: TaskId): McpServerSpe
 const setupFor = (owner: ChatSessionOwner, settings: BotSettings): SessionSetup =>
   owner._tag === "WorkTask" ? settings.workerSetup : "full";
 
+/** Plan approval can leave plan mode only for one-off chats and bots with their own settings. */
+const canSessionApprovePlan = (session: ChatSession, bot: BotConfig | undefined): boolean =>
+  session.owner._tag === "OneOff" || (Predicate.isNotUndefined(bot) && bot.role._tag === "Own");
+
 const buildTurnRequest = (
   session: ChatSession,
   prompt: NonBlankString,
   mcpServers: ReadonlyArray<McpServerSpec>,
-): TurnRequest =>
-  Predicate.isNotUndefined(session.systemPrompt)
+  allowPlanApproval: boolean,
+): TurnRequest => {
+  const grants = session.mode === "plan" ? [] : session.grants;
+  return Predicate.isNotUndefined(session.systemPrompt)
     ? {
         target: session.target,
         prompt,
@@ -378,6 +398,8 @@ const buildTurnRequest = (
         mode: session.mode,
         setup: session.setup,
         mcpServers,
+        grants,
+        allowPlanApproval,
         systemPrompt: session.systemPrompt,
       }
     : {
@@ -387,7 +409,10 @@ const buildTurnRequest = (
         mode: session.mode,
         setup: session.setup,
         mcpServers,
+        grants,
+        allowPlanApproval,
       };
+};
 
 /**
  * Base URL of the orchestrator's own MCP endpoint, attached to every run so
@@ -536,14 +561,14 @@ const makeRunningState = (prompt: NonBlankString, session: Option.Option<Session
 
 const makeWaitingOrRunningState = (
   prompt: NonBlankString,
-  pendingApprovals: ReadonlyArray<PendingApproval>,
+  pendingRequests: ReadonlyArray<PendingRequest>,
   session: Option.Option<SessionId>,
 ): TaskState => {
-  const [first, ...rest] = pendingApprovals;
+  const [first, ...rest] = pendingRequests;
   if (Predicate.isUndefined(first)) {
     return makeRunningState(prompt, session);
   }
-  const approvals: [PendingApproval, ...Array<PendingApproval>] = [first, ...rest];
+  const approvals: [PendingRequest, ...Array<PendingRequest>] = [first, ...rest];
   return Option.isSome(session)
     ? TaskWaitingApproval.make({ prompt, approvals, sessionId: session.value })
     : TaskWaitingApproval.make({ prompt, approvals });
@@ -701,7 +726,7 @@ export class Orchestrator extends Context.Service<
     readonly cancelTask: (taskId: TaskId) => Effect.Effect<void, OrchestratorError>;
     readonly resolveApproval: (
       approvalId: ApprovalId,
-      decision: ApprovalDecision,
+      response: UserResponse,
     ) => Effect.Effect<void, OrchestratorError>;
     readonly events: Stream.Stream<OrchestratorEvent>;
   }
@@ -782,9 +807,14 @@ export class Orchestrator extends Context.Service<
          * Busy flags drop early in finalize, so deletes wait for this instead.
          */
         const settledRunsRef = yield* Ref.make<ReadonlySet<TaskId>>(new Set(initialTasks.keys()));
-        const approvalsRef = yield* Ref.make<
-          ReadonlyMap<ApprovalId, Deferred.Deferred<ApprovalDecision>>
-        >(new Map());
+        interface ActivePendingRequest {
+          readonly request: PendingRequest;
+          readonly chatSessionId: ChatSessionId;
+          readonly deferred: Deferred.Deferred<UserResponse>;
+        }
+        const approvalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, ActivePendingRequest>>(
+          new Map(),
+        );
         const completionsRef = yield* Ref.make<ReadonlyMap<TaskId, Deferred.Deferred<TaskRecord>>>(
           new Map(),
         );
@@ -1098,6 +1128,8 @@ export class Orchestrator extends Context.Service<
                 mode: params.mode,
                 setup: params.setup,
                 systemPrompt: params.systemPrompt,
+                grants: [],
+                planApproved: false,
                 archived: false,
                 createdAt: now,
                 updatedAt: now,
@@ -1110,6 +1142,8 @@ export class Orchestrator extends Context.Service<
                 cwd: params.cwd,
                 mode: params.mode,
                 setup: params.setup,
+                grants: [],
+                planApproved: false,
                 archived: false,
                 createdAt: now,
                 updatedAt: now,
@@ -1446,12 +1480,24 @@ export class Orchestrator extends Context.Service<
           settings: BotSettings,
         ) {
           const target = retarget(session.target, bot.target);
+          const startsOver = losesHarnessSession(session.target, target);
+          // Taking the bot out of plan mode ends the approval, so going back to plan mode works.
+          const planApproved = !startsOver && settings.mode === "plan" && session.planApproved;
+          const grants = startsOver ? [] : session.grants;
+          // Shared read-only roles never leave plan mode; a bot with its own settings keeps
+          // an approved plan's `default` mode for this conversation only.
+          const effectiveMode =
+            bot.role._tag === "Own" && planApproved && settings.mode === "plan"
+              ? ("default" as const)
+              : settings.mode;
           const setup = setupFor(session.owner, settings);
           if (
-            session.mode === settings.mode &&
+            session.mode === effectiveMode &&
             session.setup === setup &&
             session.systemPrompt === settings.systemPrompt &&
-            target === session.target
+            target === session.target &&
+            session.planApproved === planApproved &&
+            session.grants === grants
           ) {
             return session;
           }
@@ -1465,9 +1511,11 @@ export class Orchestrator extends Context.Service<
                 ? ["systemPrompt", "notesSeen"]
                 : ["systemPrompt"],
             ),
-            mode: settings.mode,
+            mode: effectiveMode,
             setup,
             target,
+            grants,
+            planApproved,
             updatedAt: yield* Clock.currentTimeMillis,
           };
           const updated = Predicate.isUndefined(settings.systemPrompt)
@@ -1829,10 +1877,14 @@ export class Orchestrator extends Context.Service<
                   // From the latest copy: a running turn may have just recorded its session.
                   const updated = yield* Ref.modify(chatSessionsRef, (m) => {
                     const latest = m.get(existing.id) ?? existing;
+                    const nextTarget = retarget(latest.target, input.target);
+                    const startsOver = losesHarnessSession(latest.target, nextTarget);
                     const next = ChatSession.make({
                       ...latest,
                       owner: OneOffSessionOwner.make({ title: input.title }),
-                      target: retarget(latest.target, input.target),
+                      target: nextTarget,
+                      grants: startsOver ? [] : latest.grants,
+                      planApproved: startsOver ? false : latest.planApproved,
                       updatedAt: now,
                     });
                     return [next, new Map(m).set(existing.id, next)] as const;
@@ -1919,24 +1971,100 @@ export class Orchestrator extends Context.Service<
           return yield* Deferred.await(completion);
         });
 
+        const validateResponse = (
+          request: PendingRequest,
+          response: UserResponse,
+        ): Option.Option<string> =>
+          Match.type<PendingRequest>().pipe(
+            Match.tagsExhaustive({
+              Approval: (req) => {
+                if (response._tag === "Allow" || response._tag === "Deny") return Option.none();
+                if (response._tag === "AllowAlways") {
+                  return Predicate.isNotUndefined(req.alwaysAllow)
+                    ? Option.none()
+                    : Option.some("Always allow is not available for this approval.");
+                }
+                return Option.some(
+                  `Response "${response._tag}" is not valid for an approval request.`,
+                );
+              },
+              Question: () =>
+                response._tag === "Answered" || response._tag === "Dismissed"
+                  ? Option.none()
+                  : Option.some(`Response "${response._tag}" is not valid for a question request.`),
+              Plan: (req) => {
+                if (response._tag === "KeepPlanning" || response._tag === "FinishReadOnly") {
+                  return Option.none();
+                }
+                if (response._tag === "ApprovePlan") {
+                  return req.canApprove
+                    ? Option.none()
+                    : Option.some("This read-only role cannot leave plan mode.");
+                }
+                return Option.some(`Response "${response._tag}" is not valid for a plan request.`);
+              },
+            }),
+          )(request);
+
+        type ResolveLookup =
+          | { readonly _tag: "NotFound" }
+          | { readonly _tag: "Invalid"; readonly message: string }
+          | { readonly _tag: "Ok"; readonly entry: ActivePendingRequest };
+
         const resolveApproval = Effect.fn("Orchestrator.resolveApproval")(function* (
           approvalId: ApprovalId,
-          decision: ApprovalDecision,
+          response: UserResponse,
         ) {
-          const deferred = yield* Ref.modify(approvalsRef, (m) => {
-            const found = m.get(approvalId);
-            if (Predicate.isUndefined(found)) return [undefined, m] as const;
-            const next = new Map(m);
-            next.delete(approvalId);
-            return [found, next] as const;
-          });
-          if (Predicate.isUndefined(deferred)) {
-            return yield* new OrchestratorError({
-              reason: new ApprovalNotFound({ approvalId }),
-            });
-          }
-          yield* Deferred.succeed(deferred, decision);
-          yield* PubSub.publish(pubsub, ApprovalResolved.make({ approvalId, decision }));
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const outcome = yield* Ref.modify(
+                approvalsRef,
+                (m): readonly [ResolveLookup, ReadonlyMap<ApprovalId, ActivePendingRequest>] => {
+                  const found = m.get(approvalId);
+                  if (Predicate.isUndefined(found)) {
+                    return [{ _tag: "NotFound" }, m] as const;
+                  }
+                  const invalid = validateResponse(found.request, response);
+                  if (Option.isSome(invalid)) {
+                    return [{ _tag: "Invalid", message: invalid.value }, m] as const;
+                  }
+                  const next = new Map(m);
+                  next.delete(approvalId);
+                  return [{ _tag: "Ok", entry: found }, next] as const;
+                },
+              );
+              if (outcome._tag === "NotFound") {
+                return yield* new OrchestratorError({
+                  reason: new ApprovalNotFound({ approvalId }),
+                });
+              }
+              if (outcome._tag === "Invalid") {
+                return yield* new OrchestratorError({
+                  reason: new InvalidApprovalResponse({ approvalId, message: outcome.message }),
+                });
+              }
+              const { request, chatSessionId, deferred } = outcome.entry;
+              if (
+                request._tag === "Approval" &&
+                response._tag === "AllowAlways" &&
+                Predicate.isNotUndefined(request.alwaysAllow)
+              ) {
+                const addedGrants = request.alwaysAllow.grants;
+                yield* modifyChatSession(chatSessionId, (current) => ({
+                  ...current,
+                  grants: mergeSessionGrants(current.grants, addedGrants),
+                }));
+              } else if (request._tag === "Plan" && response._tag === "ApprovePlan") {
+                yield* modifyChatSession(chatSessionId, (current) => ({
+                  ...current,
+                  mode: "default",
+                  planApproved: true,
+                }));
+              }
+              yield* Deferred.succeed(deferred, response);
+              yield* PubSub.publish(pubsub, ApprovalResolved.make({ approvalId, response }));
+            }),
+          );
         });
 
         const runTaskFiber = Effect.fnUntraced(function* (
@@ -1970,7 +2098,7 @@ export class Orchestrator extends Context.Service<
             toolSinceText: false,
           });
           const sessionRef = yield* Ref.make(Option.fromUndefinedOr(chatSession.target.sessionId));
-          const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingApproval>>(
+          const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingRequest>>(
             new Map(),
           );
           const runToolsRef = yield* Ref.make<
@@ -2008,28 +2136,63 @@ export class Orchestrator extends Context.Service<
             yield* transitionTask(taskId, nextState);
           });
 
-          const onApproval: ApprovalHandler = (approvalPrompt) =>
+          const onRequest: UserRequestHandler = (harnessPrompt) =>
             Effect.gen(function* () {
               const seq = yield* nextCounter;
               const approvalId = ApprovalId.make(`approval-${seq}`);
-              const deferred = yield* Deferred.make<ApprovalDecision>();
+              const deferred = yield* Deferred.make<UserResponse>();
 
               const approvalOwner: ApprovalOwner = Predicate.isNotUndefined(assignedBotId)
                 ? { _tag: "Bot", botId: assignedBotId }
                 : { _tag: "OneOff", chatSessionId: chatSession.id };
 
-              const approval = PendingApproval.make({
-                id: approvalId,
-                taskId,
-                owner: approvalOwner,
-                toolName: approvalPrompt.toolName,
-                input: approvalPrompt.input,
-              });
+              const pending: PendingRequest = Match.type<HarnessPrompt>().pipe(
+                Match.tagsExhaustive({
+                  Approval: (p) =>
+                    Predicate.isNotUndefined(p.alwaysAllow)
+                      ? PendingApprovalRequest.make({
+                          id: approvalId,
+                          taskId,
+                          owner: approvalOwner,
+                          toolName: p.toolName,
+                          input: p.input,
+                          takesDenyReason: p.takesDenyReason,
+                          alwaysAllow: p.alwaysAllow,
+                        })
+                      : PendingApprovalRequest.make({
+                          id: approvalId,
+                          taskId,
+                          owner: approvalOwner,
+                          toolName: p.toolName,
+                          input: p.input,
+                          takesDenyReason: p.takesDenyReason,
+                        }),
+                  Question: (p) =>
+                    PendingQuestionRequest.make({
+                      id: approvalId,
+                      taskId,
+                      owner: approvalOwner,
+                      questions: p.questions,
+                    }),
+                  Plan: (p) =>
+                    PendingPlanRequest.make({
+                      id: approvalId,
+                      taskId,
+                      owner: approvalOwner,
+                      plan: p.plan,
+                      canApprove: p.canApprove,
+                    }),
+                }),
+              )(harnessPrompt);
 
-              yield* mapSet(approvalsRef, approvalId, deferred);
-              yield* mapSet(taskApprovalsRef, approvalId, approval);
+              yield* mapSet(approvalsRef, approvalId, {
+                request: pending,
+                chatSessionId: chatSession.id,
+                deferred,
+              });
+              yield* mapSet(taskApprovalsRef, approvalId, pending);
               yield* syncApprovalState();
-              yield* PubSub.publish(pubsub, ApprovalRequested.make({ approval }));
+              yield* PubSub.publish(pubsub, ApprovalRequested.make({ approval: pending }));
 
               return yield* Deferred.await(deferred).pipe(
                 Effect.onExit((exit) =>
@@ -2145,8 +2308,12 @@ export class Orchestrator extends Context.Service<
             : yield* decodeNonBlank(withNotes(prompt, sentNotes, chatSession.notesSeen)).pipe(
                 Effect.orDie,
               );
+          const allowPlanApproval = canSessionApprovePlan(chatSession, bot);
           yield* adapter
-            .runTurn(buildTurnRequest(chatSession, sentPrompt, mcpServers), onApproval)
+            .runTurn(
+              buildTurnRequest(chatSession, sentPrompt, mcpServers, allowPlanApproval),
+              onRequest,
+            )
             .pipe(
               Stream.runForEach(handleEvent),
               Effect.onExit((exit) =>

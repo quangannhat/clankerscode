@@ -5,7 +5,8 @@ import {
   HarnessCommandList,
   HarnessUsageSnapshot,
 } from "../harness/controlsSchema.ts";
-import { ApprovalDecision, HarnessId, NonBlankString } from "../harness/schema.ts";
+import { HarnessId, NonBlankString } from "../harness/schema.ts";
+import { UserResponse } from "../harness/userRequests.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -178,7 +179,7 @@ export class OrchestratorRpcs extends RpcGroup.make(
     error: OrchestratorError,
   }),
   Rpc.make("ResolveApproval", {
-    payload: { approvalId: ApprovalId, decision: ApprovalDecision },
+    payload: { approvalId: ApprovalId, response: UserResponse },
     error: OrchestratorError,
   }),
   Rpc.make("BrowseDirectory", {

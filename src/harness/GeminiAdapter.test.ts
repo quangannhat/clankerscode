@@ -26,6 +26,15 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "./schema.ts";
+import {
+  ApprovalAllow,
+  ApprovalDeny,
+  AcpAllowCallGrant,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionDismissed,
+  type HarnessPrompt,
+} from "./userRequests.ts";
 
 const makeFakeAcp = (
   lines: ReadonlyArray<string>,
@@ -316,7 +325,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("allow")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalAllow.make({})),
+          ),
         );
       }),
     );
@@ -326,7 +337,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalDeny.make({})),
+          ),
         );
       }),
     );
@@ -919,8 +932,8 @@ describe("GeminiAdapter", () => {
     });
   });
 
-  it("delegates session/request_permission to onApproval in default mode", async () => {
-    const prompts: Array<{ readonly toolName: string; readonly input: unknown }> = [];
+  it("delegates session/request_permission to onRequest in default mode", async () => {
+    const prompts: Array<HarnessPrompt> = [];
     const allowSent: Array<Record<string, unknown>> = [];
     const denySent: Array<Record<string, unknown>> = [];
     const planSent: Array<Record<string, unknown>> = [];
@@ -947,7 +960,7 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "plan" }, (prompt) => {
             prompts.push(prompt);
-            return Effect.succeed("allow");
+            return Effect.succeed(ApprovalAllow.make({}));
           }),
         );
       }),
@@ -966,12 +979,14 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "default" }, (prompt) => {
             prompts.push(prompt);
-            return Effect.succeed("allow");
+            return Effect.succeed(ApprovalAllow.make({}));
           }),
         );
       }),
     );
-    expect(prompts).toEqual([{ toolName: "write_file", input: { path: "x.ts" } }]);
+    expect(prompts).toMatchObject([
+      { _tag: "Approval", toolName: "write_file", input: { path: "x.ts" }, takesDenyReason: false },
+    ]);
     expect(allowSent.find((m) => m.id === 77)).toEqual({
       jsonrpc: "2.0",
       id: 77,
@@ -983,7 +998,9 @@ describe("GeminiAdapter", () => {
       Effect.gen(function* () {
         const adapter = yield* HarnessAdapter;
         return yield* Stream.runCollect(
-          adapter.runTurn({ ...baseRequest, mode: "default" }, () => Effect.succeed("deny")),
+          adapter.runTurn({ ...baseRequest, mode: "default" }, () =>
+            Effect.succeed(ApprovalDeny.make({})),
+          ),
         );
       }),
     );
@@ -994,7 +1011,7 @@ describe("GeminiAdapter", () => {
     });
   });
 
-  it("auto-allows ACP permission requests in auto mode without invoking onApproval", async () => {
+  it("auto-allows ACP permission requests in auto mode without invoking onRequest", async () => {
     let approvalCalls = 0;
     const sent: Array<Record<string, unknown>> = [];
     const lines = [
@@ -1019,7 +1036,7 @@ describe("GeminiAdapter", () => {
         return yield* Stream.runCollect(
           adapter.runTurn({ ...baseRequest, mode: "auto" }, () => {
             approvalCalls += 1;
-            return Effect.succeed("deny");
+            return Effect.succeed(ApprovalDeny.make({}));
           }),
         );
       }),
@@ -1083,7 +1100,7 @@ describe("GeminiAdapter", () => {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: 1, clientCapabilities: {} },
+        params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
       },
       {
         jsonrpc: "2.0",
@@ -1243,5 +1260,254 @@ describe("isTrustedAcpToolTitle", () => {
       expect(isTrustedAcpToolTitle(title, servers)).toBe(false);
     }
     expect(isTrustedAcpToolTitle("update_work_task", [])).toBe(false);
+  });
+
+  it("routes interaction_ permission questions to the user in auto and plan modes and handles dismiss", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-q-perm" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 41,
+        method: "session/request_permission",
+        params: {
+          toolCall: { toolCallId: "interaction_choice_1", title: "Pick a color?" },
+          options: [
+            { optionId: "opt_red", name: "Red", kind: "allow_once" },
+            { optionId: "opt_blue", name: "Blue", kind: "allow_once" },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    for (const mode of ["plan", "default", "auto"] as const) {
+      const sent: Array<Record<string, unknown>> = [];
+      let seenPrompt: HarnessPrompt | undefined;
+      await runWithAdapter(
+        () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runCollect(
+            adapter.runTurn({ ...baseRequest, mode }, (prompt) => {
+              seenPrompt = prompt;
+              return Effect.succeed(
+                QuestionAnswered.make({
+                  answers: [
+                    QuestionAnswer.make({
+                      questionId: NonBlankString.make("interaction_choice_1"),
+                      selectedLabels: [NonBlankString.make("Blue")],
+                    }),
+                  ],
+                }),
+              );
+            }),
+          );
+        }),
+      );
+
+      expect(seenPrompt).toEqual({
+        _tag: "Question",
+        questions: [
+          {
+            id: "interaction_choice_1",
+            header: "Question",
+            question: "Pick a color?",
+            options: [{ label: "Red" }, { label: "Blue" }],
+            multiSelect: false,
+            allowFreeText: false,
+          },
+        ],
+      });
+      expect(sent.find((m) => m.id === 41)).toEqual({
+        jsonrpc: "2.0",
+        id: 41,
+        result: { outcome: { outcome: "selected", optionId: "opt_blue" } },
+      });
+    }
+
+    const dismissedSent: Array<Record<string, unknown>> = [];
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => dismissedSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, () =>
+            Effect.succeed(QuestionDismissed.make({})),
+          ),
+        );
+      }),
+    );
+    expect(dismissedSent.find((m) => m.id === 41)).toEqual({
+      jsonrpc: "2.0",
+      id: 41,
+      result: { outcome: { outcome: "cancelled" } },
+    });
+  });
+
+  it("advertises form elicitation and handles Antigravity elicitation/create forms in all modes", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-elicit" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 88,
+        method: "elicitation/create",
+        params: {
+          mode: "form",
+          message: "The agent has 2 questions.",
+          requestedSchema: {
+            properties: {
+              q10: {
+                type: "array",
+                title: "Which languages?",
+                items: {
+                  anyOf: [
+                    { const: "1", title: "TypeScript", description: "Typed JS" },
+                    { const: "2", title: "Rust" },
+                  ],
+                },
+              },
+              q10_other: { type: "string", title: "Other" },
+              q2: {
+                type: "string",
+                title: "Which pet?",
+                oneOf: [
+                  { const: "1", title: "Cat" },
+                  { const: "2", title: "Dog" },
+                ],
+              },
+              q2_other: { type: "string", title: "Other" },
+            },
+          },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+
+    const sent: Array<Record<string, unknown>> = [];
+    let seenPrompt: HarnessPrompt | undefined;
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "auto" }, (prompt) => {
+            seenPrompt = prompt;
+            return Effect.succeed(
+              QuestionAnswered.make({
+                answers: [
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q2"),
+                    selectedLabels: [NonBlankString.make("Dog")],
+                  }),
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q10"),
+                    selectedLabels: [NonBlankString.make("TypeScript")],
+                    freeText: "Go",
+                  }),
+                ],
+              }),
+            );
+          }),
+        );
+      }),
+    );
+
+    expect(sent[0]).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
+    });
+    expect(seenPrompt?._tag).toBe("Question");
+    if (seenPrompt?._tag === "Question") {
+      expect(seenPrompt.questions.map((q) => q.id)).toEqual(["q2", "q10"]);
+      expect(seenPrompt.questions[0]?.allowFreeText).toBe(true);
+      expect(seenPrompt.questions[1]?.multiSelect).toBe(true);
+      expect(seenPrompt.questions[1]?.allowFreeText).toBe(true);
+    }
+    expect(sent.find((m) => m.id === 88)).toEqual({
+      jsonrpc: "2.0",
+      id: 88,
+      result: {
+        action: "accept",
+        content: {
+          q2: "2",
+          q10: ["1"],
+          q10_other: "Go",
+        },
+      },
+    });
+
+    const dismissedSent: Array<Record<string, unknown>> = [];
+    await runWithAdapter(
+      () => makeFakeAcp(lines, { onSend: (m) => dismissedSent.push(m) }),
+      Effect.gen(function* () {
+        const adapter = yield* HarnessAdapter;
+        yield* Stream.runCollect(
+          adapter.runTurn({ ...baseRequest, mode: "plan" }, () =>
+            Effect.succeed(QuestionDismissed.make({})),
+          ),
+        );
+      }),
+    );
+    expect(dismissedSent.find((m) => m.id === 88)).toEqual({
+      jsonrpc: "2.0",
+      id: 88,
+      result: { action: "decline" },
+    });
+  });
+
+  it("skips the prompt for an already allowed call in default mode, but still denies it in plan mode", async () => {
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "gem-always" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 61,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "ls", kind: "execute", rawInput: { CommandLine: "ls" } },
+          options: [
+            { optionId: "allow", kind: "allow_once", name: "Allow" },
+            { optionId: "deny", kind: "reject_once", name: "Deny" },
+          ],
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ];
+    const grants = [
+      AcpAllowCallGrant.make({
+        kind: NonBlankString.make("execute"),
+        subject: NonBlankString.make("ls"),
+      }),
+    ];
+    const replyIn = async (mode: "default" | "plan") => {
+      const sent: Array<Record<string, unknown>> = [];
+      let prompted = false;
+      await runWithAdapter(
+        () => makeFakeAcp(lines, { onSend: (m) => sent.push(m) }),
+        Effect.gen(function* () {
+          const adapter = yield* HarnessAdapter;
+          yield* Stream.runDrain(
+            adapter.runTurn({ ...baseRequest, mode, grants }, () => {
+              prompted = true;
+              return Effect.succeed(ApprovalAllow.make({}));
+            }),
+          );
+        }),
+      );
+      return { prompted, result: sent.find((m) => m.id === 61)?.result };
+    };
+
+    expect(await replyIn("default")).toEqual({
+      prompted: false,
+      result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(await replyIn("plan")).toEqual({
+      prompted: false,
+      result: { outcome: { outcome: "selected", optionId: "deny" } },
+    });
   });
 });

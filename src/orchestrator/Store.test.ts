@@ -20,11 +20,15 @@ import {
 import { Orchestrator } from "./Orchestrator.ts";
 import { STARTER_ROLES } from "./roles.ts";
 import {
+  ApprovalId,
   BotConfig,
   BotId,
+  ChatSession,
+  ChatSessionId,
   ExternalTaskSource,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
+  PendingQuestionRequest,
   ProjectConfig,
   TaskId,
   TaskRecord,
@@ -35,6 +39,7 @@ import {
   WorkTaskDispatchedActivity,
   WorkTaskId,
 } from "./schema.ts";
+import { ClaudeAcceptEditsGrant, QuestionItem, QuestionOption } from "../harness/userRequests.ts";
 import { OrchestratorStore } from "./Store.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
@@ -913,5 +918,160 @@ describe("OrchestratorStore (SQLite)", () => {
     ]);
     expect(outcome.crashedTask.toolCount).toBe(1);
     expect(outcome.remainingRows).toBe(0);
+  });
+
+  it("decodes legacy untagged WaitingApproval + ChatSession rows and fails pending questions on restart", async () => {
+    const result = await runNode(
+      Effect.gen(function* () {
+        const dbPath = yield* scratchDb;
+        const firstLayer = Orchestrator.layer.pipe(
+          Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+          Layer.provide(noopAdapter),
+        );
+
+        yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          yield* orch.registerProject(project);
+          yield* orch.registerBot(bot);
+        }).pipe(Effect.provide(firstLayer));
+
+        // Seed a legacy ChatSession row (no grants / planApproved), a legacy untagged WaitingApproval row,
+        // and a WaitingApproval row holding a Question request.
+        yield* rawSql(
+          dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO chat_sessions ${sql.insert({
+              id: "sess-legacy",
+              project_id: project.id,
+              data: JSON.stringify({
+                id: "sess-legacy",
+                projectId: project.id,
+                owner: { _tag: "OneOff", title: "Legacy chat" },
+                target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+                cwd: project.cwd,
+                mode: "default",
+                archived: false,
+                createdAt: 1,
+                updatedAt: 1,
+              }),
+              updated_at: 1,
+            })}`;
+            yield* sql`INSERT INTO tasks ${sql.insert({
+              id: "task-legacy-appr",
+              bot_id: bot.id,
+              chat_session_id: null,
+              data: JSON.stringify({
+                id: "task-legacy-appr",
+                owner: { _tag: "Bot", botId: bot.id },
+                state: {
+                  _tag: "WaitingApproval",
+                  prompt: "Legacy approval",
+                  approvals: [
+                    {
+                      id: "approval-legacy",
+                      taskId: "task-legacy-appr",
+                      owner: { _tag: "Bot", botId: bot.id },
+                      toolName: "Bash",
+                      input: { command: "ls" },
+                    },
+                  ],
+                },
+              }),
+              updated_at: 1,
+            })}`;
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          const qTaskId = decodeTaskId("task-q-wait");
+          yield* store.saveTask(
+            TaskRecord.make({
+              id: qTaskId,
+              owner: { _tag: "Bot", botId: bot.id },
+              state: {
+                _tag: "WaitingApproval",
+                prompt: "Ask user",
+                approvals: [
+                  PendingQuestionRequest.make({
+                    id: ApprovalId.make("approval-q"),
+                    taskId: qTaskId,
+                    owner: { _tag: "Bot", botId: bot.id },
+                    questions: [
+                      QuestionItem.make({
+                        id: decodeNonBlank("q1"),
+                        question: decodeNonBlank("Pick one?"),
+                        options: [QuestionOption.make({ label: decodeNonBlank("A") })],
+                        multiSelect: false,
+                        allowFreeText: false,
+                      }),
+                    ],
+                  }),
+                ],
+              },
+            }),
+          );
+          yield* store.saveChatSession(
+            ChatSession.make({
+              id: ChatSessionId.make("sess-with-grants"),
+              projectId: project.id,
+              owner: { _tag: "OneOff", title: "Granted" },
+              target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+              cwd: project.cwd,
+              mode: "default",
+              setup: "full",
+              grants: [ClaudeAcceptEditsGrant.make({})],
+              planApproved: true,
+              archived: false,
+              createdAt: 2,
+              updatedAt: 2,
+            }),
+          );
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+
+        // Direct store snapshot verifies legacy decoding before Orchestrator marks WaitingApproval failed
+        const rawSnapshot = yield* Effect.gen(function* () {
+          const store = yield* OrchestratorStore;
+          return yield* store.loadSnapshot();
+        }).pipe(Effect.provide(OrchestratorStore.layerSqlite(dbPath)));
+
+        // Restarting Orchestrator marks both pending tasks as Failed
+        const restarted = yield* Effect.gen(function* () {
+          const orch = yield* Orchestrator;
+          return {
+            sessions: yield* orch.listChatSessions(),
+            legacyTask: yield* orch.getTask(decodeTaskId("task-legacy-appr")),
+            questionTask: yield* orch.getTask(decodeTaskId("task-q-wait")),
+          };
+        }).pipe(
+          Effect.provide(
+            Orchestrator.layer.pipe(
+              Layer.provide(OrchestratorStore.layerSqlite(dbPath)),
+              Layer.provide(noopAdapter),
+            ),
+          ),
+        );
+
+        return { rawSnapshot, restarted };
+      }),
+    );
+
+    const legacyRawTask = result.rawSnapshot.tasks.find((t) => t.id === "task-legacy-appr");
+    expect(legacyRawTask?.state._tag).toBe("WaitingApproval");
+    if (legacyRawTask?.state._tag === "WaitingApproval") {
+      expect(legacyRawTask.state.approvals[0]?._tag).toBe("Approval");
+    }
+
+    const legacySession = result.restarted.sessions.find((s) => s.id === "sess-legacy");
+    expect(legacySession?.grants).toEqual([]);
+    expect(legacySession?.planApproved).toBe(false);
+
+    const grantedSession = result.restarted.sessions.find((s) => s.id === "sess-with-grants");
+    expect(grantedSession?.grants).toEqual([ClaudeAcceptEditsGrant.make({})]);
+    expect(grantedSession?.planApproved).toBe(true);
+
+    expect(result.restarted.legacyTask.state._tag).toBe("Failed");
+    expect(result.restarted.questionTask.state._tag).toBe("Failed");
   });
 });

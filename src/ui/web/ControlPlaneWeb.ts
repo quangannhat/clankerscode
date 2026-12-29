@@ -26,7 +26,7 @@ import type {
   ChatSession,
   ClippedText,
   ForkOrigin,
-  PendingApproval,
+  PendingRequest,
   ProjectConfig,
   TaskId,
   TaskRecord,
@@ -115,6 +115,11 @@ import {
 import { type JiraLink, JiraProjectKey } from "../../rpc/jira.ts";
 import { JiraAnyStatus, JiraNotDone, tickedStatuses } from "../../rpc/jiraFilter.ts";
 import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
+import {
+  pendingBadgeText,
+  renderNeedsYouBanner,
+  renderPendingRequestCard,
+} from "./UserRequestCards.ts";
 
 const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
 const decodeWorkTaskStatus = Schema.decodeUnknownOption(WorkTaskStatus);
@@ -175,15 +180,6 @@ const taskMood = Match.type<TaskRecord["state"]>().pipe(
     Cancelled: (): ClankerMood => "idle",
   }),
 );
-
-const stringifyPretty = Option.liftThrowable((value: unknown) => JSON.stringify(value, null, 2));
-
-const formatToolInput = (input: unknown): string => {
-  if (Predicate.isString(input)) return input;
-  return Option.getOrElse(Option.filter(stringifyPretty(input), Predicate.isString), () =>
-    String(input),
-  );
-};
 
 const formatTokens = (n: number): string => {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -316,7 +312,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       model.chatSessions.filter((s) => s.owner._tag === "WorkTask").map((s) => s.id),
     );
 
-    const allApprovals: Array<PendingApproval> = model.tasks.flatMap((t) =>
+    const allApprovals: Array<PendingRequest> = model.tasks.flatMap((t) =>
       t.state._tag === "WaitingApproval" ? [...t.state.approvals] : [],
     );
 
@@ -338,15 +334,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       botId: BotConfig["id"],
     ): { mood: ClankerMood; badgeClass: string; badgeText: string } => {
       const botTasks = model.tasks.filter((t) => t.owner._tag === "Bot" && t.owner.botId === botId);
-      const approvalCount = botTasks.reduce(
-        (acc, t) => acc + (t.state._tag === "WaitingApproval" ? t.state.approvals.length : 0),
-        0,
+      const pendingRequests = botTasks.flatMap((t) =>
+        t.state._tag === "WaitingApproval" ? [...t.state.approvals] : [],
       );
-      if (approvalCount > 0) {
+      if (pendingRequests.length > 0) {
         return {
           mood: "waiting",
           badgeClass: "badge badge-warn",
-          badgeText: `${approvalCount} approval`,
+          badgeText: pendingBadgeText(pendingRequests),
         };
       }
       const runningCount = botTasks.filter((t) => t.state._tag === "Running").length;
@@ -670,15 +665,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           t.owner.chatSessionId === chatSessionId &&
           Predicate.isUndefined(t.inheritedFrom),
       );
-      const approvalCount = sessionTasks.reduce(
-        (acc, t) => acc + (t.state._tag === "WaitingApproval" ? t.state.approvals.length : 0),
-        0,
+      const pendingRequests = sessionTasks.flatMap((t) =>
+        t.state._tag === "WaitingApproval" ? [...t.state.approvals] : [],
       );
-      if (approvalCount > 0) {
+      if (pendingRequests.length > 0) {
         return {
           mood: "waiting",
           badgeClass: "badge badge-warn",
-          badgeText: `${approvalCount} approval`,
+          badgeText: pendingBadgeText(pendingRequests),
         };
       }
       if (sessionTasks.some((t) => t.state._tag === "Running")) {
@@ -728,45 +722,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         );
     };
 
-    const renderApprovalCard = (approval: PendingApproval) =>
-      h.div
-        .key(approval.id)
-        .class("approval-box")
-        .children(
-          h.div
-            .class("approval-head")
-            .children(
-              h.strong.children(`Approval required: ${approval.toolName}`),
-              h.span.class("badge badge-warn").children("allow_once / reject_once"),
-            ),
-          h.pre.class("approval-cmd").children(formatToolInput(approval.input)),
-          h.div.class("row-gap").children(
-            h.button
-              .attr("type", "button")
-              .class("btn btn-primary")
-              .disabled(isResolvingApproval)
-              .on(
-                "click",
-                ControlPlaneMessage.RequestedApproval({
-                  approvalId: approval.id,
-                  decision: "allow",
-                }),
-              )
-              .children("Allow"),
-            h.button
-              .attr("type", "button")
-              .class("btn btn-danger")
-              .disabled(isResolvingApproval)
-              .on(
-                "click",
-                ControlPlaneMessage.RequestedApproval({
-                  approvalId: approval.id,
-                  decision: "deny",
-                }),
-              )
-              .children("Deny"),
-          ),
-        );
+    const renderApprovalCard = (request: PendingRequest) =>
+      renderPendingRequestCard(h, request, model.requestDrafts, isResolvingApproval);
 
     const expandedToolSet = new Set(model.expandedToolCalls);
 
@@ -3498,8 +3455,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
     const firstApproval = allApprovals[0];
     /** The bar is global, so with several projects say which one is asking. */
-    const approverLabel = (approval: PendingApproval): string =>
-      Match.type<PendingApproval["owner"]>().pipe(
+    const approverLabel = (approval: PendingRequest): string =>
+      Match.type<PendingRequest["owner"]>().pipe(
         Match.tagsExhaustive({
           Bot: ({ botId }) => {
             const bot = botById.get(botId);
@@ -3592,53 +3549,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
     return h.div.class("app-root").children(
       Predicate.isNotUndefined(firstApproval) &&
-        h.div
-          .attr("role", "region")
-          .attr("aria-label", "Needs you")
-          .class("needs-bar")
-          .children(
-            h.div
-              .class("needs-left")
-              .children(
-                h.span.class("dot dot-warn"),
-                h.span
-                  .class("needs-text")
-                  .children(
-                    `Needs you (${allApprovals.length}): ${approverLabel(firstApproval)} wants to run ${firstApproval.toolName}`,
-                  ),
-              ),
-            h.div.class("row-gap").children(
-              h.button
-                .attr("type", "button")
-                .class("btn btn-primary")
-                .disabled(isResolvingApproval)
-                .on(
-                  "click",
-                  ControlPlaneMessage.RequestedApproval({
-                    approvalId: firstApproval.id,
-                    decision: "allow",
-                  }),
-                )
-                .children("Allow once"),
-              h.button
-                .attr("type", "button")
-                .class("btn btn-danger")
-                .disabled(isResolvingApproval)
-                .on(
-                  "click",
-                  ControlPlaneMessage.RequestedApproval({
-                    approvalId: firstApproval.id,
-                    decision: "deny",
-                  }),
-                )
-                .children("Deny once"),
-              h.button
-                .attr("type", "button")
-                .class("btn")
-                .on("click", ControlPlaneMessage.OpenedTask({ taskId: firstApproval.taskId }))
-                .children("Inspect"),
-            ),
-          ),
+        renderNeedsYouBanner(
+          h,
+          firstApproval,
+          allApprovals.length,
+          approverLabel(firstApproval),
+          isResolvingApproval,
+        ),
       model.workspaceArea !== "usage" &&
         (() => {
           const top = usageWarnings[0];

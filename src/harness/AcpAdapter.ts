@@ -1,4 +1,5 @@
 import {
+  Array as Arr,
   Duration,
   Effect,
   Fiber,
@@ -21,7 +22,8 @@ import {
   THINKING_LEVEL_ORDER,
   thinkingLevelsFromVariants,
 } from "./controlsSchema.ts";
-import type { ApprovalHandler, HarnessAdapter } from "./HarnessAdapter.ts";
+import { parseAcpElicitationForm, type ElicitationResponse } from "./acpElicitation.ts";
+import type { HarnessAdapter, UserRequestHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
@@ -47,6 +49,15 @@ import {
   type PermissionMode,
   type TurnRequest,
 } from "./schema.ts";
+import {
+  AlwaysAllowOffer,
+  ApprovalPrompt,
+  AcpAllowCallGrant,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+  type SessionGrant,
+} from "./userRequests.ts";
 
 /** Minimal process seam for an ACP newline-delimited JSON-RPC transport. */
 export interface AcpProcess {
@@ -269,6 +280,7 @@ const decodeSessionPromptResult = Schema.decodeUnknownEffect(SessionPromptResult
 const PermissionOptionSchema = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
   kind: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
 });
 type PermissionOption = typeof PermissionOptionSchema.Type;
 
@@ -307,6 +319,7 @@ const decodePositiveFinite = Schema.decodeUnknownOption(PositiveFinite);
 const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
 const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
+const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
 
 export type AcpHarness =
   | { readonly tag: "Gemini"; readonly id: "gemini"; readonly command: "agy acp" }
@@ -535,6 +548,50 @@ const sendSelectedPermission = (
     },
   });
 
+const commandOf = Schema.decodeUnknownOption(
+  Schema.Union([
+    Schema.Struct({ command: Schema.String }),
+    Schema.Struct({ CommandLine: Schema.String }),
+  ]),
+);
+
+/**
+ * What "always allow" covers for a permission request; none when the request doesn't say
+ * precisely enough what would run. The agent's own "always" option goes unused because
+ * OpenCode remembers it for the whole project, not just this conversation.
+ */
+const callGrantOf = (params: unknown): Option.Option<AcpAllowCallGrant> => {
+  if (!Predicate.isObject(params)) return Option.none();
+  const toolCall = Predicate.isObject(params.toolCall) ? params.toolCall : params;
+  const kind = decodeNonBlankOption(toolCall.kind ?? "other");
+  const subject =
+    toolCall.kind === "execute"
+      ? Option.map(commandOf(toolCall.rawInput), (input) =>
+          "command" in input ? input.command : input.CommandLine,
+        )
+      : Option.liftPredicate(toolCall.title, Predicate.isString);
+  return Option.all({
+    kind,
+    subject: Option.flatMap(subject, (text) => decodeNonBlankOption(text.trim())),
+  }).pipe(Option.map((fields) => AcpAllowCallGrant.make(fields)));
+};
+
+const isSameCall = (grant: SessionGrant, call: AcpAllowCallGrant): boolean =>
+  grant._tag === "AcpAllowCall" && grant.kind === call.kind && grant.subject === call.subject;
+
+const alwaysAllowOffer = (grant: AcpAllowCallGrant): AlwaysAllowOffer =>
+  AlwaysAllowOffer.make({
+    label: NonBlankString.make(
+      grant.kind === "execute"
+        ? "Allow this exact command for this conversation"
+        : `Allow "${grant.subject}" for this conversation`,
+    ),
+    grants: [grant],
+  });
+
+const sendCancelledPermission = (proc: AcpProcess, id: number | string): Effect.Effect<void> =>
+  proc.send({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
+
 const sendDenyPermission = (
   proc: AcpProcess,
   id: number | string,
@@ -544,11 +601,121 @@ const sendDenyPermission = (
   if (Option.isSome(rejectOptionId)) {
     return sendSelectedPermission(proc, id, rejectOptionId.value);
   }
-  return proc.send({
-    jsonrpc: "2.0",
-    id,
-    result: { outcome: { outcome: "cancelled" } },
+  return sendCancelledPermission(proc, id);
+};
+
+/** Handles `session/request_permission` whose `toolCallId` starts with `interaction_`. */
+const replyInteractionQuestion = Effect.fnUntraced(function* (
+  proc: AcpProcess,
+  id: number | string,
+  toolCallId: string,
+  title: string | undefined,
+  options: ReadonlyArray<PermissionOption>,
+  onRequest?: UserRequestHandler,
+): Effect.fn.Return<void> {
+  if (Predicate.isUndefined(onRequest) || options.length === 0) {
+    yield* sendCancelledPermission(proc, id);
+    return;
+  }
+
+  const seenIds = new Set<string>();
+  const rawEntries: Array<{ readonly optionId: string; readonly baseLabel: string }> = [];
+  for (const opt of options) {
+    const optId = opt.optionId?.trim() ?? "";
+    if (optId.length === 0 || seenIds.has(optId)) {
+      yield* sendCancelledPermission(proc, id);
+      return;
+    }
+    seenIds.add(optId);
+    rawEntries.push({ optionId: optId, baseLabel: opt.name?.trim() || optId });
+  }
+  const counts = new Map<string, number>();
+  for (const entry of rawEntries) {
+    counts.set(entry.baseLabel, (counts.get(entry.baseLabel) ?? 0) + 1);
+  }
+  const usedLabels = new Set<string>();
+  for (const entry of rawEntries) {
+    if (counts.get(entry.baseLabel) === 1) usedLabels.add(entry.baseLabel);
+  }
+  const validOptions: Array<{ readonly optionId: string; readonly label: NonBlankString }> = [];
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const entry = rawEntries[i]!;
+    let display = entry.baseLabel;
+    if ((counts.get(entry.baseLabel) ?? 0) > 1) {
+      let suffix = i + 1;
+      display = `${entry.baseLabel} (${suffix})`;
+      while (usedLabels.has(display)) {
+        suffix += 1;
+        display = `${entry.baseLabel} (${suffix})`;
+      }
+    }
+    usedLabels.add(display);
+    const label = Option.getOrElse(decodeNonBlankOption(display), () =>
+      NonBlankString.make(entry.optionId),
+    );
+    validOptions.push({ optionId: entry.optionId, label });
+  }
+
+  const questionId = yield* decodeNonBlank(toolCallId).pipe(Effect.orDie);
+  const questionText = Option.getOrElse(decodeNonBlankOption(title ?? ""), () =>
+    NonBlankString.make("Choose an option."),
+  );
+  const item = QuestionItem.make({
+    id: questionId,
+    header: NonBlankString.make("Question"),
+    question: questionText,
+    options: validOptions.map((o) => QuestionOption.make({ label: o.label })),
+    multiSelect: false,
+    allowFreeText: false,
   });
+
+  const response = yield* onRequest(QuestionPrompt.make({ questions: [item] }));
+  if (response._tag !== "Answered") {
+    yield* sendCancelledPermission(proc, id);
+    return;
+  }
+  const answer = response.answers.find((a) => a.questionId === questionId);
+  const chosen = answer?.selectedLabels[0];
+  const matched = Predicate.isNotUndefined(chosen)
+    ? validOptions.find((o) => o.optionId === chosen || o.label === chosen)
+    : undefined;
+  if (Predicate.isNotUndefined(matched)) {
+    yield* sendSelectedPermission(proc, id, matched.optionId);
+  } else {
+    yield* sendCancelledPermission(proc, id);
+  }
+});
+
+const replyElicitation = Effect.fnUntraced(function* (
+  proc: AcpProcess,
+  id: number | string,
+  params: unknown,
+  harnessId: AcpHarness["id"],
+  onRequest?: UserRequestHandler,
+): Effect.fn.Return<void> {
+  // Declining cancels OpenCode's whole turn; an empty form tells it the question went unanswered.
+  const unanswered: ElicitationResponse =
+    harnessId === "opencode" ? { action: "accept", content: {} } : { action: "decline" };
+  const parsed = parseAcpElicitationForm(params);
+  if (Option.isNone(parsed) || Predicate.isUndefined(onRequest)) {
+    yield* proc.send({ jsonrpc: "2.0", id, result: unanswered });
+    return;
+  }
+  const response = yield* onRequest(QuestionPrompt.make({ questions: parsed.value.questions }));
+  const result =
+    response._tag === "Answered" ? parsed.value.buildResponse(response.answers) : unanswered;
+  yield* proc.send({ jsonrpc: "2.0", id, result });
+});
+
+/** The question in a permission request whose `toolCallId` starts with `interaction_`. */
+const interactionQuestionOf = (
+  params: unknown,
+): Option.Option<{ readonly toolCallId: string; readonly title: string | undefined }> => {
+  if (!Predicate.isObject(params) || !Predicate.isObject(params.toolCall)) return Option.none();
+  const { toolCallId, title } = params.toolCall;
+  return Predicate.isString(toolCallId) && toolCallId.startsWith("interaction_")
+    ? Option.some({ toolCallId, title: Predicate.isString(title) ? title : undefined })
+    : Option.none();
 };
 
 const replyPermission = Effect.fnUntraced(function* (
@@ -558,10 +725,19 @@ const replyPermission = Effect.fnUntraced(function* (
   mode: PermissionMode,
   mcpServers: ReadonlyArray<McpServerSpec>,
   harnessId: AcpHarness["id"],
-  onApproval?: ApprovalHandler,
+  grantsRef: Ref.Ref<ReadonlyArray<SessionGrant>>,
+  onRequest?: UserRequestHandler,
 ): Effect.fn.Return<void> {
   const parsed = yield* decodePermissionParams(params ?? {}).pipe(Effect.option);
   const options = Option.isSome(parsed) ? (parsed.value.options ?? []) : [];
+
+  // `agy` asks some questions this way. They always reach the user, even in auto and plan modes.
+  const question = interactionQuestionOf(params);
+  if (Option.isSome(question)) {
+    const { toolCallId, title } = question.value;
+    yield* replyInteractionQuestion(proc, id, toolCallId, title, options, onRequest);
+    return;
+  }
 
   const prompt = extractPermissionPrompt(params);
   // OpenCode namespaces imported tools as server_tool. Use its tool name when
@@ -591,12 +767,31 @@ const replyPermission = Effect.fnUntraced(function* (
     return;
   }
 
-  if (Predicate.isNotUndefined(onApproval)) {
+  const callGrant = callGrantOf(params);
+  const grants = yield* Ref.get(grantsRef);
+  const alreadyAllowed = Option.exists(callGrant, (call) =>
+    grants.some((grant) => isSameCall(grant, call)),
+  );
+
+  if (!alreadyAllowed && Predicate.isNotUndefined(onRequest)) {
     const toolName = yield* decodeNonBlank(prompt.name).pipe(Effect.orDie);
-    const decision = yield* onApproval({ toolName, input: prompt.input });
-    if (decision === "deny") {
+    const response = yield* onRequest(
+      Option.match(callGrant, {
+        onNone: () => ApprovalPrompt.make({ toolName, input: prompt.input }),
+        onSome: (grant) =>
+          ApprovalPrompt.make({
+            toolName,
+            input: prompt.input,
+            alwaysAllow: alwaysAllowOffer(grant),
+          }),
+      }),
+    );
+    if (response._tag !== "Allow" && response._tag !== "AllowAlways") {
       yield* sendDenyPermission(proc, id, options);
       return;
+    }
+    if (response._tag === "AllowAlways" && Option.isSome(callGrant)) {
+      yield* Ref.update(grantsRef, (current) => Arr.append(current, callGrant.value));
     }
   }
 
@@ -735,7 +930,8 @@ const mapFrame = Effect.fnUntraced(function* (
   activeSessionRef: Ref.Ref<Option.Option<SessionId>>,
   harnessId: AcpHarness["id"],
   toTurnFailed: FailTurn,
-  onApproval?: ApprovalHandler,
+  grantsRef: Ref.Ref<ReadonlyArray<SessionGrant>>,
+  onRequest?: UserRequestHandler,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   return yield* Match.value(frame).pipe(
     Match.tagsExhaustive({
@@ -749,8 +945,11 @@ const mapFrame = Effect.fnUntraced(function* (
               mode,
               mcpServers,
               harnessId,
-              onApproval,
+              grantsRef,
+              onRequest,
             );
+          } else if (req.method === "elicitation/create") {
+            yield* replyElicitation(proc, req.id, req.params, harnessId, onRequest);
           } else {
             yield* proc.send({
               jsonrpc: "2.0",
@@ -1038,7 +1237,7 @@ export const startAcp = Effect.fnUntraced(function* (
     jsonrpc: "2.0",
     id: initId,
     method: "initialize",
-    params: { protocolVersion: 1, clientCapabilities: {} },
+    params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } },
   });
   const initRes = yield* waitForResponse(frameQueue, initId, proc, toTurnFailed);
   const initParsed = yield* decodeInitializeResult(initRes ?? {}).pipe(Effect.option);
@@ -1121,7 +1320,7 @@ export const makeAcpAdapter = (
       }),
     );
   }),
-  runTurn: (request, onApproval) => {
+  runTurn: (request, onRequest) => {
     const toTurnFailed = failTurnOf(harness);
     const target = request.target;
     if (target._tag !== harness.tag) {
@@ -1138,6 +1337,7 @@ export const makeAcpAdapter = (
     return Stream.unwrap(
       Effect.gen(function* () {
         const activeSessionRef = yield* Ref.make(Option.none<SessionId>());
+        const grantsRef = yield* Ref.make<ReadonlyArray<SessionGrant>>(request.grants ?? []);
 
         const { proc, frameQueue, nextId, initRes, agentCapabilities } = yield* startAcp(
           harness,
@@ -1232,7 +1432,8 @@ export const makeAcpAdapter = (
               activeSessionRef,
               harness.id,
               toTurnFailed,
-              onApproval,
+              grantsRef,
+              onRequest,
             ),
           ),
           Stream.flatMap((events) => Stream.fromIterable(events)),

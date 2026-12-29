@@ -22,6 +22,13 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { SqlClient } from "effect/sql";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { NonBlankString, type TurnRequest } from "../harness/schema.ts";
+import {
+  ApprovalDeny,
+  PlanFinishReadOnly,
+  QuestionDismissed,
+  type HarnessPrompt,
+  type UserResponse,
+} from "../harness/userRequests.ts";
 import { DEFAULT_ROUTINES_DIR, loadRoutinesFromDir, type LoadedRoutine } from "./loader.ts";
 import {
   RoutineAlreadyRunning,
@@ -170,45 +177,54 @@ const makeRoutineLlm = (adapter: HarnessAdapter["Service"], defaultCwd: string) 
           mcpServers: [],
         };
 
-        const streamedText = yield* adapter
-          .runTurn(turnRequest, () => Effect.succeed("deny"))
-          .pipe(
-            Stream.runFold(
-              () => "",
-              (acc, event) =>
-                Match.type<typeof event>().pipe(
-                  Match.tagsExhaustive({
-                    SessionReady: () => acc,
-                    TextDelta: (e) => `${acc}${e.text}`,
-                    ToolStarted: () => acc,
-                    ToolSucceeded: () => acc,
-                    ToolFailed: () => acc,
-                    SubagentUpdated: () => acc,
-                    ContextUsageUpdated: () => acc,
-                    ContextCompacted: () => acc,
-                    RateLimitUpdated: () => acc,
-                    TurnCompleted: () => acc,
-                  }),
-                )(event),
-            ),
-            Effect.mapError(
-              (err) =>
+        const declineUnattendedRequest = (prompt: HarnessPrompt): Effect.Effect<UserResponse> =>
+          Effect.succeed(
+            Match.type<HarnessPrompt>().pipe(
+              Match.tagsExhaustive({
+                Approval: () => ApprovalDeny.make({}),
+                Question: () => QuestionDismissed.make({}),
+                Plan: () => PlanFinishReadOnly.make({}),
+              }),
+            )(prompt),
+          );
+
+        const streamedText = yield* adapter.runTurn(turnRequest, declineUnattendedRequest).pipe(
+          Stream.runFold(
+            () => "",
+            (acc, event) =>
+              Match.type<typeof event>().pipe(
+                Match.tagsExhaustive({
+                  SessionReady: () => acc,
+                  TextDelta: (e) => `${acc}${e.text}`,
+                  ToolStarted: () => acc,
+                  ToolSucceeded: () => acc,
+                  ToolFailed: () => acc,
+                  SubagentUpdated: () => acc,
+                  ContextUsageUpdated: () => acc,
+                  ContextCompacted: () => acc,
+                  RateLimitUpdated: () => acc,
+                  TurnCompleted: () => acc,
+                }),
+              )(event),
+          ),
+          Effect.mapError(
+            (err) =>
+              new RoutineStepError({
+                step: "llm",
+                message: `LLM completion failed (${err.reason.harness}): ${err.reason.message}`,
+              }),
+          ),
+          Effect.timeoutOrElse({
+            duration: LLM_TIMEOUT,
+            orElse: () =>
+              Effect.fail(
                 new RoutineStepError({
                   step: "llm",
-                  message: `LLM completion failed (${err.reason.harness}): ${err.reason.message}`,
+                  message: `LLM completion timed out after ${LLM_TIMEOUT}`,
                 }),
-            ),
-            Effect.timeoutOrElse({
-              duration: LLM_TIMEOUT,
-              orElse: () =>
-                Effect.fail(
-                  new RoutineStepError({
-                    step: "llm",
-                    message: `LLM completion timed out after ${LLM_TIMEOUT}`,
-                  }),
-                ),
-            }),
-          );
+              ),
+          }),
+        );
 
         const result = streamedText.trim();
         if (result.length === 0) {

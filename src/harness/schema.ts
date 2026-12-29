@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
+import { NonBlankString, SessionGrant } from "./userRequests.ts";
 
-export const NonBlankString = Schema.Trimmed.check(Schema.isNonEmpty());
-export type NonBlankString = typeof NonBlankString.Type;
+export { NonBlankString };
 
 export const SessionId = Schema.NonEmptyString.pipe(Schema.brand("SessionId"));
 export type SessionId = typeof SessionId.Type;
@@ -68,15 +68,6 @@ export type HarnessTarget = typeof HarnessTarget.Type;
 export const PermissionMode = Schema.Literals(["plan", "default", "auto"]);
 export type PermissionMode = typeof PermissionMode.Type;
 
-export const ApprovalDecision = Schema.Literals(["allow", "deny"]);
-export type ApprovalDecision = typeof ApprovalDecision.Type;
-
-export const ApprovalPrompt = Schema.Struct({
-  toolName: NonBlankString,
-  input: Schema.Unknown,
-});
-export type ApprovalPrompt = typeof ApprovalPrompt.Type;
-
 /**
  * A Streamable-HTTP MCP server attached to a single turn. Tools listed in
  * `trustedTools` are auto-approved by adapters, even in `plan` mode, because
@@ -110,6 +101,10 @@ export const TurnRequest = Schema.Struct({
   systemPrompt: Schema.optionalKey(NonBlankString),
   /** Empty when the turn gets no MCP servers. */
   mcpServers: Schema.Array(McpServerSpec),
+  /** Conversation-scoped always-allow grants to re-apply in default mode. */
+  grants: Schema.optionalKey(Schema.Array(SessionGrant)),
+  /** Whether ExitPlanMode may switch this conversation out of plan mode. */
+  allowPlanApproval: Schema.optionalKey(Schema.Boolean),
 });
 export type TurnRequest = typeof TurnRequest.Type;
 

@@ -35,6 +35,22 @@ import {
   UsageWindow,
   type TurnRequest,
 } from "../harness/schema.ts";
+import {
+  AlwaysAllowOffer,
+  ApprovalAllow,
+  ApprovalAllowAlways,
+  ApprovalDeny,
+  ApprovalPrompt,
+  ClaudeAcceptEditsGrant,
+  PlanApprove,
+  PlanFinishReadOnly,
+  PlanPrompt,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+} from "../harness/userRequests.ts";
 import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator.ts";
 import { OrchestratorStore } from "./Store.ts";
 import {
@@ -152,11 +168,13 @@ describe("Orchestrator", () => {
         return Stream.unwrap(
           Effect.gen(function* () {
             const decision = onApproval
-              ? yield* onApproval({ toolName: "Edit", input: { file: "a.ts" } })
-              : "deny";
+              ? yield* onApproval(
+                  ApprovalPrompt.make({ toolName: "Edit", input: { file: "a.ts" } }),
+                )
+              : ApprovalDeny.make({});
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
-              TextDelta.make({ text: `decision=${decision}` }),
+              TextDelta.make({ text: `decision=${decision._tag}` }),
               TurnCompleted.make({ sessionId }),
             ]);
           }),
@@ -193,7 +211,7 @@ describe("Orchestrator", () => {
         if (reqEvent._tag === "ApprovalRequested") {
           const waiting = yield* orch.getTask(taskId);
           expect(waiting.state._tag).toBe("WaitingApproval");
-          yield* orch.resolveApproval(reqEvent.approval.id, "allow");
+          yield* orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({}));
         }
 
         const done = yield* orch.waitTask(taskId);
@@ -204,7 +222,7 @@ describe("Orchestrator", () => {
 
     expect(result.state._tag).toBe("Done");
     if (result.state._tag === "Done") {
-      expect(result.state.output).toBe("decision=allow");
+      expect(result.state.output).toBe("decision=Allow");
     }
   });
 
@@ -250,7 +268,9 @@ describe("Orchestrator", () => {
         Stream.unwrap(
           Effect.gen(function* () {
             if (onApproval) {
-              yield* onApproval({ toolName: "Bash", input: { command: "ls" } });
+              yield* onApproval(
+                ApprovalPrompt.make({ toolName: "Bash", input: { command: "ls" } }),
+              );
             }
             return Stream.empty;
           }),
@@ -297,7 +317,7 @@ describe("Orchestrator", () => {
 
         const resolveAfterCancel =
           reqEvent._tag === "ApprovalRequested"
-            ? yield* Effect.exit(orch.resolveApproval(reqEvent.approval.id, "allow"))
+            ? yield* Effect.exit(orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({})))
             : undefined;
 
         return { cancelled, states, resolveAfterCancel };
@@ -343,7 +363,7 @@ describe("Orchestrator", () => {
           );
           const missingTaskExit = yield* Effect.exit(orch.getTask(decodeTaskId("nope")));
           const missingApprExit = yield* Effect.exit(
-            orch.resolveApproval(decodeApprovalId("nope"), "allow"),
+            orch.resolveApproval(decodeApprovalId("nope"), ApprovalAllow.make({})),
           );
 
           return { failedTask, dupExit, missingBotExit, missingTaskExit, missingApprExit };
@@ -554,15 +574,15 @@ describe("Orchestrator", () => {
             const decisions = onApproval
               ? yield* Effect.all(
                   [
-                    onApproval({ toolName: "Edit", input: { file: "a.ts" } }),
-                    onApproval({ toolName: "Bash", input: { command: "ls" } }),
+                    onApproval(ApprovalPrompt.make({ toolName: "Edit", input: { file: "a.ts" } })),
+                    onApproval(ApprovalPrompt.make({ toolName: "Bash", input: { command: "ls" } })),
                   ],
                   { concurrency: "unbounded" },
                 )
-              : ["deny", "deny"];
+              : [ApprovalDeny.make({}), ApprovalDeny.make({})];
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
-              TextDelta.make({ text: decisions.join(",") }),
+              TextDelta.make({ text: decisions.map((d) => d._tag).join(",") }),
               TurnCompleted.make({ sessionId }),
             ]);
           }),
@@ -602,12 +622,12 @@ describe("Orchestrator", () => {
         const bothPendingCount =
           bothWaiting.state._tag === "WaitingApproval" ? bothWaiting.state.approvals.length : 0;
 
-        yield* orch.resolveApproval(firstId, "allow");
+        yield* orch.resolveApproval(firstId, ApprovalAllow.make({}));
         yield* Effect.yieldNow;
         const afterFirst = yield* orch.getTask(taskId);
         const afterFirstState = afterFirst.state;
 
-        yield* orch.resolveApproval(secondId, "deny");
+        yield* orch.resolveApproval(secondId, ApprovalDeny.make({}));
         const finalTask = yield* orch.waitTask(taskId);
         yield* Fiber.interrupt(subFiber);
 
@@ -622,7 +642,7 @@ describe("Orchestrator", () => {
     }
     expect(finalTask.state._tag).toBe("Done");
     if (finalTask.state._tag === "Done") {
-      expect(finalTask.state.output).toBe("allow,deny");
+      expect(finalTask.state.output).toBe("Allow,Deny");
     }
   });
 
@@ -795,7 +815,7 @@ describe("Orchestrator", () => {
         return Stream.unwrap(
           Effect.gen(function* () {
             if (request.prompt === "needs approval" && onApproval) {
-              yield* onApproval({ toolName: "Bash", input: { cmd: "ls" } });
+              yield* onApproval(ApprovalPrompt.make({ toolName: "Bash", input: { cmd: "ls" } }));
             }
             return Stream.fromIterable([
               SessionReady.make({ sessionId }),
@@ -846,7 +866,7 @@ describe("Orchestrator", () => {
         const approval = yield* Fiber.join(approvalFiber);
         const owner = approval?._tag === "ApprovalRequested" ? approval.approval.owner : undefined;
         if (approval?._tag === "ApprovalRequested") {
-          yield* orch.resolveApproval(approval.approval.id, "allow");
+          yield* orch.resolveApproval(approval.approval.id, ApprovalAllow.make({}));
         }
 
         const r1 = yield* orch.waitTask(t1);
@@ -2384,5 +2404,373 @@ describe("bot notes", () => {
         ),
       ),
     );
+  });
+
+  it("persists Always allow grants across turns, clears them on reset or harness switch, and rejects invalid AllowAlways", async () => {
+    const seenRequests: Array<TurnRequest> = [];
+    const sessionId = decodeSessionId("sess-grants");
+    const editGrant = ClaudeAcceptEditsGrant.make({});
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        seenRequests.push(request);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "grant edits" && onRequest) {
+              yield* onRequest(
+                ApprovalPrompt.make({
+                  toolName: NonBlankString.make("Edit"),
+                  input: { file_path: "a.ts" },
+                  alwaysAllow: AlwaysAllowOffer.make({
+                    label: NonBlankString.make(
+                      "Allow auto-accept file edits for this conversation",
+                    ),
+                    grants: [editGrant],
+                  }),
+                }),
+              );
+            } else if (request.prompt === "no always allow" && onRequest) {
+              yield* onRequest(
+                ApprovalPrompt.make({
+                  toolName: NonBlankString.make("Bash"),
+                  input: { command: "rm x" },
+                }),
+              );
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: "ok" }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const invalidExit = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const queue = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(queue, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        // Turn 1: Always allow persists grant on ChatSession
+        const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "grant edits" });
+        const ev1 = yield* Queue.take(queue);
+        if (ev1._tag === "ApprovalRequested") {
+          yield* orch.resolveApproval(ev1.approval.id, ApprovalAllowAlways.make({}));
+        }
+        yield* orch.waitTask(t1);
+
+        // Turn 2: receives persisted grant
+        const t2 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "follow up" });
+        yield* orch.waitTask(t2);
+
+        // Turn 3: approval without alwaysAllow rejects AllowAlways without dropping the pending request
+        const t3 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "no always allow" });
+        const ev3 = yield* Queue.take(queue);
+        let badExit: Exit.Exit<void, unknown> | undefined;
+        if (ev3._tag === "ApprovalRequested") {
+          badExit = yield* Effect.exit(
+            orch.resolveApproval(ev3.approval.id, ApprovalAllowAlways.make({})),
+          );
+          // Request is still pending and can still be resolved with Allow
+          yield* orch.resolveApproval(ev3.approval.id, ApprovalAllow.make({}));
+        }
+        yield* orch.waitTask(t3);
+
+        // Reset clears grants on the next conversation
+        yield* orch.resetBotSession(claudeBot.id);
+        const t4 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "after reset" });
+        yield* orch.waitTask(t4);
+
+        yield* Fiber.interrupt(sub);
+        return badExit;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(seenRequests[0]?.grants).toEqual([]);
+    expect(seenRequests[1]?.grants).toEqual([editGrant]);
+    expect(seenRequests[3]?.grants).toEqual([]);
+    expect(invalidExit && Exit.isFailure(invalidExit)).toBe(true);
+  });
+
+  it("switches Own-role bot and one-off chat to default on plan approval, but keeps shared read-only roles in plan mode", async () => {
+    const seenRequests: Array<TurnRequest> = [];
+    const sessionId = decodeSessionId("sess-plan");
+
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        seenRequests.push(request);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "propose plan" && onRequest) {
+              const res = yield* onRequest(
+                PlanPrompt.make({
+                  plan: NonBlankString.make("1. Update README"),
+                  canApprove: request.allowPlanApproval === true,
+                }),
+              );
+              return Stream.fromIterable([
+                SessionReady.make({ sessionId }),
+                TextDelta.make({ text: `plan:${res._tag}` }),
+                TurnCompleted.make({ sessionId }),
+              ]);
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: `mode:${request.mode}` }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const reviewerBot = decodeBot({
+      id: "bot-reviewer",
+      projectId: mainProject.id,
+      name: "@reviewer",
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      role: { _tag: "Shared", roleId: "reviewer" },
+    });
+
+    const ownPlanBot = decodeBot({
+      id: "bot-own-plan",
+      projectId: mainProject.id,
+      name: "@planner",
+      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
+      role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
+    });
+
+    const { reviewerApproveExit, ownAfterResetMode } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(reviewerBot);
+        yield* orch.registerBot(ownPlanBot);
+
+        const queue = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(queue, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        // 1. Shared read-only role cannot approve plan
+        const revTask = yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "propose plan" });
+        const revEv = yield* Queue.take(queue);
+        let reviewerApproveExit: Exit.Exit<void, unknown> | undefined;
+        if (revEv._tag === "ApprovalRequested") {
+          expect(revEv.approval._tag).toBe("Plan");
+          if (revEv.approval._tag === "Plan") expect(revEv.approval.canApprove).toBe(false);
+          reviewerApproveExit = yield* Effect.exit(
+            orch.resolveApproval(revEv.approval.id, PlanApprove.make({})),
+          );
+          yield* orch.resolveApproval(revEv.approval.id, PlanFinishReadOnly.make({}));
+        }
+        yield* orch.waitTask(revTask);
+        // Next turn on reviewer stays in plan mode
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "next turn" }),
+        );
+
+        // 2. Bot with Own plan role can approve -> switches to default for that conversation, survives followBotRole
+        const ownTask = yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "propose plan" });
+        const ownEv = yield* Queue.take(queue);
+        if (ownEv._tag === "ApprovalRequested") {
+          expect(ownEv.approval._tag).toBe("Plan");
+          if (ownEv.approval._tag === "Plan") expect(ownEv.approval.canApprove).toBe(true);
+          yield* orch.resolveApproval(ownEv.approval.id, PlanApprove.make({}));
+        }
+        yield* orch.waitTask(ownTask);
+        // Next turn in the SAME conversation uses default mode (never auto)
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "implement" }),
+        );
+
+        // After reset, a new conversation starts in plan mode again
+        yield* orch.resetBotSession(ownPlanBot.id);
+        yield* orch.waitTask(
+          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "fresh chat" }),
+        );
+        const ownAfterResetMode = seenRequests.at(-1)?.mode;
+
+        // 3. One-off chat in plan mode can approve -> switches to default
+        const oneOff = yield* orch.createChatSession({
+          projectId: mainProject.id,
+          title: "Plan chat",
+          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
+          mode: "plan",
+        });
+        const oneOffTask = yield* orch.sendToChatSession({
+          chatSessionId: oneOff.id,
+          prompt: "propose plan",
+        });
+        const oneOffEv = yield* Queue.take(queue);
+        if (oneOffEv._tag === "ApprovalRequested") {
+          yield* orch.resolveApproval(oneOffEv.approval.id, PlanApprove.make({}));
+        }
+        yield* orch.waitTask(oneOffTask);
+        yield* orch.waitTask(
+          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "go" }),
+        );
+
+        yield* Fiber.interrupt(sub);
+        return { reviewerApproveExit, ownAfterResetMode };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(reviewerApproveExit && Exit.isFailure(reviewerApproveExit)).toBe(true);
+    // Requests: [rev plan, rev next, own plan, own implement, own fresh, oneOff plan, oneOff go]
+    expect(
+      seenRequests.map((r) => ({ mode: r.mode, allowPlanApproval: r.allowPlanApproval })),
+    ).toEqual([
+      { mode: "plan", allowPlanApproval: false },
+      { mode: "plan", allowPlanApproval: false },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "default", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "plan", allowPlanApproval: true },
+      { mode: "default", allowPlanApproval: true },
+    ]);
+    expect(ownAfterResetMode).toBe("plan");
+  });
+
+  it("supports mixed concurrent pending requests (approval + question) and instructs workers on blocked questions", async () => {
+    const prompts: Array<string> = [];
+    const sessionId = decodeSessionId("sess-mixed");
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request, onRequest) => {
+        prompts.push(request.prompt);
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            if (request.prompt === "both" && onRequest) {
+              const [a, q] = yield* Effect.all(
+                [
+                  onRequest(ApprovalPrompt.make({ toolName: "Edit", input: {} })),
+                  onRequest(
+                    QuestionPrompt.make({
+                      questions: [
+                        QuestionItem.make({
+                          id: NonBlankString.make("q1"),
+                          question: NonBlankString.make("Continue?"),
+                          options: [QuestionOption.make({ label: NonBlankString.make("Yes") })],
+                          multiSelect: false,
+                          allowFreeText: false,
+                        }),
+                      ],
+                    }),
+                  ),
+                ],
+                { concurrency: "unbounded" },
+              );
+              return Stream.fromIterable([
+                SessionReady.make({ sessionId }),
+                TextDelta.make({ text: `${a._tag}+${q._tag}` }),
+                TurnCompleted.make({ sessionId }),
+              ]);
+            }
+            return Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              TextDelta.make({ text: "done" }),
+              TurnCompleted.make({ sessionId }),
+            ]);
+          }),
+        );
+      },
+    });
+
+    const layer = Orchestrator.layer.pipe(
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+    );
+
+    const done = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        const requested = yield* Queue.unbounded<OrchestratorEvent>();
+        const sub = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "ApprovalRequested"),
+          Stream.runForEach((e) => Queue.offer(requested, e)),
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const t = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "both" });
+        const e1 = yield* Queue.take(requested);
+        const e2 = yield* Queue.take(requested);
+
+        const waiting = yield* orch.getTask(t);
+        expect(waiting.state._tag).toBe("WaitingApproval");
+        if (waiting.state._tag === "WaitingApproval") {
+          expect(waiting.state.approvals.map((a) => a._tag).sort()).toEqual([
+            "Approval",
+            "Question",
+          ]);
+        }
+
+        for (const ev of [e1, e2]) {
+          if (ev._tag !== "ApprovalRequested") continue;
+          if (ev.approval._tag === "Approval") {
+            yield* orch.resolveApproval(ev.approval.id, ApprovalAllow.make({}));
+          } else if (ev.approval._tag === "Question") {
+            yield* orch.resolveApproval(
+              ev.approval.id,
+              QuestionAnswered.make({
+                answers: [
+                  QuestionAnswer.make({
+                    questionId: NonBlankString.make("q1"),
+                    selectedLabels: [NonBlankString.make("Yes")],
+                  }),
+                ],
+              }),
+            );
+          }
+        }
+        const finished = yield* orch.waitTask(t);
+        yield* Fiber.interrupt(sub);
+
+        const wt = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Clarify spec" },
+          UserActor.make({}),
+        );
+        const dispatched = yield* orch.dispatchWorkTask(
+          { workTaskId: wt.id, botId: claudeBot.id, session: "new" },
+          UserActor.make({}),
+        );
+        yield* orch.waitTask(dispatched.taskId);
+        return finished;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(done.state._tag).toBe("Done");
+    if (done.state._tag === "Done") {
+      expect(done.state.output).toBe("Allow+Answered");
+    }
+    const workTaskPrompt = prompts.at(-1) ?? "";
+    expect(workTaskPrompt).toContain('"blocked"');
+    expect(workTaskPrompt).toContain("question");
   });
 });

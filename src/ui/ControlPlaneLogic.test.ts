@@ -22,6 +22,7 @@ import {
   TurnCompleted,
   UsageWindow,
 } from "../harness/schema.ts";
+import { ApprovalAllow } from "../harness/userRequests.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
@@ -459,7 +460,12 @@ describe("ControlPlaneLogic", () => {
         const approvalId = decodeApprovalId("approval-1");
         const taskId = decodeTaskId("task-1");
 
-        s.send(ControlPlaneMessage.RequestedApproval({ approvalId, decision: "allow" }))
+        s.send(
+          ControlPlaneMessage.RequestedApproval({
+            approvalId,
+            response: ApprovalAllow.make({}),
+          }),
+        )
           .expectExact(ResolveApproval)
           .resolve(
             ResolveApproval,

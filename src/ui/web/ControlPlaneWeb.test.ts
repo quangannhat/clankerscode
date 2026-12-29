@@ -21,6 +21,21 @@ import {
   UsageWindow,
 } from "../../harness/schema.ts";
 import {
+  AlwaysAllowOffer,
+  ApprovalAllow,
+  ApprovalAllowAlways,
+  ApprovalDeny,
+  ClaudeAcceptEditsGrant,
+  PlanApprove,
+  PlanFinishReadOnly,
+  PlanKeepPlanning,
+  QuestionAnswer,
+  QuestionAnswered,
+  QuestionDismissed,
+  QuestionItem,
+  QuestionOption,
+} from "../../harness/userRequests.ts";
+import {
   RoutineId,
   RoutineListResult,
   RoutineRun,
@@ -37,6 +52,9 @@ import {
   ChatSessionId,
   ExternalTaskSource,
   LocalTaskSource,
+  PendingApprovalRequest,
+  PendingPlanRequest,
+  PendingQuestionRequest,
   ProjectConfig,
   TaskId,
   TaskRecord,
@@ -1518,6 +1536,248 @@ describe("ControlPlaneWeb", () => {
         const warning = s.get(HtmlLocator.role("status", { name: "Usage limit warning" }));
         expect(textWithin(warning)).toContain("Claude 5-hour session at 86%");
         expect(textWithin(warning)).toContain("resets");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("renders approval Always allow and deny reason, question card submit/dismiss, and plan card writable vs read-only", async () => {
+    const taskId = decodeTaskId("task-req");
+    const withTask = (
+      approvals: [
+        PendingApprovalRequest | PendingQuestionRequest | PendingPlanRequest,
+        ...Array<PendingApprovalRequest | PendingQuestionRequest | PendingPlanRequest>,
+      ],
+    ) =>
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [
+              TaskRecord.make({
+                id: taskId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "WaitingApproval",
+                  prompt: "Work",
+                  approvals,
+                },
+              }),
+            ],
+          }),
+        );
+        return s;
+      });
+
+    // 1a. Approval with Always allow + Deny reason
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const apprWithAlways = decodeApprovalId("approval-always");
+        const s = yield* withTask([
+          PendingApprovalRequest.make({
+            id: apprWithAlways,
+            taskId,
+            owner: { _tag: "Bot", botId: claudeBot.id },
+            toolName: NonBlankString.make("Edit"),
+            input: { file_path: "a.ts" },
+            alwaysAllow: AlwaysAllowOffer.make({
+              label: NonBlankString.make("Allow auto-accept file edits for this conversation"),
+              grants: [ClaudeAcceptEditsGrant.make({})],
+            }),
+            takesDenyReason: true,
+          }),
+        ]);
+
+        expect(textWithin(s.get(HtmlLocator.role("main")))).toContain(
+          "Always allow will grant: Allow auto-accept file edits for this conversation",
+        );
+        s.click(HtmlLocator.role("button", { name: "Always allow" })).expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: apprWithAlways,
+          response: ApprovalAllowAlways.make({}),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+
+        s.type(HtmlLocator.role("textbox", { name: "Deny reason" }), "Not that file")
+          .click(HtmlLocator.role("button", { name: "Deny" }))
+          .expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: apprWithAlways,
+          response: ApprovalDeny.make({ reason: NonBlankString.make("Not that file") }),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+
+    // 1b. Plain approval without alwaysAllow omits the Always allow button
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const apprPlain = decodeApprovalId("approval-plain");
+        const s = yield* withTask([
+          PendingApprovalRequest.make({
+            id: apprPlain,
+            taskId,
+            owner: { _tag: "Bot", botId: claudeBot.id },
+            toolName: NonBlankString.make("Bash"),
+            input: { command: "ls" },
+          }),
+        ]);
+        s.expect(HtmlLocator.role("button", { name: "Always allow" })).toBeAbsent();
+        s.expect(HtmlLocator.role("textbox", { name: "Deny reason" })).toBeAbsent();
+        s.click(HtmlLocator.role("button", { name: "Allow" })).expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: apprPlain,
+          response: ApprovalAllow.make({}),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+
+    // 2. Question card: single + multi-select + free-text, Needs-you banner & sidebar badge, Submit & Dismiss
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const qId = decodeApprovalId("approval-q");
+        const s = yield* withTask([
+          PendingQuestionRequest.make({
+            id: qId,
+            taskId,
+            owner: { _tag: "Bot", botId: claudeBot.id },
+            questions: [
+              QuestionItem.make({
+                id: NonBlankString.make("q1"),
+                header: NonBlankString.make("Pet"),
+                question: NonBlankString.make("Which pet?"),
+                options: [
+                  QuestionOption.make({
+                    label: NonBlankString.make("Cat"),
+                    description: "Feline",
+                  }),
+                  QuestionOption.make({ label: NonBlankString.make("Dog") }),
+                ],
+                multiSelect: false,
+                allowFreeText: true,
+              }),
+              QuestionItem.make({
+                id: NonBlankString.make("q2"),
+                question: NonBlankString.make("Which traits?"),
+                options: [
+                  QuestionOption.make({ label: NonBlankString.make("Fast") }),
+                  QuestionOption.make({ label: NonBlankString.make("Quiet") }),
+                ],
+                multiSelect: true,
+                allowFreeText: true,
+              }),
+            ],
+          }),
+        ]);
+
+        const needsBarLocator = HtmlLocator.role("region", { name: "Needs you" });
+        expect(textWithin(s.get(needsBarLocator))).toContain("has a question: Which pet?");
+        expect(textWithin(s.get(HtmlLocator.role("complementary", { name: "Project" })))).toContain(
+          "1 question",
+        );
+
+        const submitBtn = HtmlLocator.role("button", { name: "Submit answers" });
+        expect(s.get(submitBtn).attrs?.["disabled"]).toBe("");
+
+        s.click(HtmlLocator.role("button", { name: "Dog" }))
+          .click(HtmlLocator.role("button", { name: "Fast" }))
+          .type(HtmlLocator.role("textbox", { name: "Other answer for Which traits?" }), "Calm")
+          .click(submitBtn)
+          .expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: qId,
+          response: QuestionAnswered.make({
+            answers: [
+              QuestionAnswer.make({
+                questionId: NonBlankString.make("q1"),
+                selectedLabels: [NonBlankString.make("Dog")],
+              }),
+              QuestionAnswer.make({
+                questionId: NonBlankString.make("q2"),
+                selectedLabels: [NonBlankString.make("Fast")],
+                freeText: "Calm",
+              }),
+            ],
+          }),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+
+        // Dismissing from the Needs-you banner sends QuestionDismissed
+        s.click(
+          HtmlLocator.role("button", { name: "Dismiss" }).pipe(Locator.inside(needsBarLocator)),
+        ).expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: qId,
+          response: QuestionDismissed.make({}),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+
+    // 3a. Plan card: writable (canApprove: true)
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const planWritableId = decodeApprovalId("approval-plan-w");
+        const s = yield* withTask([
+          PendingPlanRequest.make({
+            id: planWritableId,
+            taskId,
+            owner: { _tag: "Bot", botId: claudeBot.id },
+            plan: NonBlankString.make("1. Add tests"),
+            canApprove: true,
+          }),
+        ]);
+
+        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Needs you" })))).toContain(
+          "proposed a plan",
+        );
+        s.click(HtmlLocator.role("button", { name: "Approve" })).expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: planWritableId,
+          response: PlanApprove.make({}),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+
+        s.type(HtmlLocator.role("textbox", { name: "Planning feedback" }), "Also add docs")
+          .click(HtmlLocator.role("button", { name: "Keep planning" }))
+          .expectExact(ResolveApproval);
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: planWritableId,
+          response: PlanKeepPlanning.make({ feedback: NonBlankString.make("Also add docs") }),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+
+    // 3b. Plan card: shared read-only role (canApprove: false)
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const planReadOnlyId = decodeApprovalId("approval-plan-ro");
+        const s = yield* withTask([
+          PendingPlanRequest.make({
+            id: planReadOnlyId,
+            taskId,
+            owner: { _tag: "Bot", botId: claudeBot.id },
+            plan: NonBlankString.make("1. Review only"),
+            canApprove: false,
+          }),
+        ]);
+
+        s.expect(HtmlLocator.role("button", { name: "Approve" })).toBeAbsent();
+        s.click(HtmlLocator.role("button", { name: "Finish with plan" })).expectExact(
+          ResolveApproval,
+        );
+        expect(s.pending[0]?.command.args).toEqual({
+          approvalId: planReadOnlyId,
+          response: PlanFinishReadOnly.make({}),
+        });
+        s.resolve(ResolveApproval, ControlPlaneMessage.CommandSucceeded());
       }).pipe(Effect.scoped),
     );
   });

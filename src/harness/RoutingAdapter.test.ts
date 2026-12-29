@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Predicate, Schema, Stream } from "effect";
-import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
+import { HarnessAdapter, type UserRequestHandler } from "./HarnessAdapter.ts";
 import { makeRoutingAdapterLayer } from "./RoutingAdapter.ts";
 import {
   ClaudeForkRequest,
@@ -14,6 +14,7 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "./schema.ts";
+import { ApprovalAllow } from "./userRequests.ts";
 
 describe("RoutingAdapter", () => {
   it("routes all supported targets and forwards onApproval", async () => {
@@ -41,7 +42,7 @@ describe("RoutingAdapter", () => {
       opencode: makeStub("opencode"),
     });
 
-    const onApproval: ApprovalHandler = () => Effect.succeed("allow");
+    const onApproval: UserRequestHandler = () => Effect.succeed(ApprovalAllow.make({}));
 
     const claudeReq: TurnRequest = {
       target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },

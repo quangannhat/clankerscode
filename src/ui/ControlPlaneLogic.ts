@@ -29,7 +29,6 @@ import {
   type SlashCommandOption,
 } from "../harness/controlsSchema.ts";
 import {
-  ApprovalDecision,
   ClaudeModel,
   ClaudeTarget,
   DEFAULT_THINKING_LEVEL,
@@ -44,6 +43,13 @@ import {
   ThinkingLevel,
   ToolCallId,
 } from "../harness/schema.ts";
+import {
+  ApprovalDeny,
+  PlanKeepPlanning,
+  QuestionAnswer,
+  QuestionAnswered,
+  UserResponse,
+} from "../harness/userRequests.ts";
 import {
   ApprovalId,
   BotConfig,
@@ -131,6 +137,48 @@ export type RoutineOutputTab = typeof RoutineOutputTab.Type;
 
 export const TraceLoadStatus = Schema.Literals(["idle", "loading", "loaded"]);
 export type TraceLoadStatus = typeof TraceLoadStatus.Type;
+
+export const QuestionDraftAnswer = Schema.Struct({
+  selectedLabels: Schema.Array(NonBlankString),
+  freeText: Schema.String,
+});
+export type QuestionDraftAnswer = typeof QuestionDraftAnswer.Type;
+
+export const ApprovalRequestDraft = Schema.TaggedStruct("ApprovalDraft", {
+  denyReason: Schema.String,
+});
+export const QuestionRequestDraft = Schema.TaggedStruct("QuestionDraft", {
+  answers: Schema.Record(Schema.String, QuestionDraftAnswer),
+});
+export const PlanRequestDraft = Schema.TaggedStruct("PlanDraft", {
+  feedback: Schema.String,
+});
+export const RequestDraft = Schema.Union([
+  ApprovalRequestDraft,
+  QuestionRequestDraft,
+  PlanRequestDraft,
+]);
+export type RequestDraft = typeof RequestDraft.Type;
+
+export const emptyQuestionDraftAnswer = (): QuestionDraftAnswer => ({
+  selectedLabels: [],
+  freeText: "",
+});
+
+/** True once every question in `questions` has a chosen option or non-blank text answer. */
+export const isQuestionDraftReady = (
+  questions: ReadonlyArray<{ readonly id: NonBlankString }>,
+  draft: RequestDraft | undefined,
+): boolean => {
+  if (Predicate.isUndefined(draft) || draft._tag !== "QuestionDraft") return false;
+  return questions.every((q) => {
+    const entry = draft.answers[q.id];
+    return (
+      Predicate.isNotUndefined(entry) &&
+      (entry.selectedLabels.length > 0 || entry.freeText.trim().length > 0)
+    );
+  });
+};
 
 export const RunTraceState = Schema.Struct({
   entries: Schema.Array(ToolCallTrace),
@@ -1145,7 +1193,24 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   HarnessUsageLoadFailed: { message: Schema.String },
   SubmittedPrompt: {},
   RequestedCancel: { taskId: TaskId },
-  RequestedApproval: { approvalId: ApprovalId, decision: ApprovalDecision },
+  RequestedApproval: { approvalId: ApprovalId, response: UserResponse },
+  ChangedApprovalDenyReason: { approvalId: ApprovalId, reason: Schema.String },
+  SubmittedApprovalDeny: { approvalId: ApprovalId },
+  ToggledQuestionOption: {
+    approvalId: ApprovalId,
+    questionId: NonBlankString,
+    label: NonBlankString,
+    multiSelect: Schema.Boolean,
+  },
+  ChangedQuestionFreeText: {
+    approvalId: ApprovalId,
+    questionId: NonBlankString,
+    text: Schema.String,
+    clearSelection: Schema.Boolean,
+  },
+  SubmittedQuestionAnswers: { approvalId: ApprovalId },
+  ChangedPlanFeedback: { approvalId: ApprovalId, feedback: Schema.String },
+  SubmittedPlanKeepPlanning: { approvalId: ApprovalId },
   LoadedSnapshot: {
     projects: Schema.Array(ProjectConfig),
     roles: Schema.Array(Role),
@@ -1746,13 +1811,13 @@ export class CancelTask extends Command.Service<CancelTask>()("clankerscode/ui/C
 
 export class ResolveApproval extends Command.Service<ResolveApproval>()(
   "clankerscode/ui/ResolveApproval",
-  { args: { approvalId: ApprovalId, decision: ApprovalDecision }, success: ControlPlaneMessage },
+  { args: { approvalId: ApprovalId, response: UserResponse }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
     Effect.gen(function* () {
       const client = yield* OrchestratorClient;
-      return ({ approvalId, decision }) =>
-        mapUnitCommand(client.resolveApproval(approvalId, decision));
+      return ({ approvalId, response }) =>
+        mapUnitCommand(client.resolveApproval(approvalId, response));
     }),
   );
 }
@@ -1962,6 +2027,8 @@ export const ControlPlaneModel = Schema.Struct({
   expandedToolCalls: Schema.Array(Schema.String),
   /** Helpers a harness ran natively inside a run; live only. */
   subagents: Schema.Record(TaskId, Schema.Array(Subagent)),
+  /** In-progress form state for pending approval/question/plan cards, keyed by request id. */
+  requestDrafts: Schema.Record(ApprovalId, RequestDraft),
   prompt: Schema.String,
   harnessCatalog: HarnessCatalog,
   slashCommandsByKey: Schema.Record(Schema.String, SlashCommandsCacheEntry),
@@ -2174,6 +2241,26 @@ const interruptRunningEntries = (state: RunTraceState): RunTraceState => {
   };
 };
 
+const pruneRequestDrafts = (
+  drafts: Readonly<Record<ApprovalId, RequestDraft>>,
+  tasks: ReadonlyArray<TaskRecord>,
+): Record<ApprovalId, RequestDraft> => {
+  const keys = Object.keys(drafts);
+  if (keys.length === 0) return { ...drafts };
+  const activeIds = new Set<string>(
+    tasks.flatMap((t) =>
+      t.state._tag === "WaitingApproval" ? t.state.approvals.map((a) => a.id) : [],
+    ),
+  );
+  const next: Record<ApprovalId, RequestDraft> = {};
+  for (const [id, draft] of Object.entries(drafts)) {
+    if (activeIds.has(id)) {
+      next[ApprovalId.make(id)] = draft;
+    }
+  }
+  return next;
+};
+
 const keepByTaskIds = <V>(
   record: Readonly<Record<TaskId, V>>,
   kept: ReadonlyArray<TaskRecord>,
@@ -2374,6 +2461,7 @@ export const ControlPlaneLogic = Component.define({
       toolTraces: {},
       expandedToolCalls: [],
       subagents: {},
+      requestDrafts: {},
       prompt: "",
       harnessCatalog: fallbackCatalog(),
       slashCommandsByKey: {},
@@ -3848,8 +3936,118 @@ export const ControlPlaneLogic = Component.define({
       )($.model.selection);
     },
     RequestedCancel: ($, { taskId }) => $.run(CancelTask.make({ taskId })),
-    RequestedApproval: ($, { approvalId, decision }) =>
-      $.run(ResolveApproval.make({ approvalId, decision })),
+    RequestedApproval: ($, { approvalId, response }) =>
+      $.run(ResolveApproval.make({ approvalId, response })),
+    ChangedApprovalDenyReason: ($, { approvalId, reason }) =>
+      $.evolve({
+        requestDrafts: {
+          ...$.model.requestDrafts,
+          [approvalId]: ApprovalRequestDraft.make({ denyReason: reason }),
+        },
+      }),
+    SubmittedApprovalDeny: ($, { approvalId }) => {
+      const draft = $.model.requestDrafts[approvalId];
+      const reason =
+        Predicate.isNotUndefined(draft) && draft._tag === "ApprovalDraft"
+          ? Option.getOrUndefined(decodeNonBlankOption(draft.denyReason))
+          : undefined;
+      const response = Predicate.isNotUndefined(reason)
+        ? ApprovalDeny.make({ reason })
+        : ApprovalDeny.make({});
+      return $.run(ResolveApproval.make({ approvalId, response }));
+    },
+    ToggledQuestionOption: ($, { approvalId, questionId, label, multiSelect }) => {
+      const existing = $.model.requestDrafts[approvalId];
+      const answers =
+        Predicate.isNotUndefined(existing) && existing._tag === "QuestionDraft"
+          ? existing.answers
+          : {};
+      const entry = answers[questionId] ?? emptyQuestionDraftAnswer();
+      const nextEntry: QuestionDraftAnswer = multiSelect
+        ? {
+            selectedLabels: entry.selectedLabels.includes(label)
+              ? entry.selectedLabels.filter((l) => l !== label)
+              : [...entry.selectedLabels, label],
+            freeText: entry.freeText,
+          }
+        : {
+            selectedLabels: [label],
+            freeText: "",
+          };
+      return $.evolve({
+        requestDrafts: {
+          ...$.model.requestDrafts,
+          [approvalId]: QuestionRequestDraft.make({
+            answers: { ...answers, [questionId]: nextEntry },
+          }),
+        },
+      });
+    },
+    ChangedQuestionFreeText: ($, { approvalId, questionId, text, clearSelection }) => {
+      const existing = $.model.requestDrafts[approvalId];
+      const answers =
+        Predicate.isNotUndefined(existing) && existing._tag === "QuestionDraft"
+          ? existing.answers
+          : {};
+      const entry = answers[questionId] ?? emptyQuestionDraftAnswer();
+      const nextEntry: QuestionDraftAnswer = {
+        selectedLabels: clearSelection && text.trim().length > 0 ? [] : entry.selectedLabels,
+        freeText: text,
+      };
+      return $.evolve({
+        requestDrafts: {
+          ...$.model.requestDrafts,
+          [approvalId]: QuestionRequestDraft.make({
+            answers: { ...answers, [questionId]: nextEntry },
+          }),
+        },
+      });
+    },
+    SubmittedQuestionAnswers: ($, { approvalId }) => {
+      const request = $.model.tasks
+        .flatMap((t) => (t.state._tag === "WaitingApproval" ? t.state.approvals : []))
+        .find((r) => r.id === approvalId);
+      if (Predicate.isUndefined(request) || request._tag !== "Question") return $.model;
+      const draft = $.model.requestDrafts[approvalId];
+      if (!isQuestionDraftReady(request.questions, draft) || draft?._tag !== "QuestionDraft") {
+        return $.model;
+      }
+      const answers = request.questions.map((q) => {
+        const entry = draft.answers[q.id] ?? emptyQuestionDraftAnswer();
+        const trimmed = entry.freeText.trim();
+        return trimmed.length > 0
+          ? QuestionAnswer.make({
+              questionId: q.id,
+              selectedLabels: [...entry.selectedLabels],
+              freeText: trimmed,
+            })
+          : QuestionAnswer.make({
+              questionId: q.id,
+              selectedLabels: [...entry.selectedLabels],
+            });
+      });
+      return $.run(
+        ResolveApproval.make({ approvalId, response: QuestionAnswered.make({ answers }) }),
+      );
+    },
+    ChangedPlanFeedback: ($, { approvalId, feedback }) =>
+      $.evolve({
+        requestDrafts: {
+          ...$.model.requestDrafts,
+          [approvalId]: PlanRequestDraft.make({ feedback }),
+        },
+      }),
+    SubmittedPlanKeepPlanning: ($, { approvalId }) => {
+      const draft = $.model.requestDrafts[approvalId];
+      const feedback =
+        Predicate.isNotUndefined(draft) && draft._tag === "PlanDraft"
+          ? Option.getOrUndefined(decodeNonBlankOption(draft.feedback))
+          : undefined;
+      const response = Predicate.isNotUndefined(feedback)
+        ? PlanKeepPlanning.make({ feedback })
+        : PlanKeepPlanning.make({});
+      return $.run(ResolveApproval.make({ approvalId, response }));
+    },
     LoadedSnapshot: ($, { projects, roles, bots, chatSessions, workTasks, tasks }) => {
       // Keep the current project if it still exists, else follow the selected bot/session, else the first.
       const { selectedBot, selectedSession } = Match.value($.model.selection).pipe(
@@ -3889,6 +4087,7 @@ export const ControlPlaneLogic = Component.define({
         chatSessions: [...chatSessions],
         workTasks: [...workTasks],
         tasks: [...tasks],
+        requestDrafts: pruneRequestDrafts($.model.requestDrafts, tasks),
         selectedProjectId: projectId,
         selection,
       });
@@ -3897,13 +4096,15 @@ export const ControlPlaneLogic = Component.define({
       Match.type<OrchestratorEvent>().pipe(
         Match.tagsExhaustive({
           TaskUpdated: ({ task }) => {
+            const nextTasks = upsertById($.model.tasks, task);
             const currentTrace = $.model.toolTraces[task.id];
             const isTerminal =
               task.state._tag === "Done" ||
               task.state._tag === "Failed" ||
               task.state._tag === "Cancelled";
             return $.evolve({
-              tasks: upsertById($.model.tasks, task),
+              tasks: nextTasks,
+              requestDrafts: pruneRequestDrafts($.model.requestDrafts, nextTasks),
               toolTraces:
                 isTerminal && Predicate.isNotUndefined(currentTrace)
                   ? {
@@ -3980,7 +4181,12 @@ export const ControlPlaneLogic = Component.define({
               },
             }),
           ApprovalRequested: () => $.model,
-          ApprovalResolved: () => $.model,
+          ApprovalResolved: ({ approvalId }) => {
+            if (Predicate.isUndefined($.model.requestDrafts[approvalId])) return $.model;
+            const nextDrafts = { ...$.model.requestDrafts };
+            delete nextDrafts[approvalId];
+            return $.evolve({ requestDrafts: nextDrafts });
+          },
         }),
       )(event),
     SelectedRoutinesView: ($) =>

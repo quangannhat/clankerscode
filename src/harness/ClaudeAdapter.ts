@@ -6,12 +6,24 @@ import {
   type ForkSessionResult,
   type Options as ClaudeOptions,
   type PermissionResult,
+  type PermissionUpdate,
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { Deferred, Effect, Layer, Match, Option, Predicate, Ref, Schema, Stream } from "effect";
+import {
+  Array as Arr,
+  Deferred,
+  Effect,
+  Layer,
+  Match,
+  Option,
+  Predicate,
+  Ref,
+  Schema,
+  Stream,
+} from "effect";
 import { decodeClaudeRateLimitEvent } from "./claudeInfo.ts";
 import { clampThinkingLevel, detectUsageLimitFailure } from "./controlsSchema.ts";
-import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
+import { HarnessAdapter, type UserRequestHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
@@ -44,6 +56,20 @@ import {
   type TurnRequest,
   type UsageWindow,
 } from "./schema.ts";
+import {
+  AlwaysAllowOffer,
+  ApprovalPrompt,
+  ClaudeAcceptEditsGrant,
+  ClaudeAddDirectoriesGrant,
+  ClaudeAllowRulesGrant,
+  ClaudePermissionRule,
+  PlanPrompt,
+  QuestionItem,
+  QuestionOption,
+  QuestionPrompt,
+  type QuestionAnswer,
+  type SessionGrant,
+} from "./userRequests.ts";
 
 /** Minimal subset of the Claude SDK `Query` handle needed by the adapter. */
 export interface ClaudeQueryHandle extends AsyncIterable<SDKMessage> {
@@ -102,54 +128,347 @@ const trustedClaudeToolNames = (servers: ReadonlyArray<McpServerSpec>): Readonly
     ),
   );
 
+const ClaudeAskOptionSchema = Schema.Struct({
+  label: Schema.String,
+  description: Schema.optionalKey(Schema.String),
+});
+
+const ClaudeAskQuestionEntrySchema = Schema.Struct({
+  question: Schema.String,
+  header: Schema.optionalKey(Schema.String),
+  options: Schema.optionalKey(Schema.Array(ClaudeAskOptionSchema)),
+  multiSelect: Schema.optionalKey(Schema.Boolean),
+});
+
+const ClaudeAskInputSchema = Schema.Struct({
+  questions: Schema.Array(ClaudeAskQuestionEntrySchema),
+});
+const decodeClaudeAskInput = Schema.decodeUnknownOption(ClaudeAskInputSchema);
+const decodeNonBlankOption = Schema.decodeUnknownOption(NonBlankString);
+
+const formatClaudeRule = (rule: ClaudePermissionRule): string =>
+  Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
+    ? `${rule.toolName}(${rule.ruleContent})`
+    : rule.toolName;
+
+interface ExtractedClaudeAlwaysAllow {
+  readonly offer: AlwaysAllowOffer;
+  readonly updatedPermissions: Array<PermissionUpdate>;
+}
+
+/**
+ * Extracts session-scoped allow grants from Claude's `suggestions` and rewrites
+ * every `destination` to `"session"` so Claude never modifies user settings files.
+ */
+const extractClaudeAlwaysAllow = (
+  suggestions: ReadonlyArray<PermissionUpdate> | undefined,
+): Option.Option<ExtractedClaudeAlwaysAllow> => {
+  if (Predicate.isUndefined(suggestions) || suggestions.length === 0) return Option.none();
+
+  const grants: Array<SessionGrant> = [];
+  const updatedPermissions: Array<PermissionUpdate> = [];
+  const parts: Array<string> = [];
+
+  for (const suggestion of suggestions) {
+    if (suggestion.type === "addRules" && suggestion.behavior === "allow") {
+      const rules: Array<ClaudePermissionRule> = [];
+      for (const r of suggestion.rules) {
+        const nameOpt = decodeNonBlankOption(r.toolName);
+        if (Option.isNone(nameOpt)) continue;
+        rules.push(
+          Predicate.isString(r.ruleContent) && r.ruleContent.length > 0
+            ? ClaudePermissionRule.make({ toolName: nameOpt.value, ruleContent: r.ruleContent })
+            : ClaudePermissionRule.make({ toolName: nameOpt.value }),
+        );
+      }
+      if (Arr.isReadonlyArrayNonEmpty(rules)) {
+        grants.push(ClaudeAllowRulesGrant.make({ rules }));
+        updatedPermissions.push({ ...suggestion, destination: "session" });
+        parts.push(rules.map(formatClaudeRule).join(", "));
+      }
+    } else if (suggestion.type === "addDirectories") {
+      const dirs: Array<NonBlankString> = [];
+      for (const dir of suggestion.directories) {
+        const dirOpt = decodeNonBlankOption(dir);
+        if (Option.isSome(dirOpt)) dirs.push(dirOpt.value);
+      }
+      if (Arr.isReadonlyArrayNonEmpty(dirs)) {
+        grants.push(ClaudeAddDirectoriesGrant.make({ directories: dirs }));
+        updatedPermissions.push({ ...suggestion, destination: "session" });
+        parts.push(`access to ${dirs.join(", ")}`);
+      }
+    } else if (suggestion.type === "setMode" && suggestion.mode === "acceptEdits") {
+      grants.push(ClaudeAcceptEditsGrant.make({}));
+      updatedPermissions.push({ ...suggestion, destination: "session" });
+      parts.push("auto-accept file edits");
+    }
+  }
+
+  if (!Arr.isReadonlyArrayNonEmpty(grants)) return Option.none();
+  const labelText = `Allow ${parts.join("; ")} for this conversation`;
+  const label = Option.getOrElse(decodeNonBlankOption(labelText), () =>
+    NonBlankString.make("Allow for this conversation"),
+  );
+  return Option.some({
+    offer: AlwaysAllowOffer.make({ label, grants }),
+    updatedPermissions,
+  });
+};
+
+const parseClaudeQuestions = (
+  input: Record<string, unknown>,
+): Option.Option<{
+  readonly items: readonly [QuestionItem, ...Array<QuestionItem>];
+  readonly rawQuestions: ReadonlyArray<string>;
+  readonly labelMaps: ReadonlyArray<ReadonlyMap<string, string>>;
+}> => {
+  const decoded = decodeClaudeAskInput(input);
+  if (Option.isNone(decoded)) return Option.none();
+
+  const items: Array<QuestionItem> = [];
+  const rawQuestions: Array<string> = [];
+  const labelMaps: Array<ReadonlyMap<string, string>> = [];
+  for (let i = 0; i < decoded.value.questions.length; i += 1) {
+    const entry = decoded.value.questions[i]!;
+    const questionOpt = decodeNonBlankOption(entry.question);
+    if (Option.isNone(questionOpt)) continue;
+    const id = NonBlankString.make(`q${i + 1}`);
+    const header = Predicate.isNotUndefined(entry.header)
+      ? Option.getOrUndefined(decodeNonBlankOption(entry.header))
+      : undefined;
+    const rawOpts = (entry.options ?? []).flatMap((opt) => {
+      const labelOpt = decodeNonBlankOption(opt.label);
+      return Option.isSome(labelOpt) ? [{ opt, baseLabel: labelOpt.value }] : [];
+    });
+    const counts = new Map<string, number>();
+    for (const { baseLabel } of rawOpts) {
+      counts.set(baseLabel, (counts.get(baseLabel) ?? 0) + 1);
+    }
+    const used = new Set<string>();
+    for (const { baseLabel } of rawOpts) {
+      if (counts.get(baseLabel) === 1) used.add(baseLabel);
+    }
+    const options: Array<QuestionOption> = [];
+    const labelMap = new Map<string, string>();
+    for (let j = 0; j < rawOpts.length; j += 1) {
+      const { opt, baseLabel } = rawOpts[j]!;
+      let display: NonBlankString = baseLabel;
+      if ((counts.get(baseLabel) ?? 0) > 1) {
+        let suffix = j + 1;
+        let candidate = `${baseLabel} (${suffix})`;
+        while (used.has(candidate)) {
+          suffix += 1;
+          candidate = `${baseLabel} (${suffix})`;
+        }
+        display = Option.getOrElse(decodeNonBlankOption(candidate), () => baseLabel);
+      }
+      used.add(display);
+      labelMap.set(display, opt.label);
+      options.push(
+        Predicate.isString(opt.description) && opt.description.trim().length > 0
+          ? QuestionOption.make({ label: display, description: opt.description.trim() })
+          : QuestionOption.make({ label: display }),
+      );
+    }
+    items.push(
+      Predicate.isNotUndefined(header)
+        ? QuestionItem.make({
+            id,
+            header,
+            question: questionOpt.value,
+            options,
+            multiSelect: entry.multiSelect === true,
+            allowFreeText: true,
+          })
+        : QuestionItem.make({
+            id,
+            question: questionOpt.value,
+            options,
+            multiSelect: entry.multiSelect === true,
+            allowFreeText: true,
+          }),
+    );
+    rawQuestions.push(entry.question);
+    labelMaps.push(labelMap);
+  }
+  if (!Arr.isReadonlyArrayNonEmpty(items)) return Option.none();
+  return Option.some({ items, rawQuestions, labelMaps });
+};
+
+const formatClaudeQuestionAnswers = (
+  items: ReadonlyArray<QuestionItem>,
+  rawQuestions: ReadonlyArray<string>,
+  labelMaps: ReadonlyArray<ReadonlyMap<string, string>>,
+  answers: ReadonlyArray<QuestionAnswer>,
+): Record<string, string> => {
+  const result: Record<string, string> = {};
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const rawKey = rawQuestions[i] ?? item.question;
+    const labelMap = labelMaps[i];
+    const answer = answers.find((a) => a.questionId === item.id);
+    if (Predicate.isUndefined(answer)) continue;
+    const parts: Array<string> = answer.selectedLabels.map(
+      (label) => labelMap?.get(label) ?? label,
+    );
+    const freeText = answer.freeText?.trim() ?? "";
+    if (freeText.length > 0) parts.push(freeText);
+    if (parts.length > 0) {
+      result[rawKey] = parts.join(", ");
+    }
+  }
+  return result;
+};
+
+const extractPlanMarkdown = (input: Record<string, unknown>): NonBlankString => {
+  const raw = Predicate.isString(input.plan) ? input.plan : "";
+  return Option.getOrElse(decodeNonBlankOption(raw), () =>
+    NonBlankString.make("Proposed plan (no details provided)."),
+  );
+};
+
 const makeCanUseTool =
   (
-    mode: PermissionMode,
+    modeRef: Ref.Ref<PermissionMode>,
+    allowPlanApproval: boolean,
     trustedTools: ReadonlySet<string>,
-    onApproval: ApprovalHandler,
+    onRequest: UserRequestHandler,
     turnClosed: Deferred.Deferred<void>,
     runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
   ): CanUseTool =>
-  (toolName, input, { signal }): Promise<PermissionResult> => {
-    if (trustedTools.has(toolName)) {
-      return Promise.resolve({ behavior: "allow" });
-    }
-    if (mode === "plan") {
-      return Promise.resolve({ behavior: "deny", message: "Denied in plan mode" });
-    }
-    if (mode === "auto") {
-      return Promise.resolve({ behavior: "allow" });
-    }
-    if (signal.aborted) {
-      return Promise.resolve({ behavior: "deny", message: "Approval aborted" });
+  (toolName, input, { signal, suggestions, toolUseID }): Promise<PermissionResult> => {
+    const withToolUseId = <T extends PermissionResult>(result: T): T =>
+      Predicate.isString(toolUseID) ? { ...result, toolUseID } : result;
+
+    const raceWithAbort = (effect: Effect.Effect<PermissionResult>): Promise<PermissionResult> =>
+      runPromise(
+        Effect.gen(function* () {
+          if (yield* Deferred.isDone(turnClosed)) {
+            return withToolUseId({ behavior: "deny", message: "Turn cancelled" });
+          }
+          if (signal.aborted) {
+            return withToolUseId({ behavior: "deny", message: "Approval aborted" });
+          }
+          const abortEffect: Effect.Effect<PermissionResult> = Effect.raceFirst(
+            Deferred.await(turnClosed).pipe(
+              Effect.as<PermissionResult>(
+                withToolUseId({ behavior: "deny", message: "Turn cancelled" }),
+              ),
+            ),
+            waitForSignalAbort(signal).pipe(
+              Effect.as<PermissionResult>(
+                withToolUseId({ behavior: "deny", message: "Approval aborted" }),
+              ),
+            ),
+          );
+          return yield* Effect.raceFirst(effect, abortEffect);
+        }),
+      );
+
+    // Questions always reach the user in every permission mode (plan, default, auto).
+    if (toolName === "AskUserQuestion") {
+      const parsed = parseClaudeQuestions(input);
+      if (Option.isNone(parsed)) {
+        return Promise.resolve(
+          withToolUseId({ behavior: "deny", message: "Invalid AskUserQuestion input." }),
+        );
+      }
+      return raceWithAbort(
+        onRequest(QuestionPrompt.make({ questions: parsed.value.items })).pipe(
+          Effect.map((response): PermissionResult => {
+            if (response._tag === "Answered") {
+              const answers = formatClaudeQuestionAnswers(
+                parsed.value.items,
+                parsed.value.rawQuestions,
+                parsed.value.labelMaps,
+                response.answers,
+              );
+              return withToolUseId({
+                behavior: "allow",
+                updatedInput: { ...input, answers },
+              });
+            }
+            return withToolUseId({
+              behavior: "deny",
+              message: "The user declined to answer.",
+            });
+          }),
+        ),
+      );
     }
 
-    return runPromise(
+    if (trustedTools.has(toolName)) {
+      return Promise.resolve(withToolUseId({ behavior: "allow" }));
+    }
+
+    return raceWithAbort(
       Effect.gen(function* () {
-        if (yield* Deferred.isDone(turnClosed)) {
-          const denied: PermissionResult = { behavior: "deny", message: "Turn cancelled" };
-          return denied;
+        const currentMode = yield* Ref.get(modeRef);
+
+        if (toolName === "ExitPlanMode" && currentMode === "plan") {
+          const plan = extractPlanMarkdown(input);
+          const response = yield* onRequest(
+            PlanPrompt.make({ plan, canApprove: allowPlanApproval }),
+          );
+          if (response._tag === "ApprovePlan" && allowPlanApproval) {
+            yield* Ref.set(modeRef, "default");
+            return withToolUseId({
+              behavior: "allow",
+              updatedInput: input,
+              updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }],
+            });
+          }
+          if (response._tag === "KeepPlanning") {
+            return withToolUseId({
+              behavior: "deny",
+              message: Predicate.isNotUndefined(response.feedback)
+                ? `Keep planning. User feedback: ${response.feedback}`
+                : "Keep planning and revise the plan.",
+            });
+          }
+          return withToolUseId({
+            behavior: "deny",
+            message:
+              "This role is read-only and stays in plan mode. Present your plan in your final reply and finish.",
+          });
         }
+
+        if (currentMode === "plan") {
+          return withToolUseId({ behavior: "deny", message: "Denied in plan mode" });
+        }
+        if (currentMode === "auto") {
+          return withToolUseId({ behavior: "allow" });
+        }
+
         const name = yield* decodeNonBlank(toolName.trim() || "tool").pipe(Effect.orDie);
-        const approvalEffect: Effect.Effect<PermissionResult> = onApproval({
-          toolName: name,
-          input,
-        }).pipe(
-          Effect.map((decision): PermissionResult =>
-            decision === "allow"
-              ? { behavior: "allow" }
-              : { behavior: "deny", message: "Denied by approval handler" },
-          ),
-        );
-        const abortEffect: Effect.Effect<PermissionResult> = Effect.raceFirst(
-          Deferred.await(turnClosed).pipe(
-            Effect.as<PermissionResult>({ behavior: "deny", message: "Turn cancelled" }),
-          ),
-          waitForSignalAbort(signal).pipe(
-            Effect.as<PermissionResult>({ behavior: "deny", message: "Approval aborted" }),
-          ),
-        );
-        return yield* Effect.raceFirst(approvalEffect, abortEffect);
+        const alwaysAllow = extractClaudeAlwaysAllow(suggestions);
+        const prompt = Option.isSome(alwaysAllow)
+          ? ApprovalPrompt.make({
+              toolName: name,
+              input,
+              alwaysAllow: alwaysAllow.value.offer,
+              takesDenyReason: true,
+            })
+          : ApprovalPrompt.make({ toolName: name, input, takesDenyReason: true });
+        const response = yield* onRequest(prompt);
+        if (response._tag === "AllowAlways") {
+          return Option.isSome(alwaysAllow)
+            ? withToolUseId({
+                behavior: "allow",
+                updatedPermissions: alwaysAllow.value.updatedPermissions,
+              })
+            : withToolUseId({ behavior: "allow" });
+        }
+        if (response._tag === "Allow") {
+          return withToolUseId({ behavior: "allow" });
+        }
+        if (response._tag === "Deny") {
+          return withToolUseId({
+            behavior: "deny",
+            message: response.reason ?? "Denied by approval handler",
+          });
+        }
+        return withToolUseId({ behavior: "deny", message: "Denied by approval handler" });
       }),
     );
   };
@@ -164,12 +483,58 @@ const applySetup = (options: ClaudeOptions, setup: SessionSetup, mode: Permissio
   options.strictMcpConfig = true;
 };
 
+/** Re-applies conversation-scoped Claude grants on subsequent turns. Plan mode stays read-only. */
+const applyClaudeGrants = (
+  options: ClaudeOptions,
+  mode: PermissionMode,
+  grants: ReadonlyArray<SessionGrant>,
+): void => {
+  if (mode !== "default" || grants.length === 0) return;
+
+  const allowedRules: Array<string> = [...(options.allowedTools ?? [])];
+  const extraDirs: Array<string> = [...(options.additionalDirectories ?? [])];
+  let acceptEdits = false;
+
+  for (const grant of grants) {
+    Match.type<SessionGrant>().pipe(
+      Match.tagsExhaustive({
+        ClaudeAllowRules: (g) => {
+          for (const rule of g.rules) {
+            const formatted = formatClaudeRule(rule);
+            if (!allowedRules.includes(formatted)) allowedRules.push(formatted);
+          }
+        },
+        ClaudeAddDirectories: (g) => {
+          for (const dir of g.directories) {
+            if (!extraDirs.includes(dir)) extraDirs.push(dir);
+          }
+        },
+        ClaudeAcceptEdits: () => {
+          acceptEdits = true;
+        },
+        AcpAllowCall: () => {},
+      }),
+    )(grant);
+  }
+
+  if (allowedRules.length > 0) {
+    options.allowedTools = allowedRules;
+  }
+  if (extraDirs.length > 0) {
+    options.additionalDirectories = extraDirs;
+  }
+  if (acceptEdits) {
+    options.permissionMode = "acceptEdits";
+  }
+};
+
 const buildClaudeOptions = (
   request: TurnRequest & { target: { _tag: "Claude" } },
   effort: ClaudeThinkingLevel | undefined,
+  modeRef: Ref.Ref<PermissionMode>,
   turnClosed: Deferred.Deferred<void>,
   runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
-  onApproval?: ApprovalHandler,
+  onRequest?: UserRequestHandler,
 ): ClaudeOptions => {
   const options: ClaudeOptions = {
     cwd: request.cwd,
@@ -207,11 +572,13 @@ const buildClaudeOptions = (
     );
     options.allowedTools = Array.from(trustedTools);
   }
-  if (Predicate.isNotUndefined(onApproval)) {
+  applyClaudeGrants(options, request.mode, request.grants ?? []);
+  if (Predicate.isNotUndefined(onRequest)) {
     options.canUseTool = makeCanUseTool(
-      request.mode,
+      modeRef,
+      request.allowPlanApproval === true,
       trustedTools,
-      onApproval,
+      onRequest,
       turnClosed,
       runPromise,
     );
@@ -542,7 +909,7 @@ export const makeClaudeAdapter = (
     }
     return forkedSessionId;
   }),
-  runTurn: (request, onApproval) => {
+  runTurn: (request, onRequest) => {
     if (request.target._tag !== "Claude") {
       return Stream.fail(
         new HarnessError({
@@ -567,6 +934,7 @@ export const makeClaudeAdapter = (
           completed: yield* Ref.make(Option.none<TurnCompleted>()),
           rejectedLimit: yield* Ref.make(Option.none<UsageWindow>()),
         };
+        const modeRef = yield* Ref.make<PermissionMode>(request.mode);
         const turnClosed = yield* Deferred.make<void>();
         const requestedThinking: ClaudeThinkingLevel =
           claudeTarget.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
@@ -579,9 +947,10 @@ export const makeClaudeAdapter = (
         const options = buildClaudeOptions(
           { ...request, target: claudeTarget },
           effort,
+          modeRef,
           turnClosed,
           runPromise,
-          onApproval,
+          onRequest,
         );
 
         const handle = yield* Effect.acquireRelease(

@@ -2,7 +2,6 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
-  ApprovalDecision,
   ContextUsage,
   HarnessTarget,
   NonBlankString,
@@ -14,6 +13,13 @@ import {
   UsageHarnessId,
   UsageWindow,
 } from "../harness/schema.ts";
+import {
+  AlwaysAllowOffer,
+  DefaultFalse,
+  QuestionItem,
+  SessionGrant,
+  UserResponse,
+} from "../harness/userRequests.ts";
 
 export const ProjectId = Schema.NonEmptyString.pipe(Schema.brand("ProjectId"));
 export type ProjectId = typeof ProjectId.Type;
@@ -308,6 +314,13 @@ export const ChatSession = Schema.Struct({
   contextUsage: Schema.optionalKey(ContextUsage),
   /** Present when this one-off chat was forked from another conversation. */
   forkedFrom: Schema.optionalKey(ForkOrigin),
+  /** Conversation-scoped always-allow grants; cleared when the conversation resets or switches harness. */
+  grants: Schema.Array(SessionGrant).pipe(
+    Schema.withConstructorDefault(Effect.succeed([])),
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  /** True once the user approved a plan to leave plan mode for this conversation. */
+  planApproved: DefaultFalse,
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
@@ -362,14 +375,43 @@ export const ApprovalOwner = Schema.Union([
 ]);
 export type ApprovalOwner = typeof ApprovalOwner.Type;
 
-export const PendingApproval = Schema.Struct({
+export const PendingApprovalRequest = Schema.Struct({
+  /** Legacy persisted approval rows had no `_tag` and decode as `"Approval"`. */
+  _tag: Schema.tag("Approval").pipe(Schema.withDecodingDefaultKey(Effect.succeed("Approval"))),
   id: ApprovalId,
   taskId: TaskId,
   owner: ApprovalOwner,
   toolName: NonBlankString,
   input: Schema.Unknown,
+  alwaysAllow: Schema.optionalKey(AlwaysAllowOffer),
+  takesDenyReason: DefaultFalse,
 });
-export type PendingApproval = typeof PendingApproval.Type;
+export type PendingApprovalRequest = typeof PendingApprovalRequest.Type;
+
+export const PendingQuestionRequest = Schema.TaggedStruct("Question", {
+  id: ApprovalId,
+  taskId: TaskId,
+  owner: ApprovalOwner,
+  questions: Schema.NonEmptyArray(QuestionItem),
+});
+export type PendingQuestionRequest = typeof PendingQuestionRequest.Type;
+
+export const PendingPlanRequest = Schema.TaggedStruct("Plan", {
+  id: ApprovalId,
+  taskId: TaskId,
+  owner: ApprovalOwner,
+  plan: NonBlankString,
+  canApprove: Schema.Boolean,
+});
+export type PendingPlanRequest = typeof PendingPlanRequest.Type;
+
+/** Discriminated union of every pending user interaction on a running task. */
+export const PendingRequest = Schema.Union([
+  PendingQuestionRequest,
+  PendingPlanRequest,
+  PendingApprovalRequest,
+]);
+export type PendingRequest = typeof PendingRequest.Type;
 
 export const TaskBotOwner = Schema.TaggedStruct("Bot", {
   botId: BotId,
@@ -389,7 +431,7 @@ export const TaskRunning = Schema.TaggedStruct("Running", {
 
 export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
   prompt: NonBlankString,
-  approvals: Schema.NonEmptyArray(PendingApproval),
+  approvals: Schema.NonEmptyArray(PendingRequest),
   sessionId: Schema.optionalKey(SessionId),
 });
 
@@ -539,12 +581,12 @@ export const TaskSubagentUpdated = Schema.TaggedStruct("TaskSubagentUpdated", {
 });
 
 export const ApprovalRequested = Schema.TaggedStruct("ApprovalRequested", {
-  approval: PendingApproval,
+  approval: PendingRequest,
 });
 
 export const ApprovalResolved = Schema.TaggedStruct("ApprovalResolved", {
   approvalId: ApprovalId,
-  decision: ApprovalDecision,
+  response: UserResponse,
 });
 
 export const WorkTaskUpdated = Schema.TaggedStruct("WorkTaskUpdated", {
@@ -636,6 +678,14 @@ export class ApprovalNotFound extends Schema.TaggedError<ApprovalNotFound>()("Ap
   approvalId: ApprovalId,
 }) {}
 
+export class InvalidApprovalResponse extends Schema.TaggedError<InvalidApprovalResponse>()(
+  "InvalidApprovalResponse",
+  {
+    approvalId: ApprovalId,
+    message: Schema.String,
+  },
+) {}
+
 export class ChatSessionNotFound extends Schema.TaggedError<ChatSessionNotFound>()(
   "ChatSessionNotFound",
   { chatSessionId: ChatSessionId },
@@ -696,6 +746,7 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       WorkTaskNotFound,
       WorkTaskBusy,
       ApprovalNotFound,
+      InvalidApprovalResponse,
       ChatSessionNotFound,
       ChatSessionBusy,
       ChatSessionArchived,
