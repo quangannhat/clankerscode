@@ -3,7 +3,8 @@ import { Effect, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { describe, expect, it } from "vitest";
 import type { UserRequestHandler } from "./HarnessAdapter.ts";
-import { makeAcpAdapter, spawnAcpCommand, type AcpSpawnFn } from "./AcpAdapter.ts";
+import { makeAcpAdapter } from "./AcpAdapter.ts";
+import { spawnAcpCommand, type AcpSpawnFn } from "./acpConnection.ts";
 import { NonBlankString, type TurnRequest } from "./schema.ts";
 import {
   AcpAllowCallGrant,
@@ -263,7 +264,8 @@ describe("AcpAdapter", () => {
       () => ApprovalAllow.make({}),
     );
     expect(prompts).toHaveLength(2);
-    for (const prompt of prompts) expect(prompt).not.toHaveProperty("alwaysAllow");
+    for (const prompt of prompts)
+      expect(prompt).toMatchObject({ _tag: "Approval", alwaysAllow: undefined });
   });
 
   it("answers OpenCode's question form, and dismissing it keeps the turn going", async () => {

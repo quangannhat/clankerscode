@@ -17,25 +17,32 @@ import {
   Match,
   Option,
   Predicate,
-  Ref,
   Schema,
   Stream,
 } from "effect";
 import { decodeClaudeRateLimitEvent } from "./claudeInfo.ts";
 import { clampThinkingLevel, detectUsageLimitFailure } from "./controlsSchema.ts";
+import {
+  decodeOrFail,
+  failTurnOf,
+  messageOf,
+  startupFailed,
+  withForkTimeout,
+  wrongTarget,
+} from "./failures.ts";
 import { HarnessAdapter, type UserRequestHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
   ContextCompacted,
   DEFAULT_THINKING_LEVEL,
-  HarnessError,
-  InvalidConfig,
+  type HarnessError,
   NonBlankString,
+  NonNegativeFinite,
+  PositiveFinite,
   RateLimitUpdated,
   SessionId,
   SessionReady,
-  StartupFailed,
   Subagent,
   SubagentUpdated,
   TextDelta,
@@ -44,9 +51,9 @@ import {
   ToolStarted,
   ToolSucceeded,
   TurnCompleted,
-  TurnFailed,
   type ForkRequest,
   type ClaudeModel,
+  type ClaudeTarget,
   type ClaudeThinkingLevel,
   type HarnessEvent,
   type McpServerSpec,
@@ -89,28 +96,21 @@ export type ClaudeForkSessionFn = (
   options?: ForkSessionOptions,
 ) => Promise<ForkSessionResult>;
 
-const decodeSessionId = Schema.decodeUnknownEffect(SessionId);
-const decodeSubagent = Schema.decodeUnknownEffect(Subagent);
-const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
-const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
-const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
+const decodeSessionId = decodeOrFail(SessionId);
+const decodeSubagent = decodeOrFail(Subagent);
+const decodeToolCallId = decodeOrFail(ToolCallId);
+const decodeToolName = decodeOrFail(Schema.NonEmptyString);
 
-const toTurnFailed = (message: string): HarnessError =>
-  new HarnessError({
-    reason: new TurnFailed({ harness: "claude", message }),
-  });
+const isNonBlank = Schema.is(NonBlankString);
+
+const failTurn = failTurnOf("claude");
 
 const waitForSignalAbort = (signal: AbortSignal): Effect.Effect<void> =>
   Effect.callback<void>((resume) => {
-    if (signal.aborted) {
-      resume(Effect.void);
-      return;
-    }
     const onAbort = () => resume(Effect.void);
+    if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
-    return Effect.sync(() => {
-      signal.removeEventListener("abort", onAbort);
-    });
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort));
   });
 
 /**
@@ -120,8 +120,7 @@ const waitForSignalAbort = (signal: AbortSignal): Effect.Effect<void> =>
 const MCP_TOOL_TIMEOUT_MS = 60 * 60 * 1000;
 
 /** Claude Code names MCP tools `mcp__<server>__<tool>`. */
-export const claudeMcpToolName = (server: string, tool: string): string =>
-  `mcp__${server}__${tool}`;
+const claudeMcpToolName = (server: string, tool: string): string => `mcp__${server}__${tool}`;
 
 const trustedClaudeToolNames = (servers: ReadonlyArray<McpServerSpec>): ReadonlySet<string> =>
   new Set(
@@ -130,34 +129,32 @@ const trustedClaudeToolNames = (servers: ReadonlyArray<McpServerSpec>): Readonly
     ),
   );
 
-const ClaudeAskOptionSchema = Schema.Struct({
-  label: Schema.String,
-  description: Schema.optionalKey(Schema.String),
-});
+const decodeAskInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    questions: Schema.Array(
+      Schema.Struct({
+        question: Schema.String,
+        header: Schema.optionalKey(Schema.String),
+        options: Schema.optionalKey(
+          Schema.Array(
+            Schema.Struct({
+              label: Schema.String,
+              description: Schema.optionalKey(Schema.String),
+            }),
+          ),
+        ),
+        multiSelect: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
+  }),
+);
 
-const ClaudeAskQuestionEntrySchema = Schema.Struct({
-  question: Schema.String,
-  header: Schema.optionalKey(Schema.String),
-  options: Schema.optionalKey(Schema.Array(ClaudeAskOptionSchema)),
-  multiSelect: Schema.optionalKey(Schema.Boolean),
-});
-
-const ClaudeAskInputSchema = Schema.Struct({
-  questions: Schema.Array(ClaudeAskQuestionEntrySchema),
-});
-const decodeClaudeAskInput = Schema.decodeUnknownOption(ClaudeAskInputSchema);
-const isNonBlankString = Schema.is(NonBlankString);
+const formatClaudeRule = ({ toolName, ruleContent }: ClaudePermissionRule): string =>
+  ruleContent ? `${toolName}(${ruleContent})` : toolName;
 
 /** A rule in the form Claude's settings take, escaped as its own serializer does. */
-const toClaudeRuleString = (rule: ClaudePermissionRule): string =>
-  Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
-    ? `${rule.toolName}(${rule.ruleContent.replace(/[\\()]/g, "\\$&")})`
-    : rule.toolName;
-
-const formatClaudeRule = (rule: ClaudePermissionRule): string =>
-  Predicate.isString(rule.ruleContent) && rule.ruleContent.length > 0
-    ? `${rule.toolName}(${rule.ruleContent})`
-    : rule.toolName;
+const toClaudeRuleString = ({ toolName, ruleContent }: ClaudePermissionRule): string =>
+  formatClaudeRule({ toolName, ruleContent: ruleContent?.replace(/[\\()]/g, "\\$&") });
 
 interface ExtractedClaudeAlwaysAllow {
   readonly offer: AlwaysAllowOffer;
@@ -169,296 +166,196 @@ interface ExtractedClaudeAlwaysAllow {
  * every `destination` to `"session"` so Claude never modifies user settings files.
  */
 const extractClaudeAlwaysAllow = (
-  suggestions: ReadonlyArray<PermissionUpdate> | undefined,
+  suggestions: ReadonlyArray<PermissionUpdate> = [],
 ): Option.Option<ExtractedClaudeAlwaysAllow> => {
-  if (Predicate.isUndefined(suggestions) || suggestions.length === 0) return Option.none();
-
   const grants: Array<SessionGrant> = [];
   const updatedPermissions: Array<PermissionUpdate> = [];
   const parts: Array<string> = [];
+  const add = (suggestion: PermissionUpdate, grant: SessionGrant, part: string) => {
+    grants.push(grant);
+    updatedPermissions.push({ ...suggestion, destination: "session" });
+    parts.push(part);
+  };
 
   for (const suggestion of suggestions) {
     if (suggestion.type === "addRules" && suggestion.behavior === "allow") {
-      const rules: Array<ClaudePermissionRule> = [];
-      for (const r of suggestion.rules) {
-        const nameOpt = trimmedText(r.toolName);
-        if (Option.isNone(nameOpt)) continue;
-        rules.push(
-          Predicate.isString(r.ruleContent) && r.ruleContent.length > 0
-            ? ClaudePermissionRule.make({ toolName: nameOpt.value, ruleContent: r.ruleContent })
-            : ClaudePermissionRule.make({ toolName: nameOpt.value }),
-        );
-      }
+      const rules = suggestion.rules.flatMap((rule) =>
+        Option.toArray(trimmedText(rule.toolName)).map((toolName) =>
+          ClaudePermissionRule.make({ toolName, ruleContent: rule.ruleContent || undefined }),
+        ),
+      );
       if (Arr.isReadonlyArrayNonEmpty(rules)) {
-        grants.push(ClaudeAllowRulesGrant.make({ rules }));
-        updatedPermissions.push({ ...suggestion, destination: "session" });
-        parts.push(rules.map(formatClaudeRule).join(", "));
+        const names = rules.map(formatClaudeRule).join(", ");
+        add(suggestion, ClaudeAllowRulesGrant.make({ rules }), names);
       }
     } else if (suggestion.type === "addDirectories") {
-      const dirs: Array<NonBlankString> = [];
-      for (const dir of suggestion.directories) {
-        if (isNonBlankString(dir)) dirs.push(dir);
-      }
-      if (Arr.isReadonlyArrayNonEmpty(dirs)) {
-        grants.push(ClaudeAddDirectoriesGrant.make({ directories: dirs }));
-        updatedPermissions.push({ ...suggestion, destination: "session" });
-        parts.push(`access to ${dirs.join(", ")}`);
+      const directories = suggestion.directories.filter(isNonBlank);
+      if (Arr.isReadonlyArrayNonEmpty(directories)) {
+        const access = `access to ${directories.join(", ")}`;
+        add(suggestion, ClaudeAddDirectoriesGrant.make({ directories }), access);
       }
     } else if (suggestion.type === "setMode" && suggestion.mode === "acceptEdits") {
-      grants.push(ClaudeAcceptEditsGrant.make({}));
-      updatedPermissions.push({ ...suggestion, destination: "session" });
-      parts.push("auto-accept file edits");
+      add(suggestion, ClaudeAcceptEditsGrant.make({}), "auto-accept file edits");
     }
   }
 
   if (!Arr.isReadonlyArrayNonEmpty(grants)) return Option.none();
-  const labelText = `Allow ${parts.join("; ")} for this conversation`;
-  const label = Option.getOrElse(trimmedText(labelText), () =>
-    NonBlankString.make("Allow for this conversation"),
-  );
-  return Option.some({
-    offer: AlwaysAllowOffer.make({ label, grants }),
-    updatedPermissions,
+  const label = NonBlankString.make(`Allow ${parts.join("; ")} for this conversation`);
+  return Option.some({ offer: AlwaysAllowOffer.make({ label, grants }), updatedPermissions });
+};
+
+interface AskedQuestion {
+  readonly item: QuestionItem;
+  /** What Claude keys the answer by. */
+  readonly rawQuestion: string;
+  /** Claude's own label for each one shown. */
+  readonly rawLabels: ReadonlyMap<string, string>;
+}
+
+const parseClaudeQuestions = (input: Record<string, unknown>): ReadonlyArray<AskedQuestion> =>
+  Option.match(decodeAskInput(input), {
+    onNone: () => [],
+    onSome: ({ questions }) =>
+      questions.flatMap((entry, index) => {
+        const question = trimmedText(entry.question);
+        if (Option.isNone(question)) return [];
+        const choices = (entry.options ?? []).flatMap((option) =>
+          Option.toArray(trimmedText(option.label)).map((label) => ({ option, label })),
+        );
+        const labels = distinctLabels(choices.map(({ label }) => label));
+        const item = QuestionItem.make({
+          id: NonBlankString.make(`q${index + 1}`),
+          header: Option.getOrUndefined(trimmedText(entry.header ?? "")),
+          question: question.value,
+          options: Arr.zipWith(labels, choices, (label, { option }) =>
+            QuestionOption.make({ label, description: option.description?.trim() || undefined }),
+          ),
+          multiSelect: entry.multiSelect === true,
+          allowFreeText: true,
+        });
+        const rawLabels = new Map(
+          Arr.zipWith(labels, choices, (label, { option }) => [label, option.label] as const),
+        );
+        return [{ item, rawQuestion: entry.question, rawLabels }];
+      }),
   });
-};
-
-const parseClaudeQuestions = (
-  input: Record<string, unknown>,
-): Option.Option<{
-  readonly items: readonly [QuestionItem, ...Array<QuestionItem>];
-  readonly rawQuestions: ReadonlyArray<string>;
-  readonly labelMaps: ReadonlyArray<ReadonlyMap<string, string>>;
-}> => {
-  const decoded = decodeClaudeAskInput(input);
-  if (Option.isNone(decoded)) return Option.none();
-
-  const items: Array<QuestionItem> = [];
-  const rawQuestions: Array<string> = [];
-  const labelMaps: Array<ReadonlyMap<string, string>> = [];
-  for (let i = 0; i < decoded.value.questions.length; i += 1) {
-    const entry = decoded.value.questions[i]!;
-    const questionOpt = trimmedText(entry.question);
-    if (Option.isNone(questionOpt)) continue;
-    const id = NonBlankString.make(`q${i + 1}`);
-    const header = Predicate.isNotUndefined(entry.header)
-      ? Option.getOrUndefined(trimmedText(entry.header))
-      : undefined;
-    const rawOpts = (entry.options ?? []).flatMap((opt) => {
-      const labelOpt = trimmedText(opt.label);
-      return Option.isSome(labelOpt) ? [{ opt, baseLabel: labelOpt.value }] : [];
-    });
-    const labels = distinctLabels(rawOpts.map(({ baseLabel }) => baseLabel));
-    const labelMap = new Map<string, string>();
-    const options = rawOpts.map(({ opt }, index) => {
-      const label = labels[index]!;
-      labelMap.set(label, opt.label);
-      const description = opt.description?.trim();
-      return Predicate.isString(description) && description.length > 0
-        ? QuestionOption.make({ label, description })
-        : QuestionOption.make({ label });
-    });
-    items.push(
-      Predicate.isNotUndefined(header)
-        ? QuestionItem.make({
-            id,
-            header,
-            question: questionOpt.value,
-            options,
-            multiSelect: entry.multiSelect === true,
-            allowFreeText: true,
-          })
-        : QuestionItem.make({
-            id,
-            question: questionOpt.value,
-            options,
-            multiSelect: entry.multiSelect === true,
-            allowFreeText: true,
-          }),
-    );
-    rawQuestions.push(entry.question);
-    labelMaps.push(labelMap);
-  }
-  if (!Arr.isReadonlyArrayNonEmpty(items)) return Option.none();
-  return Option.some({ items, rawQuestions, labelMaps });
-};
 
 const formatClaudeQuestionAnswers = (
-  items: ReadonlyArray<QuestionItem>,
-  rawQuestions: ReadonlyArray<string>,
-  labelMaps: ReadonlyArray<ReadonlyMap<string, string>>,
+  asked: ReadonlyArray<AskedQuestion>,
   answers: ReadonlyArray<QuestionAnswer>,
 ): Record<string, string> => {
   const result: Record<string, string> = {};
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
-    const rawKey = rawQuestions[i] ?? item.question;
-    const labelMap = labelMaps[i];
+  for (const { item, rawQuestion, rawLabels } of asked) {
     const answer = answers.find((a) => a.questionId === item.id);
-    if (Predicate.isUndefined(answer)) continue;
-    const parts: Array<string> = answer.selectedLabels.map(
-      (label) => labelMap?.get(label) ?? label,
-    );
-    const freeText = answer.freeText?.trim() ?? "";
-    if (freeText.length > 0) parts.push(freeText);
-    if (parts.length > 0) {
-      result[rawKey] = parts.join(", ");
-    }
+    const parts = (answer?.selectedLabels ?? []).map((label) => rawLabels.get(label) ?? label);
+    const freeText = answer?.freeText?.trim();
+    if (freeText) parts.push(freeText);
+    if (parts.length > 0) result[rawQuestion] = parts.join(", ");
   }
   return result;
 };
 
-const extractPlanMarkdown = (input: Record<string, unknown>): NonBlankString => {
-  const raw = Predicate.isString(input.plan) ? input.plan : "";
-  return Option.getOrElse(trimmedText(raw), () =>
+const extractPlanMarkdown = (input: Record<string, unknown>): NonBlankString =>
+  Option.getOrElse(trimmedText(Predicate.isString(input.plan) ? input.plan : ""), () =>
     NonBlankString.make("Proposed plan (no details provided)."),
   );
-};
 
-const makeCanUseTool =
-  (
-    modeRef: Ref.Ref<PermissionMode>,
-    allowPlanApproval: boolean,
-    trustedTools: ReadonlySet<string>,
-    onRequest: UserRequestHandler,
-    turnClosed: Deferred.Deferred<void>,
-    runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
-  ): CanUseTool =>
-  (toolName, input, { signal, suggestions, toolUseID }): Promise<PermissionResult> => {
-    const withToolUseId = <T extends PermissionResult>(result: T): T =>
-      Predicate.isString(toolUseID) ? { ...result, toolUseID } : result;
+const allow: PermissionResult = { behavior: "allow" };
+const deny = (message: string): PermissionResult => ({ behavior: "deny", message });
 
-    const raceWithAbort = (effect: Effect.Effect<PermissionResult>): Promise<PermissionResult> =>
-      runPromise(
-        Effect.gen(function* () {
-          if (yield* Deferred.isDone(turnClosed)) {
-            return withToolUseId({ behavior: "deny", message: "Turn cancelled" });
-          }
-          if (signal.aborted) {
-            return withToolUseId({ behavior: "deny", message: "Approval aborted" });
-          }
-          const abortEffect: Effect.Effect<PermissionResult> = Effect.raceFirst(
-            Deferred.await(turnClosed).pipe(
-              Effect.as<PermissionResult>(
-                withToolUseId({ behavior: "deny", message: "Turn cancelled" }),
-              ),
-            ),
-            waitForSignalAbort(signal).pipe(
-              Effect.as<PermissionResult>(
-                withToolUseId({ behavior: "deny", message: "Approval aborted" }),
-              ),
-            ),
-          );
-          return yield* Effect.raceFirst(effect, abortEffect);
-        }),
+const askClaudeQuestions = Effect.fnUntraced(function* (
+  input: Record<string, unknown>,
+  onRequest: UserRequestHandler,
+): Effect.fn.Return<PermissionResult> {
+  const asked = parseClaudeQuestions(input);
+  const questions = asked.map(({ item }) => item);
+  if (!Arr.isReadonlyArrayNonEmpty(questions)) return deny("Invalid AskUserQuestion input.");
+  const response = yield* onRequest(QuestionPrompt.make({ questions }));
+  if (response._tag !== "Answered") return deny("The user declined to answer.");
+  const answers = formatClaudeQuestionAnswers(asked, response.answers);
+  return { behavior: "allow", updatedInput: { ...input, answers } };
+});
+
+const makeCanUseTool = (
+  request: TurnRequest,
+  trustedTools: ReadonlySet<string>,
+  onRequest: UserRequestHandler,
+  turnClosed: Deferred.Deferred<void>,
+  runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
+): CanUseTool => {
+  let mode = request.mode;
+
+  const approvePlan = Effect.fnUntraced(function* (
+    input: Record<string, unknown>,
+  ): Effect.fn.Return<PermissionResult> {
+    const canApprove = request.allowPlanApproval === true;
+    const response = yield* onRequest(
+      PlanPrompt.make({ plan: extractPlanMarkdown(input), canApprove }),
+    );
+    if (response._tag === "ApprovePlan" && canApprove) {
+      mode = "default";
+      return {
+        behavior: "allow",
+        updatedInput: input,
+        updatedPermissions: [{ type: "setMode", mode, destination: "session" }],
+      };
+    }
+    if (response._tag !== "KeepPlanning") {
+      return deny(
+        "This role is read-only and stays in plan mode. Present your plan in your final reply and finish.",
       );
+    }
+    return deny(
+      Predicate.isNotUndefined(response.feedback)
+        ? `Keep planning. User feedback: ${response.feedback}`
+        : "Keep planning and revise the plan.",
+    );
+  });
 
+  const decide = Effect.fnUntraced(function* (
+    toolName: string,
+    input: Record<string, unknown>,
+    suggestions: ReadonlyArray<PermissionUpdate> | undefined,
+  ): Effect.fn.Return<PermissionResult> {
     // Questions always reach the user in every permission mode (plan, default, auto).
-    if (toolName === "AskUserQuestion") {
-      const parsed = parseClaudeQuestions(input);
-      if (Option.isNone(parsed)) {
-        return Promise.resolve(
-          withToolUseId({ behavior: "deny", message: "Invalid AskUserQuestion input." }),
-        );
-      }
-      return raceWithAbort(
-        onRequest(QuestionPrompt.make({ questions: parsed.value.items })).pipe(
-          Effect.map((response): PermissionResult => {
-            if (response._tag === "Answered") {
-              const answers = formatClaudeQuestionAnswers(
-                parsed.value.items,
-                parsed.value.rawQuestions,
-                parsed.value.labelMaps,
-                response.answers,
-              );
-              return withToolUseId({
-                behavior: "allow",
-                updatedInput: { ...input, answers },
-              });
-            }
-            return withToolUseId({
-              behavior: "deny",
-              message: "The user declined to answer.",
-            });
-          }),
-        ),
-      );
+    if (toolName === "AskUserQuestion") return yield* askClaudeQuestions(input, onRequest);
+    if (mode === "plan") {
+      return toolName === "ExitPlanMode" ? yield* approvePlan(input) : deny("Denied in plan mode");
     }
+    if (mode === "auto") return allow;
 
-    if (trustedTools.has(toolName)) {
-      return Promise.resolve(withToolUseId({ behavior: "allow" }));
-    }
-
-    return raceWithAbort(
-      Effect.gen(function* () {
-        const currentMode = yield* Ref.get(modeRef);
-
-        if (toolName === "ExitPlanMode" && currentMode === "plan") {
-          const plan = extractPlanMarkdown(input);
-          const response = yield* onRequest(
-            PlanPrompt.make({ plan, canApprove: allowPlanApproval }),
-          );
-          if (response._tag === "ApprovePlan" && allowPlanApproval) {
-            yield* Ref.set(modeRef, "default");
-            return withToolUseId({
-              behavior: "allow",
-              updatedInput: input,
-              updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }],
-            });
-          }
-          if (response._tag === "KeepPlanning") {
-            return withToolUseId({
-              behavior: "deny",
-              message: Predicate.isNotUndefined(response.feedback)
-                ? `Keep planning. User feedback: ${response.feedback}`
-                : "Keep planning and revise the plan.",
-            });
-          }
-          return withToolUseId({
-            behavior: "deny",
-            message:
-              "This role is read-only and stays in plan mode. Present your plan in your final reply and finish.",
-          });
-        }
-
-        if (currentMode === "plan") {
-          return withToolUseId({ behavior: "deny", message: "Denied in plan mode" });
-        }
-        if (currentMode === "auto") {
-          return withToolUseId({ behavior: "allow" });
-        }
-
-        const name = yield* decodeNonBlank(toolName.trim() || "tool").pipe(Effect.orDie);
-        const alwaysAllow = extractClaudeAlwaysAllow(suggestions);
-        const prompt = Option.isSome(alwaysAllow)
-          ? ApprovalPrompt.make({
-              toolName: name,
-              input,
-              alwaysAllow: alwaysAllow.value.offer,
-              takesDenyReason: true,
-            })
-          : ApprovalPrompt.make({ toolName: name, input, takesDenyReason: true });
-        const response = yield* onRequest(prompt);
-        if (response._tag === "AllowAlways") {
-          return Option.isSome(alwaysAllow)
-            ? withToolUseId({
-                behavior: "allow",
-                updatedPermissions: alwaysAllow.value.updatedPermissions,
-              })
-            : withToolUseId({ behavior: "allow" });
-        }
-        if (response._tag === "Allow") {
-          return withToolUseId({ behavior: "allow" });
-        }
-        if (response._tag === "Deny") {
-          return withToolUseId({
-            behavior: "deny",
-            message: response.reason ?? "Denied by approval handler",
-          });
-        }
-        return withToolUseId({ behavior: "deny", message: "Denied by approval handler" });
+    const alwaysAllow = extractClaudeAlwaysAllow(suggestions);
+    const response = yield* onRequest(
+      ApprovalPrompt.make({
+        toolName: NonBlankString.make(toolName.trim() || "tool"),
+        input,
+        alwaysAllow: Option.getOrUndefined(alwaysAllow)?.offer,
+        takesDenyReason: true,
       }),
     );
+    if (response._tag === "Allow") return allow;
+    if (response._tag === "AllowAlways") {
+      return Option.match(alwaysAllow, {
+        onNone: () => allow,
+        onSome: ({ updatedPermissions }) => ({ behavior: "allow", updatedPermissions }),
+      });
+    }
+    const reason = response._tag === "Deny" ? response.reason : undefined;
+    return deny(reason ?? "Denied by approval handler");
+  });
+
+  return (toolName, input, { signal, suggestions, toolUseID }) => {
+    // Listed first, so a call that arrives after the turn ended never reaches the user.
+    const stopped = Effect.raceFirst(
+      Effect.as(Deferred.await(turnClosed), deny("Turn cancelled")),
+      Effect.as(waitForSignalAbort(signal), deny("Approval aborted")),
+    );
+    const decision = trustedTools.has(toolName)
+      ? Effect.succeed(allow)
+      : Effect.raceFirst(stopped, decide(toolName, input, suggestions));
+    return runPromise(Effect.map(decision, (result) => ({ ...result, toolUseID })));
   };
+};
 
 const READ_TOOLS = ["Read", "Grep", "Glob", "Bash", "Agent", "Skill"];
 const WRITE_TOOLS = ["Edit", "Write"];
@@ -478,62 +375,38 @@ const applyClaudeGrants = (
 ): void => {
   if (mode !== "default" || grants.length === 0) return;
 
-  const allowedRules: Array<string> = [];
-  const extraDirs: Array<string> = [...(options.additionalDirectories ?? [])];
-  let acceptEdits = false;
-
+  const rules = new Set<string>();
+  const directories = new Set(options.additionalDirectories);
   for (const grant of grants) {
-    Match.type<SessionGrant>().pipe(
-      Match.tagsExhaustive({
-        ClaudeAllowRules: (g) => {
-          for (const rule of g.rules) {
-            const formatted = toClaudeRuleString(rule);
-            if (!allowedRules.includes(formatted)) allowedRules.push(formatted);
-          }
-        },
-        ClaudeAddDirectories: (g) => {
-          for (const dir of g.directories) {
-            if (!extraDirs.includes(dir)) extraDirs.push(dir);
-          }
-        },
-        ClaudeAcceptEdits: () => {
-          acceptEdits = true;
-        },
-        AcpAllowCall: () => {},
-      }),
-    )(grant);
+    Match.valueTags(grant, {
+      ClaudeAllowRules: (g) => g.rules.forEach((rule) => rules.add(toClaudeRuleString(rule))),
+      ClaudeAddDirectories: (g) => g.directories.forEach((dir) => directories.add(dir)),
+      ClaudeAcceptEdits: () => {
+        options.permissionMode = "acceptEdits";
+      },
+      AcpAllowCall: () => {},
+    });
   }
 
-  if (allowedRules.length > 0) {
-    // Not `allowedTools`: the SDK joins those with commas, which commands can contain.
-    options.settings = { permissions: { allow: allowedRules } };
-  }
-  if (extraDirs.length > 0) {
-    options.additionalDirectories = extraDirs;
-  }
-  if (acceptEdits) {
-    options.permissionMode = "acceptEdits";
-  }
+  // Not `allowedTools`: the SDK joins those with commas, which commands can contain.
+  if (rules.size > 0) options.settings = { permissions: { allow: [...rules] } };
+  if (directories.size > 0) options.additionalDirectories = [...directories];
 };
 
 const buildClaudeOptions = (
-  request: TurnRequest & { target: { _tag: "Claude" } },
+  request: TurnRequest,
   effort: ClaudeThinkingLevel | undefined,
-  modeRef: Ref.Ref<PermissionMode>,
-  turnClosed: Deferred.Deferred<void>,
-  runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
-  onRequest?: UserRequestHandler,
+  trustedTools: ReadonlySet<string>,
 ): ClaudeOptions => {
+  const { target, mode, mcpServers } = request;
   const options: ClaudeOptions = {
     cwd: request.cwd,
-    model: request.target.model,
-    permissionMode: request.mode,
+    model: target.model,
+    permissionMode: mode,
     includePartialMessages: true,
   };
-  if (Predicate.isNotUndefined(effort)) {
-    options.effort = effort;
-  }
-  applySetup(options, request.setup, request.mode);
+  if (Predicate.isNotUndefined(effort)) options.effort = effort;
+  applySetup(options, request.setup, mode);
   if (Predicate.isNotUndefined(request.systemPrompt)) {
     options.systemPrompt = {
       type: "preset",
@@ -541,162 +414,123 @@ const buildClaudeOptions = (
       append: request.systemPrompt,
     };
   }
-  if (Predicate.isNotUndefined(request.target.sessionId)) {
-    options.resume = request.target.sessionId;
-  }
-  const mcpServers = request.mcpServers;
-  const trustedTools = trustedClaudeToolNames(mcpServers);
+  if (Predicate.isNotUndefined(target.sessionId)) options.resume = target.sessionId;
   if (mcpServers.length > 0) {
     options.mcpServers = Object.fromEntries(
-      mcpServers.map((server) => [
-        server.name,
-        {
-          type: "http" as const,
-          url: server.url,
-          headers: { ...server.headers },
-          timeout: MCP_TOOL_TIMEOUT_MS,
-        },
+      mcpServers.map(({ name, url, headers }) => [
+        name,
+        { type: "http" as const, url, headers: { ...headers }, timeout: MCP_TOOL_TIMEOUT_MS },
       ]),
     );
-    options.allowedTools = Array.from(trustedTools);
+    options.allowedTools = [...trustedTools];
   }
-  applyClaudeGrants(options, request.mode, request.grants ?? []);
-  if (Predicate.isNotUndefined(onRequest)) {
-    options.canUseTool = makeCanUseTool(
-      modeRef,
-      request.allowPlanApproval === true,
-      trustedTools,
-      onRequest,
-      turnClosed,
-      runPromise,
-    );
-  }
+  applyClaudeGrants(options, mode, request.grants ?? []);
   return options;
 };
 
-const NonNegativeFinite = Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)));
-const PositiveFinite = Schema.Finite.pipe(Schema.check(Schema.isGreaterThan(0)));
-const decodeNonNegativeFinite = Schema.decodeUnknownOption(NonNegativeFinite);
-const decodeToolResultTextBlock = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal("text"),
-    text: Schema.String,
-  }),
-);
-const decodeModelUsageEntry = Schema.decodeUnknownOption(
-  Schema.Struct({
-    contextWindow: PositiveFinite,
-  }),
-);
+const decodeTokenCount = Schema.decodeUnknownOption(NonNegativeFinite);
+const isTextBlock = Schema.is(Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }));
+const hasContextWindow = Schema.is(Schema.Struct({ contextWindow: PositiveFinite }));
 
 const extractToolResultText = (content: unknown): string => {
   if (Predicate.isString(content)) return content;
   if (!Array.isArray(content)) return "";
-  const parts: Array<string> = [];
-  for (const item of content) {
-    const block = decodeToolResultTextBlock(item);
-    if (Option.isSome(block)) {
-      parts.push(block.value.text);
-    }
-  }
-  return parts.join("\n");
+  return content
+    .filter(isTextBlock)
+    .map((block) => block.text)
+    .join("\n");
 };
 
 const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000;
 
 const extractClaudeUsedTokens = (usage: unknown): number | undefined => {
   if (!Predicate.isObject(usage)) return undefined;
-  const num = (v: unknown): number => Option.getOrElse(decodeNonNegativeFinite(v), () => 0);
-  const input =
-    num(usage.input_tokens) +
-    num(usage.cache_creation_input_tokens) +
-    num(usage.cache_read_input_tokens);
-  const output = num(usage.output_tokens);
-  const total = input + output;
+  const total = [
+    usage.input_tokens,
+    usage.cache_creation_input_tokens,
+    usage.cache_read_input_tokens,
+    usage.output_tokens,
+  ].reduce<number>((sum, count) => sum + Option.getOrElse(decodeTokenCount(count), () => 0), 0);
   return total > 0 ? total : undefined;
 };
 
-const extractClaudeContextWindow = (modelUsage: unknown): number => {
-  if (Predicate.isObject(modelUsage)) {
-    for (const entry of Object.values(modelUsage)) {
-      const parsed = decodeModelUsageEntry(entry);
-      if (Option.isSome(parsed)) {
-        return parsed.value.contextWindow;
-      }
-    }
-  }
-  return DEFAULT_CLAUDE_CONTEXT_WINDOW;
-};
+const extractClaudeContextWindow = (modelUsage: unknown): number =>
+  (Predicate.isObject(modelUsage) ? Object.values(modelUsage) : []).find(hasContextWindow)
+    ?.contextWindow ?? DEFAULT_CLAUDE_CONTEXT_WINDOW;
 
-interface TurnRefs {
-  readonly session: Ref.Ref<Option.Option<SessionId>>;
-  readonly lastUsedTokens: Ref.Ref<Option.Option<number>>;
-  readonly subagents: Ref.Ref<ReadonlyMap<string, Subagent>>;
+const contextUsage = (usedTokens: number | undefined, maxTokens: number) =>
+  Predicate.isUndefined(usedTokens)
+    ? []
+    : [ContextUsageUpdated.make({ usage: ContextUsage.make({ usedTokens, maxTokens }) })];
+
+/** What one turn has reported so far. */
+interface TurnState {
+  sessionId: SessionId | undefined;
+  lastUsedTokens: number | undefined;
+  readonly subagents: Map<string, Subagent>;
   /** Latest result; background subagents make Claude report more than one per turn. */
-  readonly completed: Ref.Ref<Option.Option<TurnCompleted>>;
+  completed: TurnCompleted | undefined;
   /** Last rejected rate-limit window on this turn, used to word usage-limit errors plainly. */
-  readonly rejectedLimit: Ref.Ref<Option.Option<UsageWindow>>;
+  rejectedLimit: UsageWindow | undefined;
 }
 
 /** Drops an earlier result once the reply goes on, so only a result that ends the turn counts. */
-const continueReply = Effect.fnUntraced(function* (completedRef: TurnRefs["completed"]) {
-  const superseded = yield* Ref.getAndSet(completedRef, Option.none());
-  return Option.isSome(superseded) ? [TextDelta.make({ text: "\n\n" })] : [];
-});
+const continueReply = (turn: TurnState): ReadonlyArray<HarnessEvent> => {
+  if (Predicate.isUndefined(turn.completed)) return [];
+  turn.completed = undefined;
+  return [TextDelta.make({ text: "\n\n" })];
+};
 
 const terminalSubagentStatus = Match.type<string | undefined>().pipe(
   Match.when("completed", () => "completed" as const),
   Match.when("failed", () => "failed" as const),
   Match.when("killed", () => "stopped" as const),
-  Match.option,
+  Match.orElse(() => undefined),
 );
 
 const mapSubagentMessage = Effect.fnUntraced(function* (
   msg: Extract<SDKMessage, { type: "system" }>,
-  subagentsRef: TurnRefs["subagents"],
+  subagents: TurnState["subagents"],
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
-  const publish = Effect.fnUntraced(function* (subagent: Subagent) {
-    yield* Ref.update(subagentsRef, (m) => new Map(m).set(subagent.id, subagent));
+  const publish = (subagent: Subagent) => {
+    subagents.set(subagent.id, subagent);
     return [SubagentUpdated.make({ subagent })];
-  });
+  };
 
   if (msg.subtype === "task_started") {
     // Background shells and monitors are tasks too.
     if (msg.task_type !== "local_agent") return [];
-    const subagent = yield* decodeSubagent({
+    const started = {
       id: msg.task_id,
       description: msg.description || msg.subagent_type || "Subagent",
       status: "running",
       totalTokens: 0,
-    }).pipe(Effect.mapError((err) => toTurnFailed(`Invalid subagent start: ${String(err)}`)));
-    return yield* publish(subagent);
+    };
+    return publish(yield* decodeSubagent(started, "Invalid subagent start", failTurn));
   }
-  if (msg.subtype === "task_progress") {
-    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
-    if (Predicate.isUndefined(known)) return [];
-    return yield* publish({ ...known, totalTokens: msg.usage.total_tokens });
+  if (
+    msg.subtype !== "task_progress" &&
+    msg.subtype !== "task_updated" &&
+    msg.subtype !== "task_notification"
+  ) {
+    return [];
   }
+  const known = subagents.get(msg.task_id);
+  if (Predicate.isUndefined(known)) return [];
   if (msg.subtype === "task_updated") {
-    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
     const status = terminalSubagentStatus(msg.patch.status);
-    if (Predicate.isUndefined(known) || Option.isNone(status)) return [];
-    return yield* publish({ ...known, status: status.value });
+    return Predicate.isUndefined(status) ? [] : publish({ ...known, status });
   }
-  if (msg.subtype === "task_notification") {
-    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
-    if (Predicate.isUndefined(known)) return [];
-    return yield* publish({
-      ...known,
-      status: msg.status,
-      totalTokens: msg.usage?.total_tokens ?? known.totalTokens,
-    });
-  }
-  return [];
+  return publish({
+    ...known,
+    status: msg.subtype === "task_notification" ? msg.status : known.status,
+    totalTokens: msg.usage?.total_tokens ?? known.totalTokens,
+  });
 });
 
 const mapSdkMessage = Effect.fnUntraced(function* (
   msg: SDKMessage,
-  refs: TurnRefs,
+  turn: TurnState,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
   // A subagent's own text and tool calls belong to it, not to this turn's reply.
   if (
@@ -706,21 +540,18 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     return [];
   }
 
-  if (msg.type === "system" && msg.subtype === "init") {
-    const sessionId = yield* decodeSessionId(msg.session_id).pipe(
-      Effect.mapError((err) => toTurnFailed(`Invalid session_id in init message: ${String(err)}`)),
+  if (msg.type === "system") {
+    if (msg.subtype === "compact_boundary") return [ContextCompacted.make({})];
+    if (msg.subtype !== "init") return yield* mapSubagentMessage(msg, turn.subagents);
+    const sessionId = yield* decodeSessionId(
+      msg.session_id,
+      "Invalid session_id in init message",
+      failTurn,
     );
     // Claude announces the session again each time a background subagent wakes it.
-    const previous = yield* Ref.getAndSet(refs.session, Option.some(sessionId));
-    return Option.contains(previous, sessionId) ? [] : [SessionReady.make({ sessionId })];
-  }
-
-  if (msg.type === "system" && msg.subtype === "compact_boundary") {
-    return [ContextCompacted.make({})];
-  }
-
-  if (msg.type === "system") {
-    return yield* mapSubagentMessage(msg, refs.subagents);
+    if (turn.sessionId === sessionId) return [];
+    turn.sessionId = sessionId;
+    return [SessionReady.make({ sessionId })];
   }
 
   if (
@@ -729,34 +560,21 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     msg.event.delta.type === "text_delta"
   ) {
     const { text } = msg.event.delta;
-    if (text.length === 0) return [];
-    return [...(yield* continueReply(refs.completed)), TextDelta.make({ text })];
+    return text.length === 0 ? [] : [...continueReply(turn), TextDelta.make({ text })];
   }
 
   if (msg.type === "assistant") {
-    const events: Array<HarnessEvent> = [...(yield* continueReply(refs.completed))];
     const usedTokens = extractClaudeUsedTokens(msg.message.usage);
-    if (Predicate.isNotUndefined(usedTokens)) {
-      yield* Ref.set(refs.lastUsedTokens, Option.some(usedTokens));
-      events.push(
-        ContextUsageUpdated.make({
-          usage: ContextUsage.make({
-            usedTokens,
-            maxTokens: DEFAULT_CLAUDE_CONTEXT_WINDOW,
-          }),
-        }),
-      );
-    }
+    turn.lastUsedTokens = usedTokens ?? turn.lastUsedTokens;
+    const events = [
+      ...continueReply(turn),
+      ...contextUsage(usedTokens, DEFAULT_CLAUDE_CONTEXT_WINDOW),
+    ];
     for (const block of msg.message.content) {
-      if (block.type === "tool_use") {
-        const toolCallId = yield* decodeToolCallId(block.id).pipe(
-          Effect.mapError((err) => toTurnFailed(`Invalid tool_use id: ${String(err)}`)),
-        );
-        const name = yield* decodeNonEmptyString(block.name).pipe(
-          Effect.mapError((err) => toTurnFailed(`Invalid tool_use name: ${String(err)}`)),
-        );
-        events.push(ToolStarted.make({ toolCallId, name, input: block.input }));
-      }
+      if (block.type !== "tool_use") continue;
+      const toolCallId = yield* decodeToolCallId(block.id, "Invalid tool_use id", failTurn);
+      const name = yield* decodeToolName(block.name, "Invalid tool_use name", failTurn);
+      events.push(ToolStarted.make({ toolCallId, name, input: block.input }));
     }
     return events;
   }
@@ -764,26 +582,18 @@ const mapSdkMessage = Effect.fnUntraced(function* (
   if (msg.type === "user" && Array.isArray(msg.message.content)) {
     const events: Array<HarnessEvent> = [];
     for (const block of msg.message.content) {
-      if (block.type === "tool_result") {
-        const toolCallId = yield* decodeToolCallId(block.tool_use_id).pipe(
-          Effect.mapError((err) => toTurnFailed(`Invalid tool_result id: ${String(err)}`)),
-        );
-        const text = extractToolResultText(block.content);
-        if (block.is_error === true) {
-          events.push(
-            ToolFailed.make({
-              toolCallId,
-              error: text || "Tool execution failed",
-            }),
-          );
-        } else {
-          events.push(
-            text.length > 0
-              ? ToolSucceeded.make({ toolCallId, detail: text })
-              : ToolSucceeded.make({ toolCallId }),
-          );
-        }
-      }
+      if (block.type !== "tool_result") continue;
+      const toolCallId = yield* decodeToolCallId(
+        block.tool_use_id,
+        "Invalid tool_result id",
+        failTurn,
+      );
+      const text = extractToolResultText(block.content);
+      events.push(
+        block.is_error === true
+          ? ToolFailed.make({ toolCallId, error: text || "Tool execution failed" })
+          : ToolSucceeded.make({ toolCallId, detail: text || undefined }),
+      );
     }
     return events;
   }
@@ -792,68 +602,31 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     const decoded = decodeClaudeRateLimitEvent(msg.rate_limit_info);
     if (Option.isNone(decoded)) return [];
     const { window, blocksTurn } = decoded.value;
+    if (blocksTurn) turn.rejectedLimit = window;
     // A limit that stopped applying must not explain a later, unrelated failure.
-    yield* Ref.update(refs.rejectedLimit, (current) =>
-      blocksTurn
-        ? Option.some(window)
-        : Option.filter(current, (blocking) => blocking.id !== window.id),
-    );
+    else if (turn.rejectedLimit?.id === window.id) turn.rejectedLimit = undefined;
     return [RateLimitUpdated.make({ harness: "claude", window })];
   }
 
-  if (msg.type === "result") {
-    if (msg.subtype !== "success") {
-      const detail = msg.errors.join("; ") || `Claude turn ended with ${msg.subtype}`;
-      const rejected = Option.getOrUndefined(yield* Ref.get(refs.rejectedLimit));
-      const limitMessage = detectUsageLimitFailure("claude", detail, rejected);
-      return yield* toTurnFailed(limitMessage ?? detail);
-    }
-
-    if (msg.is_error === true) {
-      const detail =
-        Predicate.isString(msg.result) && msg.result.trim().length > 0
-          ? msg.result.trim()
-          : "Claude turn ended with error";
-      const rejected = Option.getOrUndefined(yield* Ref.get(refs.rejectedLimit));
-      const limitMessage = detectUsageLimitFailure("claude", detail, rejected);
-      return yield* toTurnFailed(limitMessage ?? detail);
-    }
-
-    const storedSession = yield* Ref.get(refs.session);
-    const sessionId = Option.isSome(storedSession)
-      ? storedSession.value
-      : yield* decodeSessionId(msg.session_id).pipe(
-          Effect.mapError((err) =>
-            toTurnFailed(`Missing or invalid session_id in result: ${String(err)}`),
-          ),
-        );
-
-    const events: Array<HarnessEvent> = [];
-    const lastUsed = yield* Ref.get(refs.lastUsedTokens);
-    const usedTokens = Option.isSome(lastUsed)
-      ? lastUsed.value
-      : extractClaudeUsedTokens(msg.usage);
-    if (Predicate.isNotUndefined(usedTokens)) {
-      const maxTokens = extractClaudeContextWindow(msg.modelUsage);
-      events.push(
-        ContextUsageUpdated.make({
-          usage: ContextUsage.make({ usedTokens, maxTokens }),
-        }),
-      );
-    }
-
-    yield* Ref.set(
-      refs.completed,
-      Option.some(
-        Number.isFinite(msg.total_cost_usd)
-          ? TurnCompleted.make({ sessionId, costUsd: msg.total_cost_usd })
-          : TurnCompleted.make({ sessionId }),
-      ),
-    );
-    return events;
+  if (msg.type !== "result") return [];
+  if (msg.subtype !== "success") {
+    return yield* failTurn(msg.errors.join("; ") || `Claude turn ended with ${msg.subtype}`);
   }
-
-  return [];
+  if (msg.is_error === true) {
+    const detail = Predicate.isString(msg.result) ? msg.result.trim() : "";
+    return yield* failTurn(detail || "Claude turn ended with error");
+  }
+  const sessionId =
+    turn.sessionId ??
+    (yield* decodeSessionId(msg.session_id, "Missing or invalid session_id in result", failTurn));
+  turn.completed = TurnCompleted.make({
+    sessionId,
+    costUsd: Number.isFinite(msg.total_cost_usd) ? msg.total_cost_usd : undefined,
+  });
+  return contextUsage(
+    turn.lastUsedTokens ?? extractClaudeUsedTokens(msg.usage),
+    extractClaudeContextWindow(msg.modelUsage),
+  );
 });
 
 export interface ClaudeAdapterOptions {
@@ -864,6 +637,60 @@ export interface ClaudeAdapterOptions {
   ) => Effect.Effect<ReadonlyArray<ThinkingLevel> | undefined>;
 }
 
+const runClaudeTurn = Effect.fnUntraced(function* (
+  queryFn: ClaudeQueryFn,
+  resolveSupportedThinking: ClaudeAdapterOptions["resolveSupportedThinking"],
+  request: TurnRequest & { readonly target: ClaudeTarget },
+  onRequest?: UserRequestHandler,
+) {
+  const { target } = request;
+  const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+  const turnClosed = yield* Deferred.make<void>();
+  const thinking = target.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+  const supported = yield* resolveSupportedThinking?.(target.model) ?? Effect.undefined;
+  const effort = Predicate.isNotUndefined(supported)
+    ? clampThinkingLevel(thinking, supported)
+    : thinking;
+  const trustedTools = trustedClaudeToolNames(request.mcpServers);
+  const options = buildClaudeOptions(request, effort, trustedTools);
+  if (Predicate.isNotUndefined(onRequest)) {
+    options.canUseTool = makeCanUseTool(request, trustedTools, onRequest, turnClosed, runPromise);
+  }
+
+  const handle = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => queryFn({ prompt: request.prompt, options }),
+      catch: startupFailed("claude", "Claude query"),
+    }),
+    (q) =>
+      Deferred.succeed(turnClosed, undefined).pipe(
+        Effect.andThen(Effect.tryPromise(() => q.interrupt()).pipe(Effect.ignore)),
+        Effect.andThen(Effect.sync(() => q.close())),
+      ),
+  );
+
+  const turn: TurnState = {
+    sessionId: undefined,
+    lastUsedTokens: undefined,
+    subagents: new Map(),
+    completed: undefined,
+    rejectedLimit: undefined,
+  };
+  return Stream.fromAsyncIterable(handle, (cause) => failTurn(messageOf(cause))).pipe(
+    Stream.mapEffect((msg) => mapSdkMessage(msg, turn)),
+    Stream.flatMap(Stream.fromIterable),
+    Stream.concat(
+      Stream.suspend(() =>
+        Stream.fromIterable(Option.toArray(Option.fromUndefinedOr(turn.completed))),
+      ),
+    ),
+    Stream.mapError((err) => {
+      const limit = detectUsageLimitFailure("claude", err.reason.message, turn.rejectedLimit);
+      return Predicate.isNotUndefined(limit) ? failTurn(limit) : err;
+    }),
+  );
+});
+
 /** Build a `HarnessAdapter` backed by the Claude Agent SDK `query` and `forkSession` functions. */
 export const makeClaudeAdapter = (
   queryFn: ClaudeQueryFn = query,
@@ -871,130 +698,38 @@ export const makeClaudeAdapter = (
 ): HarnessAdapter["Service"] => ({
   forkSession: Effect.fn("ClaudeAdapter.forkSession")(function* (request: ForkRequest) {
     if (request._tag !== "Claude") {
-      return yield* new HarnessError({
-        reason: new InvalidConfig({
-          harness: "claude",
-          message: `ClaudeAdapter cannot fork target "${request._tag}"`,
-        }),
-      });
+      return yield* wrongTarget("claude", "Claude", "fork", request._tag);
     }
     const options: ForkSessionOptions = { dir: request.cwd };
-    if (Predicate.isNotUndefined(request.title)) {
-      options.title = request.title;
-    }
+    if (Predicate.isNotUndefined(request.title)) options.title = request.title;
     const result = yield* Effect.tryPromise({
       try: () => (adapterOptions?.forkSession ?? sdkForkSession)(request.sessionId, options),
-      catch: (cause) =>
-        toTurnFailed(
-          `Failed to fork Claude session: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
-        ),
-    }).pipe(
-      Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () => Effect.fail(toTurnFailed("Claude took too long to fork the conversation")),
-      }),
-    );
-    const forkedSessionId = yield* decodeSessionId(result.sessionId).pipe(
-      Effect.mapError((err) =>
-        toTurnFailed(`Invalid sessionId returned by Claude forkSession: ${String(err)}`),
-      ),
+      catch: (cause) => failTurn(`Failed to fork Claude session: ${messageOf(cause)}`),
+    }).pipe(withForkTimeout("Claude", failTurn));
+    const forkedSessionId = yield* decodeSessionId(
+      result.sessionId,
+      "Invalid sessionId returned by Claude forkSession",
+      failTurn,
     );
     if (forkedSessionId === request.sessionId) {
-      return yield* toTurnFailed(
+      return yield* failTurn(
         "Claude forkSession returned the source sessionId instead of a new session",
       );
     }
     return forkedSessionId;
   }),
   runTurn: (request, onRequest) => {
-    if (request.target._tag !== "Claude") {
-      return Stream.fail(
-        new HarnessError({
-          reason: new InvalidConfig({
-            harness: "claude",
-            message: `ClaudeAdapter cannot run target "${request.target._tag}"`,
-          }),
-        }),
-      );
-    }
-
-    const claudeTarget = request.target;
-
-    return Stream.unwrap(
-      Effect.gen(function* () {
-        const ctx = yield* Effect.context<never>();
-        const runPromise = Effect.runPromiseWith(ctx);
-        const refs: TurnRefs = {
-          session: yield* Ref.make(Option.none<SessionId>()),
-          lastUsedTokens: yield* Ref.make(Option.none<number>()),
-          subagents: yield* Ref.make<ReadonlyMap<string, Subagent>>(new Map()),
-          completed: yield* Ref.make(Option.none<TurnCompleted>()),
-          rejectedLimit: yield* Ref.make(Option.none<UsageWindow>()),
-        };
-        const modeRef = yield* Ref.make<PermissionMode>(request.mode);
-        const turnClosed = yield* Deferred.make<void>();
-        const requestedThinking: ClaudeThinkingLevel =
-          claudeTarget.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
-        const supportedThinking = Predicate.isNotUndefined(adapterOptions?.resolveSupportedThinking)
-          ? yield* adapterOptions.resolveSupportedThinking(claudeTarget.model)
-          : undefined;
-        const effort: ClaudeThinkingLevel | undefined = Predicate.isNotUndefined(supportedThinking)
-          ? clampThinkingLevel(requestedThinking, supportedThinking)
-          : requestedThinking;
-        const options = buildClaudeOptions(
-          { ...request, target: claudeTarget },
-          effort,
-          modeRef,
-          turnClosed,
-          runPromise,
-          onRequest,
-        );
-
-        const handle = yield* Effect.acquireRelease(
-          Effect.try({
-            try: () => queryFn({ prompt: request.prompt, options }),
-            catch: (cause) =>
-              new HarnessError({
-                reason: new StartupFailed({
-                  harness: "claude",
-                  message: `Failed to start Claude query: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
-                }),
-              }),
-          }),
-          (q) =>
-            Deferred.succeed(turnClosed, undefined).pipe(
-              Effect.andThen(Effect.tryPromise(() => q.interrupt()).pipe(Effect.ignore)),
-              Effect.andThen(Effect.sync(() => q.close())),
-            ),
-        );
-
-        return Stream.fromAsyncIterable(handle, (cause) =>
-          toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
-        ).pipe(
-          Stream.mapEffect((msg) => mapSdkMessage(msg, refs)),
-          Stream.flatMap((events) => Stream.fromIterable(events)),
-          Stream.concat(
-            Stream.fromIterableEffect(Ref.get(refs.completed).pipe(Effect.map(Option.toArray))),
+    const { target } = request;
+    return target._tag === "Claude"
+      ? Stream.unwrap(
+          runClaudeTurn(
+            queryFn,
+            adapterOptions?.resolveSupportedThinking,
+            { ...request, target },
+            onRequest,
           ),
-          Stream.catch((err) =>
-            Stream.unwrap(
-              Ref.get(refs.rejectedLimit).pipe(
-                Effect.map((rejected) => {
-                  const limitMessage = detectUsageLimitFailure(
-                    "claude",
-                    err.reason.message,
-                    Option.getOrUndefined(rejected),
-                  );
-                  return Stream.fail(
-                    Predicate.isNotUndefined(limitMessage) ? toTurnFailed(limitMessage) : err,
-                  );
-                }),
-              ),
-            ),
-          ),
-        );
-      }),
-    );
+        )
+      : Stream.fail(wrongTarget("claude", "Claude", "run", target._tag));
   },
 });
 

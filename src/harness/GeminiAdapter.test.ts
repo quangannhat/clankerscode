@@ -2,13 +2,9 @@ import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
 import { Effect, Exit, Predicate, Schema, Stream, type Scope } from "effect";
 import { ChildProcessSpawner } from "effect/process";
-import {
-  makeGeminiAdapterLayer,
-  spawnAcpCommand,
-  type AcpProcess,
-  type AcpSpawnFn,
-  isTrustedAcpToolTitle,
-} from "./GeminiAdapter.ts";
+import { spawnAcpCommand, type AcpProcess, type AcpSpawnFn } from "./acpConnection.ts";
+import { isTrustedAcpToolTitle } from "./acpPermissions.ts";
+import { makeGeminiAdapterLayer } from "./GeminiAdapter.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
 import {
   ClaudeForkRequest,

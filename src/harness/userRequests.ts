@@ -13,7 +13,7 @@ export const trimmedText = (text: string): Option.Option<NonBlankString> =>
 
 export const ClaudePermissionRule = Schema.Struct({
   toolName: NonBlankString,
-  ruleContent: Schema.optionalKey(Schema.String),
+  ruleContent: Schema.optional(Schema.String),
 });
 export type ClaudePermissionRule = typeof ClaudePermissionRule.Type;
 
@@ -58,13 +58,13 @@ export type AlwaysAllowOffer = typeof AlwaysAllowOffer.Type;
 
 export const QuestionOption = Schema.Struct({
   label: NonBlankString,
-  description: Schema.optionalKey(Schema.String),
+  description: Schema.optional(Schema.String),
 });
 export type QuestionOption = typeof QuestionOption.Type;
 
 export const QuestionItem = Schema.Struct({
   id: NonBlankString,
-  header: Schema.optionalKey(NonBlankString),
+  header: Schema.optional(NonBlankString),
   question: NonBlankString,
   options: Schema.Array(QuestionOption),
   multiSelect: Schema.Boolean,
@@ -85,7 +85,7 @@ export const DefaultFalse = Schema.Boolean.pipe(
 export const ApprovalPrompt = Schema.TaggedStruct("Approval", {
   toolName: NonBlankString,
   input: Schema.Unknown,
-  alwaysAllow: Schema.optionalKey(AlwaysAllowOffer),
+  alwaysAllow: Schema.optional(AlwaysAllowOffer),
   /** Whether a reason for denying reaches the bot; ACP has no field for one. */
   takesDenyReason: DefaultFalse,
 });
@@ -114,14 +114,14 @@ export const ApprovalAllowAlways = Schema.TaggedStruct("AllowAlways", {});
 export type ApprovalAllowAlways = typeof ApprovalAllowAlways.Type;
 
 export const ApprovalDeny = Schema.TaggedStruct("Deny", {
-  reason: Schema.optionalKey(NonBlankString),
+  reason: Schema.optional(NonBlankString),
 });
 export type ApprovalDeny = typeof ApprovalDeny.Type;
 
 export const QuestionAnswer = Schema.Struct({
   questionId: NonBlankString,
   selectedLabels: Schema.Array(NonBlankString),
-  freeText: Schema.optionalKey(Schema.String),
+  freeText: Schema.optional(Schema.String),
 });
 export type QuestionAnswer = typeof QuestionAnswer.Type;
 
@@ -137,7 +137,7 @@ export const PlanApprove = Schema.TaggedStruct("ApprovePlan", {});
 export type PlanApprove = typeof PlanApprove.Type;
 
 export const PlanKeepPlanning = Schema.TaggedStruct("KeepPlanning", {
-  feedback: Schema.optionalKey(NonBlankString),
+  feedback: Schema.optional(NonBlankString),
 });
 export type PlanKeepPlanning = typeof PlanKeepPlanning.Type;
 

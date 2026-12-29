@@ -1,7 +1,8 @@
 import { Context, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import { McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { NonBlankString } from "../harness/schema.ts";
-import { Orchestrator, type DelegationReply } from "../orchestrator/Orchestrator.ts";
+import type { DelegationReply } from "../orchestrator/delegation.ts";
+import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { botSettings, sharedRoleOf } from "../orchestrator/roles.ts";
 import {
   BotActor,

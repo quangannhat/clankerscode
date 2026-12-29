@@ -1,10 +1,10 @@
+import { MemoryStore } from "../testing/orchestrator.ts";
 import { describe, expect, it } from "vitest";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { NonBlankString } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { type JiraIssueDetail, JiraKey } from "../rpc/jira.ts";
 import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
 import { importJiraIssues } from "./JiraImport.ts";
@@ -49,7 +49,7 @@ const viewed = () =>
   jira.calls.filter((call) => call.startsWith("view ")).map((call) => call.slice(5));
 
 const OrchestratorLive = Orchestrator.layer.pipe(
-  Layer.provide(OrchestratorStore.layerMemory),
+  Layer.provide(MemoryStore),
   Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
 );
 

@@ -1,7 +1,7 @@
 import { Effect, Predicate, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
-import type { AcpProcess } from "./AcpAdapter.ts";
+import type { AcpProcess } from "./acpConnection.ts";
 import { NonBlankString, OpenCodeForkRequest, SessionId, type TurnRequest } from "./schema.ts";
 
 const request: TurnRequest = {

@@ -1,15 +1,15 @@
+import { MemoryStore } from "../testing/orchestrator.ts";
 import { describe, expect, it } from "vitest";
 import { Layer, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { makeWebHandler } from "../testing/webHandler.ts";
 import { isForeignRequest } from "./localOnly.ts";
 
 const makeTestApp = () =>
   makeWebHandler(
     Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(MemoryStore),
       Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
     ),
   );

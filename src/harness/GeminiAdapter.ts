@@ -1,14 +1,8 @@
 import { Effect, Layer } from "effect";
 import { ChildProcessSpawner } from "effect/process";
-import { makeAcpAdapter, spawnAcpCommand, type AcpHarness, type AcpSpawnFn } from "./AcpAdapter.ts";
+import { makeAcpAdapter } from "./AcpAdapter.ts";
+import { spawnAcpCommand, type AcpHarness, type AcpSpawnFn } from "./acpConnection.ts";
 import { HarnessAdapter } from "./HarnessAdapter.ts";
-
-export {
-  spawnAcpCommand,
-  isTrustedAcpToolTitle,
-  type AcpProcess,
-  type AcpSpawnFn,
-} from "./AcpAdapter.ts";
 
 export const spawnAcpProcess = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],

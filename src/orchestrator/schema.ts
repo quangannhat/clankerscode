@@ -66,8 +66,8 @@ export const LocalTaskSource = Schema.TaggedStruct("Local", {});
 export const ExternalTaskSource = Schema.TaggedStruct("External", {
   provider: ExternalTaskProvider,
   externalKey: NonBlankString,
-  url: Schema.optionalKey(NonBlankString),
-  syncedAt: Schema.optionalKey(Schema.Finite),
+  url: Schema.optional(NonBlankString),
+  syncedAt: Schema.optional(Schema.Finite),
 });
 export const TaskSource = Schema.Union([LocalTaskSource, ExternalTaskSource]);
 export type TaskSource = typeof TaskSource.Type;
@@ -118,7 +118,7 @@ export const WorkTask = Schema.Struct({
   description: Schema.String,
   status: WorkTaskStatus,
   source: TaskSource,
-  assignedBotId: Schema.optionalKey(BotId),
+  assignedBotId: Schema.optional(BotId),
   /** Latest report: what the working bot wrote itself, else its run's final answer. */
   details: Schema.String,
   /** Append-only history; rows persisted before it existed decode to `[]`. */
@@ -131,28 +131,28 @@ export type WorkTask = typeof WorkTask.Type;
 export const CreateWorkTaskInput = Schema.Struct({
   projectId: ProjectId,
   title: NonBlankString,
-  description: Schema.optionalKey(Schema.String),
-  source: Schema.optionalKey(TaskSource),
+  description: Schema.optional(Schema.String),
+  source: Schema.optional(TaskSource),
 });
 export type CreateWorkTaskInput = typeof CreateWorkTaskInput.Type;
 
 /** A progress report on a work task (what bots send through `update_work_task`). */
 export const UpdateWorkTaskInput = Schema.Struct({
   id: WorkTaskId,
-  status: Schema.optionalKey(WorkTaskStatus),
+  status: Schema.optional(WorkTaskStatus),
   /** Replaces the current report. */
-  details: Schema.optionalKey(Schema.String),
+  details: Schema.optional(Schema.String),
   /** Appended to the activity log as a `Note`. */
-  note: Schema.optionalKey(NonBlankString),
+  note: Schema.optional(NonBlankString),
 });
 export type UpdateWorkTaskInput = typeof UpdateWorkTaskInput.Type;
 
 export const DispatchWorkTaskInput = Schema.Struct({
   workTaskId: WorkTaskId,
   botId: BotId,
-  note: Schema.optionalKey(NonBlankString),
+  note: Schema.optional(NonBlankString),
   /** `resume` unless said otherwise. */
-  session: Schema.optionalKey(SessionChoice),
+  session: Schema.optional(SessionChoice),
 });
 export type DispatchWorkTaskInput = typeof DispatchWorkTaskInput.Type;
 
@@ -166,7 +166,7 @@ export const SendBotMessageInput = Schema.Struct({
   fromBotId: BotId,
   toBotId: BotId,
   message: NonBlankString,
-  workTaskId: Schema.optionalKey(WorkTaskId),
+  workTaskId: Schema.optional(WorkTaskId),
 });
 export type SendBotMessageInput = typeof SendBotMessageInput.Type;
 
@@ -237,7 +237,7 @@ export const BotSharedRole = Schema.TaggedStruct("Shared", { roleId: RoleId });
 export const BotOwnRole = Schema.TaggedStruct("Own", {
   mode: PermissionMode,
   workerSetup: WorkerSetup,
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  systemPrompt: Schema.optional(NonBlankString),
 });
 export const BotRole = Schema.Union([BotSharedRole, BotOwnRole]);
 export type BotRole = typeof BotRole.Type;
@@ -251,10 +251,10 @@ export const BotConfig = Schema.Struct({
   projectId: ProjectId,
   name: NonBlankString,
   target: HarnessTarget,
-  cwd: Schema.optionalKey(NonBlankString),
+  cwd: Schema.optional(NonBlankString),
   role: BotRole,
   /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
-  avatarSeed: Schema.optionalKey(NonBlankString),
+  avatarSeed: Schema.optional(NonBlankString),
   /** Written by the bot (`update_notes`) and the user alike. */
   notes: BotNotes.pipe(Schema.withDecodingDefaultKey(Effect.succeed(""))),
 });
@@ -308,12 +308,12 @@ export const ChatSession = Schema.Struct({
   cwd: NonBlankString,
   mode: PermissionMode,
   setup: SessionSetup.pipe(Schema.withDecodingDefaultKey(Effect.succeed("full"))),
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  systemPrompt: Schema.optional(NonBlankString),
   /** The bot's notes as this conversation last saw them; unset until its first turn. */
-  notesSeen: Schema.optionalKey(BotNotes),
-  contextUsage: Schema.optionalKey(ContextUsage),
+  notesSeen: Schema.optional(BotNotes),
+  contextUsage: Schema.optional(ContextUsage),
   /** Present when this one-off chat was forked from another conversation. */
-  forkedFrom: Schema.optionalKey(ForkOrigin),
+  forkedFrom: Schema.optional(ForkOrigin),
   /** Conversation-scoped always-allow grants; cleared when the conversation resets or switches harness. */
   grants: Schema.Array(SessionGrant).pipe(
     Schema.withConstructorDefault(Effect.succeed([])),
@@ -329,7 +329,7 @@ export type ChatSession = typeof ChatSession.Type;
 
 export const ForkChatSessionInput = Schema.Struct({
   chatSessionId: ChatSessionId,
-  title: Schema.optionalKey(NonBlankString),
+  title: Schema.optional(NonBlankString),
 });
 export type ForkChatSessionInput = typeof ForkChatSessionInput.Type;
 
@@ -338,7 +338,7 @@ export const CreateChatSessionInput = Schema.Struct({
   title: NonBlankString,
   target: HarnessTarget,
   mode: PermissionMode,
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  systemPrompt: Schema.optional(NonBlankString),
 });
 export type CreateChatSessionInput = typeof CreateChatSessionInput.Type;
 
@@ -357,7 +357,7 @@ export const UpdateBotInput = Schema.Struct({
   botId: BotId,
   name: NonBlankString,
   target: HarnessTarget,
-  notes: Schema.optionalKey(BotNotesEdit),
+  notes: Schema.optional(BotNotesEdit),
 });
 export type UpdateBotInput = typeof UpdateBotInput.Type;
 
@@ -383,7 +383,7 @@ export const PendingApprovalRequest = Schema.Struct({
   owner: ApprovalOwner,
   toolName: NonBlankString,
   input: Schema.Unknown,
-  alwaysAllow: Schema.optionalKey(AlwaysAllowOffer),
+  alwaysAllow: Schema.optional(AlwaysAllowOffer),
   takesDenyReason: DefaultFalse,
 });
 export type PendingApprovalRequest = typeof PendingApprovalRequest.Type;
@@ -416,7 +416,7 @@ export type PendingRequest = typeof PendingRequest.Type;
 export const TaskBotOwner = Schema.TaggedStruct("Bot", {
   botId: BotId,
   /** Orchestrator session this run executed in; omitted only for pre-session legacy rows. */
-  chatSessionId: Schema.optionalKey(ChatSessionId),
+  chatSessionId: Schema.optional(ChatSessionId),
 });
 export const TaskOneOffOwner = Schema.TaggedStruct("OneOff", {
   chatSessionId: ChatSessionId,
@@ -426,13 +426,13 @@ export type TaskOwner = typeof TaskOwner.Type;
 
 export const TaskRunning = Schema.TaggedStruct("Running", {
   prompt: NonBlankString,
-  sessionId: Schema.optionalKey(SessionId),
+  sessionId: Schema.optional(SessionId),
 });
 
 export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
   prompt: NonBlankString,
   approvals: Schema.NonEmptyArray(PendingRequest),
-  sessionId: Schema.optionalKey(SessionId),
+  sessionId: Schema.optional(SessionId),
 });
 
 export const TaskDone = Schema.TaggedStruct("Done", {
@@ -441,20 +441,20 @@ export const TaskDone = Schema.TaggedStruct("Done", {
   /** Where the final answer starts in `output`: the text after the last tool call. */
   answerStart: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
   sessionId: SessionId,
-  costUsd: Schema.optionalKey(Schema.Finite),
+  costUsd: Schema.optional(Schema.Finite),
 });
 
 export const TaskFailed = Schema.TaggedStruct("Failed", {
   prompt: NonBlankString,
   error: Schema.String,
   output: Schema.String,
-  sessionId: Schema.optionalKey(SessionId),
+  sessionId: Schema.optional(SessionId),
 });
 
 export const TaskCancelled = Schema.TaggedStruct("Cancelled", {
   prompt: NonBlankString,
   output: Schema.String,
-  sessionId: Schema.optionalKey(SessionId),
+  sessionId: Schema.optional(SessionId),
 });
 
 export const TaskState = Schema.Union([
@@ -498,7 +498,7 @@ export const formatToolInput = (input: unknown): ClippedText => {
 
 export const ToolCallRunning = Schema.TaggedStruct("Running", {});
 export const ToolCallSucceeded = Schema.TaggedStruct("Succeeded", {
-  detail: Schema.optionalKey(ClippedText),
+  detail: Schema.optional(ClippedText),
 });
 export const ToolCallFailed = Schema.TaggedStruct("Failed", {
   error: ClippedText,
@@ -541,9 +541,9 @@ export const TaskRecord = Schema.Struct({
   owner: TaskOwner,
   state: TaskState,
   /** Number of tool calls recorded for this run; set once the run ends. */
-  toolCount: Schema.optionalKey(Schema.Int),
+  toolCount: Schema.optional(Schema.Int),
   /** Set on turns copied into a fork from its source conversation. */
-  inheritedFrom: Schema.optionalKey(InheritedTurnOrigin),
+  inheritedFrom: Schema.optional(InheritedTurnOrigin),
 });
 export type TaskRecord = typeof TaskRecord.Type;
 

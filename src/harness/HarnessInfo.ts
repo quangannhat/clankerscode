@@ -1,6 +1,6 @@
 import { Clock, Context, Deferred, Effect, Exit, Layer, Match, Predicate, Ref } from "effect";
 import { ChildProcessSpawner } from "effect/process";
-import type { AcpSpawnFn } from "./AcpAdapter.ts";
+import type { AcpSpawnFn } from "./acpConnection.ts";
 import { probeAcpCommands, probeGeminiModels, probeOpenCodeModels } from "./acpInfo.ts";
 import { probeClaudeCommands, probeClaudeModels, probeClaudeUsage } from "./claudeInfo.ts";
 import {

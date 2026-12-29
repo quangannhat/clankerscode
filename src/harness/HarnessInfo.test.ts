@@ -20,7 +20,8 @@ import {
   resolveEffectiveThinking,
   usageWarningsOf,
 } from "./controlsSchema.ts";
-import type { AcpProcess, SessionSetupResult } from "./AcpAdapter.ts";
+import type { SessionSetupResult } from "./AcpAdapter.ts";
+import type { AcpProcess } from "./acpConnection.ts";
 import {
   decodeAcpCommands,
   decodeGeminiModels,

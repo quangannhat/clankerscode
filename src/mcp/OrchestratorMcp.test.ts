@@ -1,3 +1,4 @@
+import { MemoryStore } from "../testing/orchestrator.ts";
 import { describe, expect, it } from "vitest";
 import { Context, Deferred, Effect, Layer, Predicate, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
@@ -10,7 +11,6 @@ import {
   type TurnRequest,
 } from "../harness/schema.ts";
 import { Orchestrator, OrchestratorMcpUrl } from "../orchestrator/Orchestrator.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { BotConfig, ProjectConfig, UserActor } from "../orchestrator/schema.ts";
 import { makeWebHandler } from "../testing/webHandler.ts";
 import { ORCHESTRATOR_MCP_TOOLS, RUN_ID_HEADER } from "./names.ts";
@@ -141,7 +141,7 @@ describe("Orchestrator MCP endpoint", () => {
       });
       const ctx = yield* Layer.build(
         Orchestrator.layer.pipe(
-          Layer.provide(OrchestratorStore.layerMemory),
+          Layer.provide(MemoryStore),
           Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
           Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
         ),
@@ -347,7 +347,7 @@ describe("Orchestrator MCP endpoint", () => {
     const program = Effect.gen(function* () {
       const ctx = yield* Layer.build(
         Orchestrator.layer.pipe(
-          Layer.provide(OrchestratorStore.layerMemory),
+          Layer.provide(MemoryStore),
           Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
           Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
         ),

@@ -1,5 +1,6 @@
 import type { ChildProcessSpawner } from "effect/process";
-import { makeAcpAdapter, spawnAcpCommand, type AcpHarness, type AcpSpawnFn } from "./AcpAdapter.ts";
+import { makeAcpAdapter } from "./AcpAdapter.ts";
+import { spawnAcpCommand, type AcpHarness, type AcpSpawnFn } from "./acpConnection.ts";
 import type { HarnessAdapter } from "./HarnessAdapter.ts";
 
 export const spawnOpenCode = (

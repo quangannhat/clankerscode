@@ -1,3 +1,4 @@
+import { MemoryStore } from "../testing/orchestrator.ts";
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
 import { Effect, Fiber, Layer, Schema, Stream } from "effect";
@@ -17,7 +18,6 @@ import {
 } from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { BotConfig, ProjectConfig, TaskId } from "../orchestrator/schema.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
 import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
 import { fakeRoutines } from "../testing/fakeRoutines.ts";
@@ -62,7 +62,7 @@ describe("OrchestratorRpcs", () => {
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
-      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(MemoryStore),
       Layer.provide(fakeAdapter),
       Layer.provide(NodeServices.layer),
     );
@@ -133,7 +133,7 @@ describe("OrchestratorRpcs", () => {
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
-      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(MemoryStore),
       Layer.provide(fakeAdapter),
       Layer.provide(NodeServices.layer),
     );
@@ -226,7 +226,7 @@ describe("OrchestratorRpcs", () => {
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
-      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(MemoryStore),
       Layer.provide(fakeAdapter),
       Layer.provide(NodeServices.layer),
     );

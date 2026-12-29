@@ -1,216 +1,254 @@
-import { Match, Predicate } from "effect";
+import { Clock, Deferred, Effect, Match, Predicate } from "effect";
+import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
   ClaudeForkRequest,
-  ClaudeTarget,
+  type ForkRequest,
   GeminiForkRequest,
-  GeminiTarget,
   NonBlankString,
   OpenCodeForkRequest,
-  OpenCodeTarget,
-  type ForkRequest,
-  type HarnessTarget,
   type SessionId,
 } from "../harness/schema.ts";
 import {
+  type BotId,
   type BotSessionOwner,
   ChatSession,
-  type ChatSessionId,
+  ChatSessionArchived,
+  ChatSessionBusy,
+  ChatSessionId,
+  ChatSessionNotForkable,
+  ChatSessionUpdated,
+  type ForkChatSessionInput,
+  ForkChatSessionResult,
   ForkedFromBot,
   ForkedFromOneOff,
+  ForkFailed,
   InheritedTurnOrigin,
   OneOffSessionOwner,
+  type OrchestratorError,
   TaskCancelled,
   TaskDone,
   TaskFailed,
   TaskId,
   TaskOneOffOwner,
   TaskRecord,
-  type ForkOrigin,
   type TaskState,
+  TaskUpdated,
 } from "./schema.ts";
+import { botIdOfOwner, type Sessions, withTargetSessionId } from "./sessions.ts";
+import { isTerminalTaskState, refuse, type State } from "./state.ts";
 
-export type ForkableSessionOwner = typeof BotSessionOwner.Type | typeof OneOffSessionOwner.Type;
+type ForkableSessionOwner = typeof BotSessionOwner.Type | typeof OneOffSessionOwner.Type;
 
-export const withTargetSessionId = (target: HarnessTarget, sessionId: SessionId): HarnessTarget =>
-  Match.type<HarnessTarget>().pipe(
-    Match.tagsExhaustive({
-      Claude: (t) => ClaudeTarget.make({ ...t, sessionId }),
-      Gemini: (t) => GeminiTarget.make({ ...t, sessionId }),
-      OpenCode: (t) => OpenCodeTarget.make({ ...t, sessionId }),
-    }),
-  )(target);
-
-export const defaultForkTitle = (sourceName: NonBlankString): NonBlankString =>
-  NonBlankString.make(`Fork of ${sourceName}`);
-
-export const buildForkRequest = (params: {
-  readonly target: HarnessTarget;
-  readonly sessionId: SessionId;
-  readonly cwd: NonBlankString;
+/** A conversation with a harness session to fork, and what to call it and its fork. */
+interface ForkSource {
+  readonly session: ChatSession;
+  readonly owner: ForkableSessionOwner;
+  readonly name: NonBlankString;
   readonly title: NonBlankString;
-  readonly systemPrompt: NonBlankString | undefined;
-}): ForkRequest =>
-  Match.type<HarnessTarget>().pipe(
-    Match.tagsExhaustive({
-      Claude: () =>
-        ClaudeForkRequest.make({
-          sessionId: params.sessionId,
-          cwd: params.cwd,
-          title: params.title,
-        }),
-      Gemini: () =>
-        Predicate.isNotUndefined(params.systemPrompt)
-          ? GeminiForkRequest.make({
-              sessionId: params.sessionId,
-              cwd: params.cwd,
-              systemPrompt: params.systemPrompt,
-            })
-          : GeminiForkRequest.make({
-              sessionId: params.sessionId,
-              cwd: params.cwd,
-            }),
-      OpenCode: () => OpenCodeForkRequest.make({ sessionId: params.sessionId, cwd: params.cwd }),
-    }),
-  )(params.target);
+}
 
-export const buildForkOrigin = (
-  sourceSessionId: ChatSessionId,
-  owner: ForkableSessionOwner,
-  sourceName: NonBlankString,
-  forkedAt: number,
-): ForkOrigin =>
-  Match.type<ForkableSessionOwner>().pipe(
+const forkRequestOf = ({ session, title }: ForkSource, sessionId: SessionId): ForkRequest => {
+  const { cwd, systemPrompt } = session;
+  return Match.value(session.target).pipe(
     Match.tagsExhaustive({
-      Bot: ({ botId }) =>
-        ForkedFromBot.make({
-          sourceSessionId,
-          sourceBotId: botId,
-          sourceName,
-          forkedAt,
-        }),
-      OneOff: () =>
-        ForkedFromOneOff.make({
-          sourceSessionId,
-          sourceName,
-          forkedAt,
-        }),
+      Claude: () => ClaudeForkRequest.make({ sessionId, cwd, title }),
+      Gemini: () => GeminiForkRequest.make({ sessionId, cwd, systemPrompt }),
+      OpenCode: () => OpenCodeForkRequest.make({ sessionId, cwd }),
     }),
-  )(owner);
+  );
+};
 
 /**
  * Builds the new one-off `ChatSession` for a fork. Inherits model, folder,
  * permission mode, system prompt, and context usage, but drops bot identity
  * and `notesSeen` so the fork never receives or updates bot notes.
  */
-export const buildForkedChatSession = (params: {
-  readonly id: ChatSessionId;
-  readonly source: ChatSession;
-  readonly sourceOwner: ForkableSessionOwner;
-  readonly sourceName: NonBlankString;
-  readonly title: NonBlankString;
-  readonly forkedSessionId: SessionId;
-  readonly now: number;
-}): ChatSession => {
-  const { id, source, sourceOwner, sourceName, title, forkedSessionId, now } = params;
-  const base = {
+export const buildForkedChatSession = (
+  id: ChatSessionId,
+  { session, owner, name: sourceName, title }: ForkSource,
+  forkedSessionId: SessionId,
+  now: number,
+): ChatSession => {
+  const origin = { sourceSessionId: session.id, sourceName, forkedAt: now };
+  return ChatSession.make({
     id,
-    projectId: source.projectId,
+    projectId: session.projectId,
     owner: OneOffSessionOwner.make({ title }),
-    target: withTargetSessionId(source.target, forkedSessionId),
-    cwd: source.cwd,
+    target: withTargetSessionId(session.target, forkedSessionId),
+    cwd: session.cwd,
     // An approved plan and always-allow grants belong to the source conversation only.
-    mode: source.planApproved ? ("plan" as const) : source.mode,
-    setup: "full" as const,
-    forkedFrom: buildForkOrigin(source.id, sourceOwner, sourceName, now),
+    mode: session.planApproved ? "plan" : session.mode,
+    setup: "full",
+    systemPrompt: session.systemPrompt,
+    contextUsage: session.contextUsage,
+    forkedFrom:
+      owner._tag === "Bot"
+        ? ForkedFromBot.make({ ...origin, sourceBotId: owner.botId })
+        : ForkedFromOneOff.make(origin),
     archived: false,
     createdAt: now,
     updatedAt: now,
-  };
-  const systemPrompt = source.systemPrompt;
-  const contextUsage = source.contextUsage;
-  if (Predicate.isNotUndefined(systemPrompt) && Predicate.isNotUndefined(contextUsage)) {
-    return ChatSession.make({ ...base, systemPrompt, contextUsage });
-  }
-  if (Predicate.isNotUndefined(systemPrompt)) {
-    return ChatSession.make({ ...base, systemPrompt });
-  }
-  if (Predicate.isNotUndefined(contextUsage)) {
-    return ChatSession.make({ ...base, contextUsage });
-  }
-  return ChatSession.make(base);
+  });
 };
 
 /**
  * Copies a terminal turn state for a fork snapshot. Omits `costUsd` on `Done`
  * so spending is never double-counted across original and forked conversations.
  */
-const copyTaskStateForFork = (state: TaskState): TaskState =>
-  Match.type<TaskState>().pipe(
+const copyTaskStateForFork = (state: TaskState): TaskState => {
+  const unfinished = ({ prompt, sessionId }: TaskState) =>
+    TaskCancelled.make({ prompt, output: "", sessionId });
+  return Match.value(state).pipe(
     Match.tagsExhaustive({
-      Done: (s) =>
-        TaskDone.make({
-          prompt: s.prompt,
-          output: s.output,
-          answerStart: s.answerStart,
-          sessionId: s.sessionId,
-        }),
-      Failed: (s) =>
-        Predicate.isNotUndefined(s.sessionId)
-          ? TaskFailed.make({
-              prompt: s.prompt,
-              error: s.error,
-              output: s.output,
-              sessionId: s.sessionId,
-            })
-          : TaskFailed.make({
-              prompt: s.prompt,
-              error: s.error,
-              output: s.output,
-            }),
-      Cancelled: (s) =>
-        Predicate.isNotUndefined(s.sessionId)
-          ? TaskCancelled.make({
-              prompt: s.prompt,
-              output: s.output,
-              sessionId: s.sessionId,
-            })
-          : TaskCancelled.make({
-              prompt: s.prompt,
-              output: s.output,
-            }),
-      Running: (s) =>
-        Predicate.isNotUndefined(s.sessionId)
-          ? TaskCancelled.make({ prompt: s.prompt, output: "", sessionId: s.sessionId })
-          : TaskCancelled.make({ prompt: s.prompt, output: "" }),
-      WaitingApproval: (s) =>
-        Predicate.isNotUndefined(s.sessionId)
-          ? TaskCancelled.make({ prompt: s.prompt, output: "", sessionId: s.sessionId })
-          : TaskCancelled.make({ prompt: s.prompt, output: "" }),
+      Done: (s) => TaskDone.make({ ...s, costUsd: undefined }),
+      Failed: (s) => TaskFailed.make(s),
+      Cancelled: (s) => TaskCancelled.make(s),
+      Running: unfinished,
+      WaitingApproval: unfinished,
     }),
-  )(state);
+  );
+};
 
 /**
- * Snapshots a turn from `source` onto `forkSessionId` with a derived `fork-*`
- * ID (never consuming the `task-N` counter or matching work-task dispatch IDs).
+ * Snapshots a turn onto `forkId` with a derived `fork-*` ID (never consuming
+ * the `task-N` counter or matching work-task dispatch IDs).
  */
-export const copyTaskForFork = (params: {
-  readonly forkSessionId: ChatSessionId;
-  readonly index: number;
-  readonly sourceTask: TaskRecord;
-  readonly sourceSessionId: ChatSessionId;
-  readonly sourceName: NonBlankString;
-  readonly toolCount: number;
-}): TaskRecord =>
+const copyTaskForFork = (
+  forkId: ChatSessionId,
+  index: number,
+  source: ForkSource,
+  task: TaskRecord,
+  toolCount: number,
+): TaskRecord =>
   TaskRecord.make({
-    id: TaskId.make(`fork-${params.forkSessionId}-${params.index + 1}`),
-    owner: TaskOneOffOwner.make({ chatSessionId: params.forkSessionId }),
-    state: copyTaskStateForFork(params.sourceTask.state),
-    toolCount: params.toolCount,
+    id: TaskId.make(`fork-${forkId}-${index + 1}`),
+    owner: TaskOneOffOwner.make({ chatSessionId: forkId }),
+    state: copyTaskStateForFork(task.state),
+    toolCount,
     inheritedFrom:
-      params.sourceTask.inheritedFrom ??
+      task.inheritedFrom ??
       InheritedTurnOrigin.make({
-        sourceTaskId: params.sourceTask.id,
-        sourceSessionId: params.sourceSessionId,
-        sourceName: params.sourceName,
+        sourceTaskId: task.id,
+        sourceSessionId: source.session.id,
+        sourceName: source.name,
       }),
   });
+
+export const makeForking = Effect.fnUntraced(function* (
+  state: State,
+  sessions: Sessions,
+  scheduleDrain: (botId: BotId) => Effect.Effect<void>,
+) {
+  const { store } = state;
+  const { forkSession } = yield* HarnessAdapter;
+
+  /**
+   * A finished run keeps its session busy until its harness process has closed, which takes a
+   * few seconds when the process ignores SIGTERM. Runs still working are not waited for.
+   */
+  const waitForClosingRun = Effect.fnUntraced(function* (id: ChatSessionId) {
+    const taskId = state.activeSessionRuns.get(id);
+    if (Predicate.isUndefined(taskId)) return;
+    const task = state.tasks.get(taskId);
+    const completion = state.completions.get(taskId);
+    if (Predicate.isUndefined(task) || Predicate.isUndefined(completion)) return;
+    if (isTerminalTaskState(task.state)) yield* Deferred.await(completion);
+  });
+
+  /** Checks the source can be forked now, applying any bot or role edits it has yet to follow. */
+  const prepare = Effect.fnUntraced(function* (
+    input: ForkChatSessionInput,
+    done: Deferred.Deferred<void>,
+  ) {
+    const { chatSessionId } = input;
+    const { archived, owner, ...rest } = yield* state.getChatSession(chatSessionId);
+    if (archived) return yield* refuse(new ChatSessionArchived({ chatSessionId }));
+    if (owner._tag === "WorkTask") {
+      return yield* refuse(new ChatSessionNotForkable({ chatSessionId, reason: "worker_session" }));
+    }
+    if (owner._tag === "Bot") yield* state.failIfBotBusy(owner.botId);
+    const name = owner._tag === "Bot" ? (yield* state.getBot(owner.botId)).name : owner.title;
+    yield* state.failIfSessionBusy(chatSessionId);
+    const turns = Array.from(state.tasks.values()).filter(
+      (task) => task.owner.chatSessionId === chatSessionId,
+    );
+    const active = turns.find((task) => !isTerminalTaskState(task.state));
+    if (Predicate.isNotUndefined(active)) {
+      return yield* refuse(new ChatSessionBusy({ chatSessionId, activeTaskId: active.id }));
+    }
+    const session = yield* sessions.followBotRole({ archived, owner, ...rest });
+    const { sessionId } = session.target;
+    if (Predicate.isUndefined(sessionId)) {
+      return yield* refuse(
+        new ChatSessionNotForkable({ chatSessionId, reason: "no_harness_session" }),
+      );
+    }
+    if (Predicate.isUndefined(forkSession)) {
+      const message = "Harness adapter does not support forking";
+      return yield* refuse(new ForkFailed({ chatSessionId, message }));
+    }
+    const title = input.title ?? NonBlankString.make(`Fork of ${name}`);
+    const source: ForkSource = { session, owner, name, title };
+    const history = yield* Effect.forEach(turns, (task) =>
+      Effect.map(store.loadTaskTrace(task.id), (traces) => ({ task, traces })),
+    );
+    sessions.forking.set(chatSessionId, done);
+    return { source, history, forkHarness: forkSession(forkRequestOf(source, sessionId)) };
+  });
+
+  const saveFork = Effect.fnUntraced(function* (
+    source: ForkSource,
+    history: Effect.Success<ReturnType<typeof prepare>>["history"],
+    forkedSessionId: SessionId,
+  ) {
+    const id = ChatSessionId.make(`sess-${state.nextChatSessionNumber()}`);
+    const now = yield* Clock.currentTimeMillis;
+    const session = buildForkedChatSession(id, source, forkedSessionId, now);
+    const copies = history.map(({ task, traces }, index) => ({
+      task: copyTaskForFork(id, index, source, task, traces.length),
+      traces,
+    }));
+    const copiedTasks = copies.map((copy) => copy.task);
+    yield* store.saveForkedChatSession(session, copies);
+    state.chatSessions.set(id, session);
+    for (const task of copiedTasks) {
+      state.tasks.set(task.id, task);
+      state.settledRuns.add(task.id);
+    }
+    yield* state.publish(ChatSessionUpdated.make({ session }));
+    for (const task of copiedTasks) yield* state.publish(TaskUpdated.make({ task }));
+    return ForkChatSessionResult.make({ session, copiedTasks });
+  }, Effect.uninterruptible);
+
+  return Effect.fn("Orchestrator.forkChatSession")(function* (
+    input: ForkChatSessionInput,
+  ): Effect.fn.Return<ForkChatSessionResult, OrchestratorError> {
+    const { chatSessionId } = input;
+    yield* waitForClosingRun(chatSessionId);
+    const done = yield* Deferred.make<void>();
+    // The harness forks outside `sessionLock`; until it's done the source counts as being forked.
+    return yield* Effect.gen(function* () {
+      const { source, history, forkHarness } = yield* sessions.whenNotForking(
+        () => [chatSessionId],
+        prepare(input, done),
+      );
+      const forkedSessionId = yield* forkHarness.pipe(
+        Effect.mapError(({ reason }) =>
+          refuse(new ForkFailed({ chatSessionId, message: reason.message })),
+        ),
+      );
+      return yield* state.sessionLock.withPermits(1)(saveFork(source, history, forkedSessionId));
+    }).pipe(
+      // Covers every step, so a fork stopped at any point never leaves its source locked.
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (sessions.forking.get(chatSessionId) === done) sessions.forking.delete(chatSessionId);
+          yield* Deferred.succeed(done, undefined);
+          const owner = state.chatSessions.get(chatSessionId)?.owner;
+          const botId = Predicate.isUndefined(owner) ? undefined : botIdOfOwner(owner);
+          if (Predicate.isNotUndefined(botId)) yield* scheduleDrain(botId);
+        }),
+      ),
+    );
+  });
+});

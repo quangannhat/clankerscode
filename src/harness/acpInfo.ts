@@ -1,19 +1,19 @@
-import { Clock, Duration, Effect, Option, Predicate, Queue, Ref, Schema } from "effect";
+import { Clock, Duration, Effect, Option, Predicate, Queue, Schema } from "effect";
 import {
   choicesOf,
+  decodeConfigOptions,
   decodeSessionSetupResult,
-  failTurnOf,
   findModelConfigOption,
-  isCapabilityAdvertised,
-  startAcp,
   thinkingLevelsOf,
-  waitForResponse,
+  type SessionSetupResult,
+} from "./AcpAdapter.ts";
+import {
+  connectAcp,
+  type AcpConnection,
   type AcpHarness,
   type AcpSpawnFn,
   type JsonRpcFrame,
-  type SessionSetupResult,
-  decodeConfigOptions,
-} from "./AcpAdapter.ts";
+} from "./acpConnection.ts";
 import { redactEmails } from "./claudeInfo.ts";
 import {
   FALLBACK_MODELS,
@@ -74,45 +74,30 @@ const withProbeSession = <A>(
   timeout: Duration.Input,
   use: (session: {
     readonly setup: SessionSetupResult;
-    readonly request: (method: string, params: object) => Effect.Effect<unknown, HarnessError>;
+    readonly request: AcpConnection["request"];
     /** The next message that isn't an answer to a request. */
     readonly nextFrame: Effect.Effect<JsonRpcFrame, unknown>;
-    readonly seenFrames: Effect.Effect<ReadonlyArray<JsonRpcFrame>>;
+    readonly seenFrames: ReadonlyArray<JsonRpcFrame>;
   }) => Effect.Effect<A, HarnessError>,
 ): Effect.Effect<A, NonBlankString> =>
   Effect.gen(function* () {
-    const toTurnFailed = failTurnOf(harness);
-    const { proc, frameQueue, nextId, agentCapabilities } = yield* startAcp(
-      harness,
-      spawnFn,
-      cwd,
-      toTurnFailed,
+    const { can, failTurn, frames, request } = yield* connectAcp(harness, spawnFn, cwd);
+    const seenFrames: Array<JsonRpcFrame> = [];
+    const response = yield* request("session/new", { cwd, mcpServers: [] }, (frame) =>
+      seenFrames.push(frame),
     );
-    const seenRef = yield* Ref.make<ReadonlyArray<JsonRpcFrame>>([]);
-    const request = Effect.fnUntraced(function* (method: string, params: object) {
-      const id = yield* nextId;
-      yield* proc.send({ jsonrpc: "2.0", id, method, params });
-      return yield* waitForResponse(frameQueue, id, proc, toTurnFailed, (frame) =>
-        Ref.update(seenRef, (seen) => [...seen, frame]),
-      );
-    });
-
-    const response = yield* request("session/new", { cwd, mcpServers: [] });
     const setup = yield* decodeSessionSetupResult(response).pipe(
       Effect.mapError(() =>
-        toTurnFailed(`${harness.command} returned an unexpected session/new payload.`),
+        failTurn(`${harness.command} returned an unexpected session/new payload.`),
       ),
     );
     const result = yield* use({
       setup,
       request,
-      nextFrame: Queue.take(frameQueue),
-      seenFrames: Ref.get(seenRef),
+      nextFrame: Queue.take(frames),
+      seenFrames,
     });
-    if (
-      Predicate.isNotUndefined(setup.sessionId) &&
-      isCapabilityAdvertised(agentCapabilities?.sessionCapabilities?.delete)
-    ) {
+    if (Predicate.isNotUndefined(setup.sessionId) && can.delete) {
       yield* request("session/delete", { sessionId: setup.sessionId }).pipe(
         Effect.timeoutOption("1 second"),
         Effect.ignore,
@@ -307,8 +292,8 @@ export const decodeAcpCommands = (raw: unknown, fetchedAt: number): HarnessComma
 
 const commandsInFrame = (frame: JsonRpcFrame): Option.Option<unknown> => {
   if (frame._tag !== "Notification" || frame.method !== "session/update") return Option.none();
-  const update = Predicate.isObject(frame.params?.update) ? frame.params.update : frame.params;
-  return update?.sessionUpdate === "available_commands_update"
+  const update = Predicate.isObject(frame.params.update) ? frame.params.update : frame.params;
+  return update.sessionUpdate === "available_commands_update"
     ? Option.fromUndefinedOr(update.availableCommands)
     : Option.none();
 };
@@ -324,7 +309,7 @@ export const probeAcpCommands = Effect.fn("acpInfo.probeAcpCommands")(function* 
   return yield* withProbeSession(harness, spawnFn, cwd, timeout, ({ seenFrames, nextFrame }) =>
     Effect.gen(function* () {
       // The list is a separate message that can arrive just before or just after the session.
-      const early = (yield* seenFrames).map(commandsInFrame).find(Option.isSome);
+      const early = seenFrames.map(commandsInFrame).find(Option.isSome);
       if (Predicate.isNotUndefined(early)) return decodeAcpCommands(early.value, now);
       const late = yield* nextFrame.pipe(
         Effect.map(commandsInFrame),

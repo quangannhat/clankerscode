@@ -1,3 +1,4 @@
+import { MemoryStore } from "../testing/orchestrator.ts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,6 @@ import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { ProjectConfig } from "../orchestrator/schema.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { type JiraIssueDetail, JiraKey, JiraProjectKey } from "../rpc/jira.ts";
 import { defaultJiraFilter, type JiraFilter } from "../rpc/jiraFilter.ts";
 import { fakeJiraMirror, type FakeJiraState, makeFakeJiraState } from "../testing/fakeJira.ts";
@@ -75,7 +75,7 @@ const projectList = {
 };
 
 const OrchestratorLive = Orchestrator.layer.pipe(
-  Layer.provide(OrchestratorStore.layerMemory),
+  Layer.provide(MemoryStore),
   Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
 );
 

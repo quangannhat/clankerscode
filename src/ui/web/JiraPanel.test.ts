@@ -1,3 +1,4 @@
+import { MemoryStore } from "../../testing/orchestrator.ts";
 import { NodeServices } from "@effect/platform-node";
 import { Effect, Layer, Schedule, Schema, type Scope, Stream } from "effect";
 import { RpcTest } from "effect/rpc";
@@ -9,7 +10,6 @@ import { NonBlankString } from "../../harness/schema.ts";
 import { HarnessAdapter } from "../../harness/HarnessAdapter.ts";
 import { HarnessInfo } from "../../harness/HarnessInfo.ts";
 import { Orchestrator } from "../../orchestrator/Orchestrator.ts";
-import { OrchestratorStore } from "../../orchestrator/Store.ts";
 import { ProjectConfig, ProjectId } from "../../orchestrator/schema.ts";
 import { OrchestratorRpcs } from "../../rpc/OrchestratorRpc.ts";
 import { OrchestratorRpcHandlersLayer } from "../../rpc/OrchestratorRpcHandlers.ts";
@@ -277,7 +277,7 @@ describe("JiraPanel", () => {
       Layer.provide(fakeJiraMirror(makeFakeJiraState())),
       Layer.provide(HarnessInfo.layerTest()),
       Layer.provideMerge(Orchestrator.layer),
-      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(MemoryStore),
       Layer.provide(Layer.succeed(HarnessAdapter, { runTurn: () => Stream.empty })),
       Layer.provide(NodeServices.layer),
     );

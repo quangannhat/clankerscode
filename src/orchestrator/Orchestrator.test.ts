@@ -1,3 +1,17 @@
+import {
+  mainProject,
+  makeBot,
+  claudeBot,
+  geminiBot,
+  orchestratorOver,
+  reply,
+  after,
+  refusal,
+  watchRequests,
+  claudeChat,
+  ask,
+  say,
+} from "../testing/orchestrator.ts";
 import { describe, expect, it } from "vitest";
 import {
   Context,
@@ -13,6 +27,7 @@ import {
   Schema,
   type Scope,
   Stream,
+  References,
 } from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
@@ -20,7 +35,6 @@ import {
   ContextCompacted,
   GeminiModel,
   HarnessError,
-  NonBlankString,
   RateLimitUpdated,
   SessionId,
   SessionReady,
@@ -51,8 +65,8 @@ import {
   QuestionOption,
   QuestionPrompt,
 } from "../harness/userRequests.ts";
-import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator.ts";
-import { OrchestratorStore } from "./Store.ts";
+import { MaxAutoBotTurns, MaxDelegationWait } from "./delegation.ts";
+import { Orchestrator } from "./Orchestrator.ts";
 import {
   ApprovalId,
   BotActor,
@@ -60,49 +74,23 @@ import {
   BotId,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
-  ProjectConfig,
   TaskId,
+  SystemActor,
   UserActor,
-  type OrchestratorEvent,
   type WorkTaskId,
 } from "./schema.ts";
 
-const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
-const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeBotId = Schema.decodeUnknownSync(BotId);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
-const decodeNonBlank = Schema.decodeUnknownSync(NonBlankString);
-
-const mainProject = decodeProject({
-  id: "proj-main",
-  name: "clankerscode",
-  cwd: "/tmp/project",
-});
-
-const claudeBot = decodeBot({
-  id: "bot-claude",
-  projectId: mainProject.id,
-  name: "Claude Reviewer",
-  target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
-});
-
-const geminiBot = decodeBot({
-  id: "bot-gemini",
-  projectId: mainProject.id,
-  name: "Gemini Builder",
-  target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
-  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
-});
 
 describe("Orchestrator", () => {
   it("runs parallel tasks across Claude and Gemini bots and persists sessionId for resume", async () => {
     const requests: Array<TurnRequest> = [];
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         requests.push(request);
         const sessionId = decodeSessionId(`${request.target._tag.toLowerCase()}-sess-1`);
@@ -118,17 +106,9 @@ describe("Orchestrator", () => {
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
-        yield* orch.registerBot(geminiBot);
 
         const [t1, t2] = yield* Effect.all([
           orch.delegateTask({ botId: claudeBot.id, prompt: "Review PR" }),
@@ -137,24 +117,23 @@ describe("Orchestrator", () => {
 
         const [r1, r2] = yield* Effect.all([orch.waitTask(t1), orch.waitTask(t2)]);
 
-        const t3 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Follow up" });
-        const r3 = yield* orch.waitTask(t3);
+        const r3 = yield* ask(claudeBot.id, "Follow up");
 
         return { r1, r2, r3 };
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(result.r1.state._tag).toBe("Done");
-    if (result.r1.state._tag === "Done") {
-      expect(result.r1.state.output).toBe("[Claude] Review PR");
-      expect(result.r1.state.sessionId).toBe(decodeSessionId("claude-sess-1"));
-    }
+    expect(result.r1.state).toMatchObject({
+      _tag: "Done",
+      output: "[Claude] Review PR",
+      sessionId: decodeSessionId("claude-sess-1"),
+    });
 
-    expect(result.r2.state._tag).toBe("Done");
-    if (result.r2.state._tag === "Done") {
-      expect(result.r2.state.output).toBe("[Gemini] Write tests");
-      expect(result.r2.state.sessionId).toBe(decodeSessionId("gemini-sess-1"));
-    }
+    expect(result.r2.state).toMatchObject({
+      _tag: "Done",
+      output: "[Gemini] Write tests",
+      sessionId: decodeSessionId("gemini-sess-1"),
+    });
 
     expect(result.r3.state._tag).toBe("Done");
     expect(requests[0]?.cwd).toBe(mainProject.cwd);
@@ -162,7 +141,7 @@ describe("Orchestrator", () => {
   });
 
   it("bridges interactive approvals via WaitingApproval -> resolveApproval -> Done", async () => {
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request, onApproval) => {
         const sessionId = decodeSessionId("sess-appr");
         return Stream.unwrap(
@@ -172,34 +151,17 @@ describe("Orchestrator", () => {
                   ApprovalPrompt.make({ toolName: "Edit", input: { file: "a.ts" } }),
                 )
               : ApprovalDeny.make({});
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: `decision=${decision._tag}` }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, `decision=${decision._tag}`);
           }),
         );
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
-        const approvalQueue = yield* Queue.unbounded<OrchestratorEvent>();
-        const subFiber = yield* orch.events.pipe(
-          Stream.filter((e) => e._tag === "ApprovalRequested"),
-          Stream.runForEach((e) => Queue.offer(approvalQueue, e)),
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const approvalQueue = yield* watchRequests;
 
         const taskId = yield* orch.delegateTask({
           botId: claudeBot.id,
@@ -207,27 +169,20 @@ describe("Orchestrator", () => {
         });
 
         const reqEvent = yield* Queue.take(approvalQueue);
-        expect(reqEvent._tag).toBe("ApprovalRequested");
-        if (reqEvent._tag === "ApprovalRequested") {
-          const waiting = yield* orch.getTask(taskId);
-          expect(waiting.state._tag).toBe("WaitingApproval");
-          yield* orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({}));
-        }
+        const waiting = yield* orch.getTask(taskId);
+        expect(waiting.state._tag).toBe("WaitingApproval");
+        yield* orch.resolveApproval(reqEvent.id, ApprovalAllow.make({}));
 
         const done = yield* orch.waitTask(taskId);
-        yield* Fiber.interrupt(subFiber);
         return done;
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(result.state._tag).toBe("Done");
-    if (result.state._tag === "Done") {
-      expect(result.state.output).toBe("decision=Allow");
-    }
+    expect(result.state).toMatchObject({ _tag: "Done", output: "decision=Allow" });
   });
 
   it("cancels an in-flight task and transitions state to Cancelled", async () => {
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: () =>
         Stream.unwrap(
           Effect.gen(function* () {
@@ -238,16 +193,9 @@ describe("Orchestrator", () => {
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const cancelled = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(geminiBot);
 
         const taskId = yield* orch.delegateTask({
           botId: geminiBot.id,
@@ -263,7 +211,7 @@ describe("Orchestrator", () => {
   });
 
   it("cancelling during WaitingApproval transitions directly to Cancelled and cleans up approval", async () => {
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (_request, onApproval) =>
         Stream.unwrap(
           Effect.gen(function* () {
@@ -277,33 +225,20 @@ describe("Orchestrator", () => {
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { cancelled, states, resolveAfterCancel } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
         const states: Array<string> = [];
-        const approvalQueue = yield* Queue.unbounded<OrchestratorEvent>();
-        const subFiber = yield* orch.events.pipe(
+        yield* orch.events.pipe(
           Stream.runForEach((e) =>
-            Effect.gen(function* () {
-              if (e._tag === "TaskUpdated") {
-                states.push(e.task.state._tag);
-              }
-              if (e._tag === "ApprovalRequested") {
-                yield* Queue.offer(approvalQueue, e);
-              }
+            Effect.sync(() => {
+              if (e._tag === "TaskUpdated") states.push(e.task.state._tag);
             }),
           ),
           Effect.forkChild,
         );
-        yield* Effect.yieldNow;
+        const approvalQueue = yield* watchRequests;
 
         const taskId = yield* orch.delegateTask({
           botId: claudeBot.id,
@@ -313,12 +248,10 @@ describe("Orchestrator", () => {
         const reqEvent = yield* Queue.take(approvalQueue);
         yield* orch.cancelTask(taskId);
         const cancelled = yield* orch.waitTask(taskId);
-        yield* Fiber.interrupt(subFiber);
 
-        const resolveAfterCancel =
-          reqEvent._tag === "ApprovalRequested"
-            ? yield* Effect.exit(orch.resolveApproval(reqEvent.approval.id, ApprovalAllow.make({})))
-            : undefined;
+        const resolveAfterCancel = yield* Effect.exit(
+          orch.resolveApproval(reqEvent.id, ApprovalAllow.make({})),
+        );
 
         return { cancelled, states, resolveAfterCancel };
       }).pipe(Effect.provide(layer)),
@@ -326,11 +259,11 @@ describe("Orchestrator", () => {
 
     expect(cancelled.state._tag).toBe("Cancelled");
     expect(states).toEqual(["Running", "WaitingApproval", "Cancelled"]);
-    expect(resolveAfterCancel && Exit.isFailure(resolveAfterCancel)).toBe(true);
+    expect(Exit.isFailure(resolveAfterCancel)).toBe(true);
   });
 
   it("maps HarnessError to Failed and enforces typed OrchestratorError cases", async () => {
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: () =>
         Stream.fail(
           new HarnessError({
@@ -339,23 +272,12 @@ describe("Orchestrator", () => {
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { failedTask, dupExit, missingBotExit, missingTaskExit, missingApprExit } =
       await Effect.runPromise(
         Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(mainProject);
-          yield* orch.registerBot(claudeBot);
 
-          const taskId = yield* orch.delegateTask({
-            botId: claudeBot.id,
-            prompt: "Run",
-          });
-          const failedTask = yield* orch.waitTask(taskId);
+          const failedTask = yield* ask(claudeBot.id, "Run");
 
           const dupExit = yield* Effect.exit(orch.registerBot(claudeBot));
           const missingBotExit = yield* Effect.exit(
@@ -370,10 +292,7 @@ describe("Orchestrator", () => {
         }).pipe(Effect.provide(layer)),
       );
 
-    expect(failedTask.state._tag).toBe("Failed");
-    if (failedTask.state._tag === "Failed") {
-      expect(failedTask.state.error).toBe("missing cli");
-    }
+    expect(failedTask.state).toMatchObject({ _tag: "Failed", error: "missing cli" });
 
     const getReasonTag = (
       exit: Exit.Exit<unknown, { readonly reason: { readonly _tag: string } }>,
@@ -394,7 +313,7 @@ describe("Orchestrator", () => {
     const defectSessionId = decodeSessionId("sess-defect");
     let call = 0;
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: () => {
         call += 1;
         if (call === 1) {
@@ -410,40 +329,29 @@ describe("Orchestrator", () => {
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { r1, r2 } = await Effect.runPromise(
       Effect.gen(function* () {
-        const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
+        const r1 = yield* ask(claudeBot.id, "Early exit");
 
-        const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Early exit" });
-        const r1 = yield* orch.waitTask(t1);
-
-        const t2 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Defect" });
-        const r2 = yield* orch.waitTask(t2);
+        const r2 = yield* ask(claudeBot.id, "Defect");
 
         return { r1, r2 };
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(r1.state._tag).toBe("Failed");
-    if (r1.state._tag === "Failed") {
-      expect(r1.state.error).toContain("without TurnCompleted");
-      expect(r1.state.output).toBe("partial-1");
-      expect(r1.state.sessionId).toBe(earlySessionId);
-    }
+    expect(r1.state).toMatchObject({
+      _tag: "Failed",
+      error: expect.stringContaining("without TurnCompleted"),
+      output: "partial-1",
+      sessionId: earlySessionId,
+    });
 
-    expect(r2.state._tag).toBe("Failed");
-    if (r2.state._tag === "Failed") {
-      expect(r2.state.error).toContain("unexpected crash");
-      expect(r2.state.output).toBe("partial-2");
-      expect(r2.state.sessionId).toBe(defectSessionId);
-    }
+    expect(r2.state).toMatchObject({
+      _tag: "Failed",
+      error: expect.stringContaining("unexpected crash"),
+      output: "partial-2",
+      sessionId: defectSessionId,
+    });
   });
 
   it("keeps terminal states immutable and preserves partial output and sessionId on Cancelled", async () => {
@@ -451,14 +359,10 @@ describe("Orchestrator", () => {
     const cancelSessionId = decodeSessionId("sess-cancel-partial");
     const cancelStarted = await Effect.runPromise(Deferred.make<void>());
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         if (request.prompt === "Finish then fail") {
-          return Stream.fromIterable([
-            SessionReady.make({ sessionId: doneSessionId }),
-            TextDelta.make({ text: "final answer" }),
-            TurnCompleted.make({ sessionId: doneSessionId }),
-          ]).pipe(
+          return reply(doneSessionId, "final answer").pipe(
             Stream.concat(
               Stream.fail(
                 new HarnessError({
@@ -486,17 +390,9 @@ describe("Orchestrator", () => {
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { doneTask, afterCancelDone, cancelledTask } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
-        yield* orch.registerBot(geminiBot);
 
         const t1 = yield* orch.delegateTask({
           botId: claudeBot.id,
@@ -520,11 +416,11 @@ describe("Orchestrator", () => {
 
     expect(doneTask.state._tag).toBe("Done");
     expect(afterCancelDone.state._tag).toBe("Done");
-    expect(cancelledTask.state._tag).toBe("Cancelled");
-    if (cancelledTask.state._tag === "Cancelled") {
-      expect(cancelledTask.state.output).toBe("partial-before-cancel");
-      expect(cancelledTask.state.sessionId).toBe(cancelSessionId);
-    }
+    expect(cancelledTask.state).toMatchObject({
+      _tag: "Cancelled",
+      output: "partial-before-cancel",
+      sessionId: cancelSessionId,
+    });
   });
 
   it("publishes a run's native subagents as live activity", async () => {
@@ -533,7 +429,7 @@ describe("Orchestrator", () => {
       _tag: "SubagentUpdated",
       subagent: { id: "sub-1", description: "Find callers", status: "running", totalTokens: 0 },
     });
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: () =>
         Stream.make(SessionReady.make({ sessionId }), update, TurnCompleted.make({ sessionId })),
     });
@@ -541,8 +437,6 @@ describe("Orchestrator", () => {
     const { taskId, seen } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
         const subFiber = yield* orch.events.pipe(
           Stream.filter((e) => e._tag === "TaskSubagentUpdated"),
           Stream.take(1),
@@ -552,14 +446,7 @@ describe("Orchestrator", () => {
         yield* Effect.yieldNow;
         const taskId = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Search" });
         return { taskId, seen: yield* Fiber.join(subFiber) };
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(fakeAdapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
 
     expect(seen).toEqual([{ _tag: "TaskSubagentUpdated", taskId, subagent: update.subagent }]);
@@ -567,7 +454,7 @@ describe("Orchestrator", () => {
 
   it("tracks multiple concurrent approvals and returns to Running only when all resolve", async () => {
     const sessionId = decodeSessionId("sess-parallel-appr");
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (_request, onApproval) =>
         Stream.unwrap(
           Effect.gen(function* () {
@@ -589,34 +476,19 @@ describe("Orchestrator", () => {
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { bothPendingCount, afterFirstState, finalTask } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
-        const approvalIds = yield* Queue.unbounded<ApprovalId>();
-        const subFiber = yield* orch.events.pipe(
-          Stream.filter((e) => e._tag === "ApprovalRequested"),
-          Stream.runForEach((e) =>
-            e._tag === "ApprovalRequested" ? Queue.offer(approvalIds, e.approval.id) : Effect.void,
-          ),
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const approvals = yield* watchRequests;
 
         const taskId = yield* orch.delegateTask({
           botId: claudeBot.id,
           prompt: "Parallel tools",
         });
 
-        const firstId = yield* Queue.take(approvalIds);
-        const secondId = yield* Queue.take(approvalIds);
+        const { id: firstId } = yield* Queue.take(approvals);
+        const { id: secondId } = yield* Queue.take(approvals);
 
         const bothWaiting = yield* orch.getTask(taskId);
         const bothPendingCount =
@@ -629,7 +501,6 @@ describe("Orchestrator", () => {
 
         yield* orch.resolveApproval(secondId, ApprovalDeny.make({}));
         const finalTask = yield* orch.waitTask(taskId);
-        yield* Fiber.interrupt(subFiber);
 
         return { bothPendingCount, afterFirstState, finalTask };
       }).pipe(Effect.provide(layer)),
@@ -640,42 +511,28 @@ describe("Orchestrator", () => {
     if (afterFirstState._tag === "WaitingApproval") {
       expect(afterFirstState.approvals).toHaveLength(1);
     }
-    expect(finalTask.state._tag).toBe("Done");
-    if (finalTask.state._tag === "Done") {
-      expect(finalTask.state.output).toBe("Allow,Deny");
-    }
+    expect(finalTask.state).toMatchObject({ _tag: "Done", output: "Allow,Deny" });
   });
 
   it("enforces single active turn per bot with BotBusy and releases after completion", async () => {
     const gate = await Effect.runPromise(Deferred.make<void>());
     const sessionId = decodeSessionId("sess-busy");
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) =>
         Stream.unwrap(
           Effect.gen(function* () {
             if (request.prompt === "First") {
               yield* Deferred.await(gate);
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: request.prompt }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, request.prompt);
           }),
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { busyExit, secondDone } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
         const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "First" });
         const busyExit = yield* Effect.exit(
@@ -685,8 +542,7 @@ describe("Orchestrator", () => {
         yield* Deferred.succeed(gate, undefined);
         yield* orch.waitTask(t1);
 
-        const t2 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Second after done" });
-        const secondDone = yield* orch.waitTask(t2);
+        const secondDone = yield* ask(claudeBot.id, "Second after done");
         return { busyExit, secondDone };
       }).pipe(Effect.provide(layer)),
     );
@@ -706,31 +562,20 @@ describe("Orchestrator", () => {
     const requests: Array<TurnRequest> = [];
     let seq = 0;
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         requests.push(request);
         seq += 1;
         const sessionId = request.target.sessionId ?? decodeSessionId(`harness-sess-${seq}`);
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: "ok" }),
-          TurnCompleted.make({ sessionId }),
-        ]);
+        return reply(sessionId, "ok");
       },
     });
-
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
 
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
 
-        yield* orch.registerBot(claudeBot);
-        const fullWorkers = decodeBot({
+        const fullWorkers = makeBot({
           ...claudeBot,
           id: "bot-full",
           role: { _tag: "Own", mode: "default", workerSetup: "full" },
@@ -755,7 +600,7 @@ describe("Orchestrator", () => {
           yield* orch.waitTask(taskId);
         });
 
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Chat" }));
+        yield* ask(claudeBot.id, "Chat");
         yield* dispatch(wt1); // 1: the bot's own conversation
         yield* dispatch(wt1, "new"); // 2: a fresh worker
         yield* dispatch(wt1); // 3: back to that worker
@@ -796,57 +641,32 @@ describe("Orchestrator", () => {
     const requests: Array<TurnRequest> = [];
     const botGate = Deferred.makeUnsafe<void>();
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request, onApproval) => {
         requests.push(request);
         const sessionId = request.target.sessionId ?? decodeSessionId("one-off-sess-1");
         if (request.prompt === "hold bot") {
-          return Stream.unwrap(
-            Deferred.await(botGate).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("bot-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("bot-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.await(botGate), reply("bot-sess"));
         }
         return Stream.unwrap(
           Effect.gen(function* () {
             if (request.prompt === "needs approval" && onApproval) {
               yield* onApproval(ApprovalPrompt.make({ toolName: "Bash", input: { cmd: "ls" } }));
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: `reply:${request.prompt}` }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, `reply:${request.prompt}`);
           }),
         );
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const { r1, r2, archived, approvalOwner } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
         // Start a long-running bot turn; one-off session should run in parallel without BotBusy.
         const botTaskId = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "hold bot" });
 
-        const session = yield* orch.createChatSession({
-          projectId: mainProject.id,
-          title: "Scratchpad",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
+        const session = yield* orch.createChatSession(claudeChat("Scratchpad"));
 
         // Subscribe before sending so we never miss the ApprovalRequested event.
         const approvalFiber = yield* orch.events.pipe(
@@ -870,11 +690,7 @@ describe("Orchestrator", () => {
         }
 
         const r1 = yield* orch.waitTask(t1);
-        const t2 = yield* orch.sendToChatSession({
-          chatSessionId: session.id,
-          prompt: "follow up",
-        });
-        const r2 = yield* orch.waitTask(t2);
+        const r2 = yield* say(session.id, "follow up");
         const archived = yield* orch.archiveChatSession(session.id);
 
         yield* Deferred.succeed(botGate, undefined);
@@ -895,38 +711,16 @@ describe("Orchestrator", () => {
   it("enforces ChatSessionBusy, ChatSessionArchived, and BotBusy on resetBotSession", async () => {
     const gate = Deferred.makeUnsafe<void>();
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
-      runTurn: () =>
-        Stream.unwrap(
-          Deferred.await(gate).pipe(
-            Effect.as(
-              Stream.fromIterable([
-                SessionReady.make({ sessionId: decodeSessionId("edge-sess") }),
-                TurnCompleted.make({ sessionId: decodeSessionId("edge-sess") }),
-              ]),
-            ),
-          ),
-        ),
+    const layer = orchestratorOver({
+      runTurn: () => after(Deferred.await(gate), reply("edge-sess")),
     });
-
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
 
     const { busySendReason, busyArchiveReason, busyResetReason, archivedSendReason } =
       await Effect.runPromise(
         Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(mainProject);
-          yield* orch.registerBot(claudeBot);
 
-          const session = yield* orch.createChatSession({
-            projectId: mainProject.id,
-            title: "Busy check",
-            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-            mode: "default",
-          });
+          const session = yield* orch.createChatSession(claudeChat("Busy check"));
 
           const t1 = yield* orch.sendToChatSession({
             chatSessionId: session.id,
@@ -939,18 +733,9 @@ describe("Orchestrator", () => {
 
           const busySendReason = yield* orch
             .sendToChatSession({ chatSessionId: session.id, prompt: "second" })
-            .pipe(
-              Effect.flip,
-              Effect.map((e) => e.reason._tag),
-            );
-          const busyArchiveReason = yield* orch.archiveChatSession(session.id).pipe(
-            Effect.flip,
-            Effect.map((e) => e.reason._tag),
-          );
-          const busyResetReason = yield* orch.resetBotSession(claudeBot.id).pipe(
-            Effect.flip,
-            Effect.map((e) => e.reason._tag),
-          );
+            .pipe(refusal);
+          const busyArchiveReason = yield* orch.archiveChatSession(session.id).pipe(refusal);
+          const busyResetReason = yield* orch.resetBotSession(claudeBot.id).pipe(refusal);
 
           yield* Deferred.succeed(gate, undefined);
           yield* orch.waitTask(t1);
@@ -959,10 +744,7 @@ describe("Orchestrator", () => {
           yield* orch.archiveChatSession(session.id);
           const archivedSendReason = yield* orch
             .sendToChatSession({ chatSessionId: session.id, prompt: "after archive" })
-            .pipe(
-              Effect.flip,
-              Effect.map((e) => e.reason._tag),
-            );
+            .pipe(refusal);
 
           return { busySendReason, busyArchiveReason, busyResetReason, archivedSendReason };
         }).pipe(Effect.provide(layer)),
@@ -980,7 +762,7 @@ describe("Orchestrator", () => {
     let liveTurns = 0;
     let maxLiveTurns = 0;
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) =>
         Stream.unwrap(
           Effect.gen(function* () {
@@ -996,10 +778,7 @@ describe("Orchestrator", () => {
             );
             if (request.prompt === "first slow") {
               return Stream.concat(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("slow-close-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("slow-close-sess") }),
-                ]),
+                reply("slow-close-sess"),
                 Stream.fromEffect(
                   Deferred.succeed(firstTurnCompleted, undefined).pipe(
                     Effect.andThen(Deferred.await(teardownGate)),
@@ -1007,25 +786,14 @@ describe("Orchestrator", () => {
                 ).pipe(Stream.flatMap(() => Stream.empty)),
               );
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId: decodeSessionId("slow-close-sess") }),
-              TurnCompleted.make({ sessionId: decodeSessionId("slow-close-sess") }),
-            ]);
+            return reply("slow-close-sess");
           }),
         ),
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const archived = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
-        yield* orch.registerBot(geminiBot);
 
         // Start a bot turn with slow teardown, queue a peer message while it's tearing down,
         // and verify the queued drain waits until the old stream's acquireRelease closes.
@@ -1042,17 +810,8 @@ describe("Orchestrator", () => {
         yield* orch.waitTask(t1);
 
         // Also verify one-off session archive succeeds right after waitTask.
-        const session = yield* orch.createChatSession({
-          projectId: mainProject.id,
-          title: "Slow teardown",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
-        const oneOffTask = yield* orch.sendToChatSession({
-          chatSessionId: session.id,
-          prompt: "quick",
-        });
-        yield* orch.waitTask(oneOffTask);
+        const session = yield* orch.createChatSession(claudeChat("Slow teardown"));
+        yield* say(session.id, "quick");
         return yield* orch.archiveChatSession(session.id);
       }).pipe(Effect.provide(layer)),
     );
@@ -1067,67 +826,33 @@ describe("Orchestrator", () => {
     const masterGate = Deferred.makeUnsafe<void>();
     const wakeupDone = Deferred.makeUnsafe<string>();
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         promptsByBot.push({ prompt: request.prompt, sessionId: request.target.sessionId });
         if (request.prompt === "hold master") {
-          return Stream.unwrap(
-            Deferred.await(masterGate).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("master-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("master-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.await(masterGate), reply("master-sess"));
         }
         if (request.prompt.startsWith("[Bot Inbox")) {
-          return Stream.unwrap(
-            Deferred.succeed(wakeupDone, request.prompt).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("master-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("master-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.succeed(wakeupDone, request.prompt), reply("master-sess"));
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId: decodeSessionId("dev-sess") }),
-          TurnCompleted.make({ sessionId: decodeSessionId("dev-sess") }),
-        ]);
+        return reply("dev-sess");
       },
     });
-
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
 
     const wakeupPrompt = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
 
-        const master = decodeBot({
+        const master = makeBot({
           id: "bot-master",
-          projectId: mainProject.id,
-          name: "@master",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
-        const dev1 = decodeBot({
+        const dev1 = makeBot({
           id: "bot-dev-1",
-          projectId: mainProject.id,
           name: "@dev1",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
-        const dev2 = decodeBot({
+        const dev2 = makeBot({
           id: "bot-dev-2",
-          projectId: mainProject.id,
           name: "@dev2",
           target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
           role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
@@ -1179,51 +904,21 @@ describe("Orchestrator", () => {
     const busyGate = Deferred.makeUnsafe<void>();
     const drainedPrompt = Deferred.makeUnsafe<string>();
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         if (request.prompt === "hold target") {
-          return Stream.unwrap(
-            Deferred.await(busyGate).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("target-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("target-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.await(busyGate), reply("target-sess"));
         }
         if (request.prompt.includes("first queued")) {
-          return Stream.unwrap(
-            Deferred.succeed(drainedPrompt, request.prompt).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("target-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("target-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.succeed(drainedPrompt, request.prompt), reply("target-sess"));
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId: decodeSessionId("peer-sess") }),
-          TurnCompleted.make({ sessionId: decodeSessionId("peer-sess") }),
-        ]);
+        return reply("peer-sess");
       },
-    });
-
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-      Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)),
-    );
+    }).pipe(Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)));
 
     const { immediate, q1, q2, coalesced, limitReason, afterHuman } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
-        yield* orch.registerBot(geminiBot);
 
         // Idle target: delivered immediately (auto turn #1)
         const immediate = yield* orch.sendBotMessage({
@@ -1273,17 +968,10 @@ describe("Orchestrator", () => {
             toBotId: geminiBot.id,
             message: "over limit",
           })
-          .pipe(
-            Effect.flip,
-            Effect.map((e) => e.reason._tag),
-          );
+          .pipe(refusal);
 
         // Human turn resets the counter so peer messaging works again
-        const humanId = yield* orch.delegateTask({
-          botId: geminiBot.id,
-          prompt: "human reset",
-        });
-        yield* orch.waitTask(humanId);
+        yield* ask(geminiBot.id, "human reset");
         const afterHuman = yield* orch.sendBotMessage({
           fromBotId: claudeBot.id,
           toBotId: geminiBot.id,
@@ -1312,77 +1000,35 @@ describe("Orchestrator", () => {
     const childGate = Deferred.makeUnsafe<void>();
     const wakeupSeen = Deferred.makeUnsafe<TurnRequest>();
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         requests.push(request);
         if (request.prompt.includes("Feature X")) {
-          return Stream.unwrap(
-            Deferred.await(builderGate).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("wt1-builder-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("wt1-builder-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.await(builderGate), reply("wt1-builder-sess"));
         }
         if (request.prompt.includes("Child for cancelled lead")) {
-          return Stream.unwrap(
-            Deferred.await(childGate).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({ sessionId: decodeSessionId("child-sess") }),
-                  TurnCompleted.make({ sessionId: decodeSessionId("child-sess") }),
-                ]),
-              ),
-            ),
-          );
+          return after(Deferred.await(childGate), reply("child-sess"));
         }
         if (request.prompt.startsWith("[Bot Inbox")) {
-          return Stream.unwrap(
-            Deferred.succeed(wakeupSeen, request).pipe(
-              Effect.as(
-                Stream.fromIterable([
-                  SessionReady.make({
-                    sessionId: request.target.sessionId ?? decodeSessionId("fallback-sess"),
-                  }),
-                  TurnCompleted.make({
-                    sessionId: request.target.sessionId ?? decodeSessionId("fallback-sess"),
-                  }),
-                ]),
-              ),
-            ),
+          return after(
+            Deferred.succeed(wakeupSeen, request),
+            reply(request.target.sessionId ?? decodeSessionId("fallback-sess")),
           );
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId: decodeSessionId("sub-sess") }),
-          TurnCompleted.make({ sessionId: decodeSessionId("sub-sess") }),
-        ]);
+        return reply("sub-sess");
       },
-    });
-
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-      Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)),
-    );
+    }).pipe(Layer.provide(Layer.succeed(MaxAutoBotTurns, 2)));
 
     const { wakeupReq, loopLimitReason, settledStatus, leadRunCountAfterCancel } =
       await Effect.runPromise(
         Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(mainProject);
-          const builder = decodeBot({
+          const builder = makeBot({
             id: "bot-builder",
-            projectId: mainProject.id,
-            name: "@builder",
-            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
             role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
           });
-          const reviewer = decodeBot({
+          const reviewer = makeBot({
             id: "bot-rev",
-            projectId: mainProject.id,
             name: "@reviewer",
             target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
             role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
@@ -1425,10 +1071,7 @@ describe("Orchestrator", () => {
               { workTaskId: wt3.id, botId: reviewer.id },
               { _tag: "Bot", botId: builder.id },
             )
-            .pipe(
-              Effect.flip,
-              Effect.map((e) => e.reason._tag),
-            );
+            .pipe(refusal);
 
           // 3. Cancelling a delegator drops its pending child callbacks so it stays stopped.
           const leadRun = yield* orch.delegateTask({
@@ -1470,7 +1113,7 @@ describe("Orchestrator", () => {
 
   it("runs a bot as its shared role says now, and keeps roles in use", async () => {
     const requests: Array<TurnRequest> = [];
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         requests.push(request);
         return Stream.fromIterable([
@@ -1479,56 +1122,46 @@ describe("Orchestrator", () => {
         ]);
       },
     });
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
         const reviewer = (yield* orch.listRoles()).find((r) => r.id === "reviewer");
         if (reviewer === undefined) return yield* Effect.die("no reviewer role");
-        const bot = decodeBot({
+        const bot = makeBot({
           id: "bot-reviewer",
-          projectId: mainProject.id,
-          name: "@reviewer",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
           role: { _tag: "Shared", roleId: reviewer.id },
         });
         yield* orch.registerBot(bot);
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: bot.id, prompt: "Look" }));
+        yield* ask(bot.id, "Look");
         // Editing the role changes how the bot runs from its next run
         yield* orch.updateRole({ ...reviewer, mode: "default", systemPrompt: "New rules." });
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: bot.id, prompt: "Again" }));
+        yield* ask(bot.id, "Again");
 
         // A bot that keeps its session gets the change too, in that same session
         const lead = (yield* orch.listRoles()).find((r) => r.id === "lead");
         if (lead === undefined) return yield* Effect.die("no lead role");
-        const leadBot = decodeBot({
+        const leadBot = makeBot({
           ...bot,
           id: "bot-lead",
           role: { _tag: "Shared", roleId: "lead" },
         });
         yield* orch.registerBot(leadBot);
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: leadBot.id, prompt: "Plan" }));
+        yield* ask(leadBot.id, "Plan");
         yield* orch.updateRole({ ...lead, mode: "plan", systemPrompt: "Only plan." });
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: leadBot.id, prompt: "Plan more" }));
+        yield* ask(leadBot.id, "Plan more");
         // Writing straight into the bot's session follows the role too
         const leadSession = (yield* orch.listChatSessions()).find(
           (cs) => cs.owner._tag === "Bot" && cs.owner.botId === leadBot.id && !cs.archived,
         );
         if (leadSession === undefined) return yield* Effect.die("no lead session");
         yield* orch.updateRole({ ...lead, mode: "default", systemPrompt: "Chat freely." });
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({ chatSessionId: leadSession.id, prompt: "Hi" }),
-        );
+        yield* say(leadSession.id, "Hi");
         const keptLeadSession = yield* orch.getChatSession(leadSession.id);
 
         const inUse = yield* Effect.exit(orch.removeRole(reviewer.id));
         const unknownRole = yield* Effect.exit(
           orch.registerBot(
-            decodeBot({ ...bot, id: "bot-lost", role: { _tag: "Shared", roleId: "nope" } }),
+            makeBot({ ...bot, id: "bot-lost", role: { _tag: "Shared", roleId: "nope" } }),
           ),
         );
         const made = yield* orch.createRole({
@@ -1567,7 +1200,7 @@ describe("Orchestrator", () => {
 
   it("renames, re-models and deletes bots and one-off chats", async () => {
     const requests: Array<TurnRequest> = [];
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         requests.push(request);
         return Stream.fromIterable([
@@ -1576,10 +1209,6 @@ describe("Orchestrator", () => {
         ]);
       },
     });
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
     const reasonOf = (exit: Exit.Exit<unknown, { readonly reason: { readonly _tag: string } }>) =>
       Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail"
         ? exit.cause.reasons[0].error.reason._tag
@@ -1587,31 +1216,26 @@ describe("Orchestrator", () => {
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        const lead = decodeBot({
+        const lead = makeBot({
           id: "bot-lead",
-          projectId: mainProject.id,
-          name: "@lead",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         yield* orch.registerBot(lead);
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "One" }));
+        yield* ask(lead.id, "One");
 
         // Another model on the same harness keeps the conversation
         const renamed = yield* orch.updateBot({
           botId: lead.id,
-          name: decodeNonBlank("@boss"),
+          name: "@boss",
           target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Two" }));
+        yield* ask(lead.id, "Two");
         // Another harness starts afresh
         yield* orch.updateBot({
           botId: lead.id,
           name: renamed.name,
           target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
         });
-        yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "Three" }));
+        yield* ask(lead.id, "Three");
 
         const botSession = (yield* orch.listChatSessions()).find(
           (cs) => cs.owner._tag === "Bot" && cs.owner.botId === lead.id,
@@ -1620,13 +1244,13 @@ describe("Orchestrator", () => {
         const notOneOff = yield* Effect.exit(
           orch.updateChatSession({
             chatSessionId: botSession.id,
-            title: decodeNonBlank("Nope"),
+            title: "Nope",
             target: botSession.target,
           }),
         );
 
         const workTask = yield* orch.createWorkTask(
-          { projectId: mainProject.id, title: decodeNonBlank("Ship it") },
+          { projectId: mainProject.id, title: "Ship it" },
           { _tag: "User" },
         );
         const dispatched = yield* orch.dispatchWorkTask(
@@ -1642,18 +1266,11 @@ describe("Orchestrator", () => {
         const runsAfter = yield* orch.listTasks();
         const releasedTask = yield* orch.getWorkTask(workTask.id);
 
-        const chat = yield* orch.createChatSession({
-          projectId: mainProject.id,
-          title: decodeNonBlank("Scratch"),
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({ chatSessionId: chat.id, prompt: decodeNonBlank("Hi") }),
-        );
+        const chat = yield* orch.createChatSession(claudeChat("Scratch"));
+        yield* say(chat.id, "Hi");
         const editedChat = yield* orch.updateChatSession({
           chatSessionId: chat.id,
-          title: decodeNonBlank("Renamed"),
+          title: "Renamed",
           target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
         });
         yield* orch.deleteChatSession(chat.id);
@@ -1704,6 +1321,29 @@ describe("Orchestrator", () => {
   });
 });
 
+it("keeps every change when several land on one work task at once", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const orch = yield* Orchestrator;
+      const { id } = yield* orch.createWorkTask(
+        { projectId: mainProject.id, title: "Busy" },
+        UserActor.make({}),
+      );
+      const notes = ["one", "two", "three"];
+      yield* Effect.forEach(
+        notes,
+        (note) => orch.updateWorkTask({ id, note }, SystemActor.make({})),
+        { concurrency: "unbounded" },
+      );
+      const { activity } = yield* orch.getWorkTask(id);
+      expect(activity.flatMap((a) => (a._tag === "Note" ? [a.text] : []))).toEqual(notes);
+    }).pipe(
+      Effect.provide(orchestratorOver({ runTurn: () => Stream.empty })),
+      // Lets another fiber run after every single step.
+      Effect.provideService(References.MaxOpsBeforeYield, 1),
+    ),
+  ));
+
 describe("delegateAndWait", () => {
   const sessionId = decodeSessionId("harness-1");
   const lead = claudeBot;
@@ -1740,23 +1380,18 @@ describe("delegateAndWait", () => {
       },
     });
     const ctx = yield* Layer.build(
-      Orchestrator.layer.pipe(
-        Layer.provide(OrchestratorStore.layerMemory),
-        Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
+      orchestratorOver(adapter).pipe(
         Layer.provide(
           Layer.succeed(MaxDelegationWait, Duration.fromInputUnsafe(options?.wait ?? "10 seconds")),
         ),
       ),
     );
     const orch = Context.get(ctx, Orchestrator);
-    yield* orch.registerProject(mainProject);
-    yield* orch.registerBot(lead);
-    yield* orch.registerBot(worker);
     const task = yield* orch.createWorkTask(
       { projectId: mainProject.id, title: "Find the bug" },
       { _tag: "User" },
     );
-    const leadRun = yield* orch.delegateTask({ botId: lead.id, prompt: decodeNonBlank("Go") });
+    const leadRun = yield* orch.delegateTask({ botId: lead.id, prompt: "Go" });
     yield* Queue.take(leadPrompts);
     const input = { workTaskId: task.id, botId: worker.id };
     return { orch, task, input, leadRun, leadPrompts, leadGate, workerGate };
@@ -1887,7 +1522,7 @@ describe("bot notes", () => {
     const prompts: Array<string> = [];
     const gate = Deferred.makeUnsafe<void>();
     const holding = Deferred.makeUnsafe<void>();
-    const adapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         prompts.push(request.prompt);
         const sessionId = request.target.sessionId ?? decodeSessionId(`h-${prompts.length}`);
@@ -1914,10 +1549,8 @@ describe("bot notes", () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
         const start = (prompt: string) =>
-          orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank(prompt) });
+          orch.delegateTask({ botId: claudeBot.id, prompt: prompt });
         const turn = (prompt: string) => Effect.flatMap(start(prompt), orch.waitTask);
         const userEdit = (before: string, after: string) =>
           orch.updateBot({
@@ -1941,9 +1574,7 @@ describe("bot notes", () => {
         const refused = yield* Effect.flip(orch.updateNotes(held, "Use tabs. Be brief."));
         expect(refused.reason).toMatchObject({ _tag: "BotNotesChanged", current: "Use spaces." });
         yield* orch.updateNotes(held, "Use spaces. Be brief.");
-        expect((yield* Effect.flip(userEdit("Use spaces.", "Mine"))).reason._tag).toBe(
-          "BotNotesChanged",
-        );
+        expect(yield* refusal(userEdit("Use spaces.", "Mine"))).toBe("BotNotesChanged");
         yield* Deferred.succeed(gate, undefined);
         yield* orch.waitTask(held);
 
@@ -1977,14 +1608,7 @@ describe("bot notes", () => {
         yield* turn("five");
         expect(prompts.at(-1)).toContain("[Your Notes]");
         expect(prompts.at(-1)).toContain("Be brief.");
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(adapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
   });
 
@@ -1992,7 +1616,7 @@ describe("bot notes", () => {
     const holdGate = Deferred.makeUnsafe<void>();
     const holding = Deferred.makeUnsafe<void>();
     const prompts: Array<string> = [];
-    const adapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (req) => {
         prompts.push(req.prompt);
         const sessionId = req.target.sessionId ?? decodeSessionId("sess-settle");
@@ -2010,19 +1634,13 @@ describe("bot notes", () => {
             ]),
           );
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: "Fixed after feedback." }),
-          TurnCompleted.make({ sessionId }),
-        ]);
+        return reply(sessionId, "Fixed after feedback.");
       },
     });
 
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
         const user = UserActor.make({});
         const task = yield* orch.createWorkTask(
           { projectId: mainProject.id, title: "Hold this task" },
@@ -2030,7 +1648,7 @@ describe("bot notes", () => {
         );
 
         const first = yield* orch.dispatchWorkTask(
-          { workTaskId: task.id, botId: claudeBot.id, note: decodeNonBlank("Initial brief") },
+          { workTaskId: task.id, botId: claudeBot.id, note: "Initial brief" },
           user,
         );
         yield* Deferred.await(holding);
@@ -2047,7 +1665,7 @@ describe("bot notes", () => {
         );
         expect(busyErr.reason._tag).toBe("WorkTaskBusy");
         yield* orch.updateWorkTask(
-          { id: task.id, note: decodeNonBlank("Working on it") },
+          { id: task.id, note: "Working on it" },
           BotActor.make({ botId: claudeBot.id }),
         );
 
@@ -2062,7 +1680,7 @@ describe("bot notes", () => {
             workTaskId: task.id,
             botId: claudeBot.id,
             session: "resume",
-            note: decodeNonBlank("Please add edge-case tests"),
+            note: "Please add edge-case tests",
           },
           user,
         );
@@ -2091,21 +1709,14 @@ describe("bot notes", () => {
         expect((yield* orch.updateWorkTask({ id: task.id, status: "todo" }, user)).status).toBe(
           "todo",
         );
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(adapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
   });
 
   it("does not record a send-back comment when dispatch fails with BotBusy", async () => {
     const busyGate = Deferred.makeUnsafe<void>();
     const busyStarted = Deferred.makeUnsafe<void>();
-    const adapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (req) => {
         const sessionId = decodeSessionId("sess-busy");
         if (req.prompt === "occupy bot") {
@@ -2119,19 +1730,13 @@ describe("bot notes", () => {
             Stream.make(TurnCompleted.make({ sessionId })),
           );
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: "done" }),
-          TurnCompleted.make({ sessionId }),
-        ]);
+        return reply(sessionId, "done");
       },
     });
 
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
         const user = UserActor.make({});
         const task = yield* orch.createWorkTask(
           { projectId: mainProject.id, title: "Review me" },
@@ -2147,7 +1752,7 @@ describe("bot notes", () => {
 
         const busyRun = yield* orch.delegateTask({
           botId: claudeBot.id,
-          prompt: decodeNonBlank("occupy bot"),
+          prompt: "occupy bot",
         });
         yield* Deferred.await(busyStarted);
 
@@ -2157,7 +1762,7 @@ describe("bot notes", () => {
               workTaskId: task.id,
               botId: claudeBot.id,
               session: "resume",
-              note: decodeNonBlank("Should not be saved"),
+              note: "Should not be saved",
             },
             user,
           ),
@@ -2169,14 +1774,7 @@ describe("bot notes", () => {
 
         yield* Deferred.succeed(busyGate, undefined);
         yield* orch.waitTask(busyRun);
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(adapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
   });
 
@@ -2186,7 +1784,7 @@ describe("bot notes", () => {
     const longInput = "x".repeat(MAX_TOOL_INPUT_CHARS + 20);
     const longError = "e".repeat(MAX_TOOL_RESULT_CHARS + 20);
 
-    const adapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (req) => {
         const sessionId = decodeSessionId("sess-tools");
         if (req.prompt === "cancel mid tool") {
@@ -2244,13 +1842,11 @@ describe("bot notes", () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
         // 1. Clipped input & error, plus Succeeded without detail
         const run1 = yield* orch.delegateTask({
           botId: claudeBot.id,
-          prompt: decodeNonBlank("clip me"),
+          prompt: "clip me",
         });
         const done1 = yield* orch.waitTask(run1);
         expect(done1.toolCount).toBe(2);
@@ -2283,7 +1879,7 @@ describe("bot notes", () => {
 
         const run2 = yield* orch.delegateTask({
           botId: claudeBot.id,
-          prompt: decodeNonBlank("cancel mid tool"),
+          prompt: "cancel mid tool",
         });
         yield* Deferred.await(toolStarted);
         yield* orch.cancelTask(run2);
@@ -2319,20 +1915,13 @@ describe("bot notes", () => {
         yield* orch.removeBot(claudeBot.id);
         const missing = yield* Effect.flip(orch.getTaskTrace(run1));
         expect(missing.reason._tag).toBe("TaskNotFound");
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(adapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
   });
 
   it("applies a bot's updated thinkingLevel from the next turn without losing sessionId, and forwards RateLimitUpdated", async () => {
     const seenTargets: Array<TurnRequest["target"]> = [];
-    const adapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request) => {
         seenTargets.push(request.target);
         const sid = request.target.sessionId ?? decodeSessionId("sess-think-1");
@@ -2341,8 +1930,8 @@ describe("bot notes", () => {
           RateLimitUpdated.make({
             harness: "claude",
             window: UsageWindow.make({
-              id: decodeNonBlank("five_hour"),
-              label: decodeNonBlank("5-hour session"),
+              id: "five_hour",
+              label: "5-hour session",
               usedPercent: 85,
               resetsAt: 1800000000000,
               limitHit: false,
@@ -2357,8 +1946,6 @@ describe("bot notes", () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
         const rateLimitFiber = yield* orch.events.pipe(
           Stream.filter((e) => e._tag === "RateLimitObserved"),
@@ -2368,9 +1955,7 @@ describe("bot notes", () => {
         );
         yield* Effect.yieldNow;
 
-        yield* orch.waitTask(
-          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("first") }),
-        );
+        yield* ask(claudeBot.id, "first");
         yield* orch.updateBot({
           botId: claudeBot.id,
           name: claudeBot.name,
@@ -2380,9 +1965,7 @@ describe("bot notes", () => {
             thinkingLevel: "xhigh",
           },
         });
-        yield* orch.waitTask(
-          yield* orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank("second") }),
-        );
+        yield* ask(claudeBot.id, "second");
 
         const observed = yield* Fiber.join(rateLimitFiber);
         expect(observed).toHaveLength(1);
@@ -2395,14 +1978,7 @@ describe("bot notes", () => {
             sessionId: "sess-think-1",
           },
         ]);
-      }).pipe(
-        Effect.provide(
-          Orchestrator.layer.pipe(
-            Layer.provide(OrchestratorStore.layerMemory),
-            Layer.provide(adapter),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     );
   });
 
@@ -2411,7 +1987,7 @@ describe("bot notes", () => {
     const sessionId = decodeSessionId("sess-grants");
     const editGrant = ClaudeAcceptEditsGrant.make({});
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request, onRequest) => {
         seenRequests.push(request);
         return Stream.unwrap(
@@ -2419,12 +1995,10 @@ describe("bot notes", () => {
             if (request.prompt === "grant edits" && onRequest) {
               yield* onRequest(
                 ApprovalPrompt.make({
-                  toolName: NonBlankString.make("Edit"),
+                  toolName: "Edit",
                   input: { file_path: "a.ts" },
                   alwaysAllow: AlwaysAllowOffer.make({
-                    label: NonBlankString.make(
-                      "Allow auto-accept file edits for this conversation",
-                    ),
+                    label: "Allow auto-accept file edits for this conversation",
                     grants: [editGrant],
                   }),
                 }),
@@ -2432,71 +2006,45 @@ describe("bot notes", () => {
             } else if (request.prompt === "no always allow" && onRequest) {
               yield* onRequest(
                 ApprovalPrompt.make({
-                  toolName: NonBlankString.make("Bash"),
+                  toolName: "Bash",
                   input: { command: "rm x" },
                 }),
               );
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: "ok" }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, "ok");
           }),
         );
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const invalidExit = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
-        const queue = yield* Queue.unbounded<OrchestratorEvent>();
-        const sub = yield* orch.events.pipe(
-          Stream.filter((e) => e._tag === "ApprovalRequested"),
-          Stream.runForEach((e) => Queue.offer(queue, e)),
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const queue = yield* watchRequests;
 
         // Turn 1: Always allow persists grant on ChatSession
         const t1 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "grant edits" });
         const ev1 = yield* Queue.take(queue);
-        if (ev1._tag === "ApprovalRequested") {
-          yield* orch.resolveApproval(ev1.approval.id, ApprovalAllowAlways.make({}));
-        }
+        yield* orch.resolveApproval(ev1.id, ApprovalAllowAlways.make({}));
         yield* orch.waitTask(t1);
 
         // Turn 2: receives persisted grant
-        const t2 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "follow up" });
-        yield* orch.waitTask(t2);
+        yield* ask(claudeBot.id, "follow up");
 
         // Turn 3: approval without alwaysAllow rejects AllowAlways without dropping the pending request
         const t3 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "no always allow" });
         const ev3 = yield* Queue.take(queue);
         let badExit: Exit.Exit<void, unknown> | undefined;
-        if (ev3._tag === "ApprovalRequested") {
-          badExit = yield* Effect.exit(
-            orch.resolveApproval(ev3.approval.id, ApprovalAllowAlways.make({})),
-          );
-          // Request is still pending and can still be resolved with Allow
-          yield* orch.resolveApproval(ev3.approval.id, ApprovalAllow.make({}));
-        }
+        badExit = yield* Effect.exit(orch.resolveApproval(ev3.id, ApprovalAllowAlways.make({})));
+        // Request is still pending and can still be resolved with Allow
+        yield* orch.resolveApproval(ev3.id, ApprovalAllow.make({}));
         yield* orch.waitTask(t3);
 
         // Reset clears grants on the next conversation
         yield* orch.resetBotSession(claudeBot.id);
-        const t4 = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "after reset" });
-        yield* orch.waitTask(t4);
+        yield* ask(claudeBot.id, "after reset");
 
-        yield* Fiber.interrupt(sub);
         return badExit;
       }).pipe(Effect.provide(layer)),
     );
@@ -2511,7 +2059,7 @@ describe("bot notes", () => {
     const seenRequests: Array<TurnRequest> = [];
     const sessionId = decodeSessionId("sess-plan");
 
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request, onRequest) => {
         seenRequests.push(request);
         return Stream.unwrap(
@@ -2519,132 +2067,85 @@ describe("bot notes", () => {
             if (request.prompt === "propose plan" && onRequest) {
               const res = yield* onRequest(
                 PlanPrompt.make({
-                  plan: NonBlankString.make("1. Update README"),
+                  plan: "1. Update README",
                   canApprove: request.allowPlanApproval === true,
                 }),
               );
-              return Stream.fromIterable([
-                SessionReady.make({ sessionId }),
-                TextDelta.make({ text: `plan:${res._tag}` }),
-                TurnCompleted.make({ sessionId }),
-              ]);
+              return reply(sessionId, `plan:${res._tag}`);
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: `mode:${request.mode}` }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, `mode:${request.mode}`);
           }),
         );
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
-    const reviewerBot = decodeBot({
+    const reviewerBot = makeBot({
       id: "bot-reviewer",
-      projectId: mainProject.id,
-      name: "@reviewer",
-      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
       role: { _tag: "Shared", roleId: "reviewer" },
     });
 
-    const ownPlanBot = decodeBot({
+    const ownPlanBot = makeBot({
       id: "bot-own-plan",
-      projectId: mainProject.id,
       name: "@planner",
-      target: { _tag: "Claude", model: "claude-sonnet-5-6" },
       role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
     });
 
     const { reviewerApproveExit, ownAfterResetMode } = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
         yield* orch.registerBot(reviewerBot);
         yield* orch.registerBot(ownPlanBot);
 
-        const queue = yield* Queue.unbounded<OrchestratorEvent>();
-        const sub = yield* orch.events.pipe(
-          Stream.filter((e) => e._tag === "ApprovalRequested"),
-          Stream.runForEach((e) => Queue.offer(queue, e)),
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const queue = yield* watchRequests;
 
         // 1. Shared read-only role cannot approve plan
         const revTask = yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "propose plan" });
         const revEv = yield* Queue.take(queue);
         let reviewerApproveExit: Exit.Exit<void, unknown> | undefined;
-        if (revEv._tag === "ApprovalRequested") {
-          expect(revEv.approval._tag).toBe("Plan");
-          if (revEv.approval._tag === "Plan") expect(revEv.approval.canApprove).toBe(false);
-          reviewerApproveExit = yield* Effect.exit(
-            orch.resolveApproval(revEv.approval.id, PlanApprove.make({})),
-          );
-          yield* orch.resolveApproval(revEv.approval.id, PlanFinishReadOnly.make({}));
-        }
+        expect(revEv._tag).toBe("Plan");
+        if (revEv._tag === "Plan") expect(revEv.canApprove).toBe(false);
+        reviewerApproveExit = yield* Effect.exit(
+          orch.resolveApproval(revEv.id, PlanApprove.make({})),
+        );
+        yield* orch.resolveApproval(revEv.id, PlanFinishReadOnly.make({}));
         yield* orch.waitTask(revTask);
         // Next turn on reviewer stays in plan mode
-        yield* orch.waitTask(
-          yield* orch.delegateTask({ botId: reviewerBot.id, prompt: "next turn" }),
-        );
+        yield* ask(reviewerBot.id, "next turn");
 
         // 2. Bot with Own plan role can approve -> switches to default for that conversation, survives followBotRole
         const ownTask = yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "propose plan" });
         const ownEv = yield* Queue.take(queue);
-        if (ownEv._tag === "ApprovalRequested") {
-          expect(ownEv.approval._tag).toBe("Plan");
-          if (ownEv.approval._tag === "Plan") expect(ownEv.approval.canApprove).toBe(true);
-          yield* orch.resolveApproval(ownEv.approval.id, PlanApprove.make({}));
-        }
+        expect(ownEv._tag).toBe("Plan");
+        if (ownEv._tag === "Plan") expect(ownEv.canApprove).toBe(true);
+        yield* orch.resolveApproval(ownEv.id, PlanApprove.make({}));
         yield* orch.waitTask(ownTask);
         // Next turn in the SAME conversation uses default mode (never auto)
-        yield* orch.waitTask(
-          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "implement" }),
-        );
+        yield* ask(ownPlanBot.id, "implement");
 
         // After reset, a new conversation starts in plan mode again
         yield* orch.resetBotSession(ownPlanBot.id);
-        yield* orch.waitTask(
-          yield* orch.delegateTask({ botId: ownPlanBot.id, prompt: "fresh chat" }),
-        );
+        yield* ask(ownPlanBot.id, "fresh chat");
         const ownAfterResetMode = seenRequests.at(-1)?.mode;
 
         // 3. One-off chat in plan mode can approve -> switches to default
-        const oneOff = yield* orch.createChatSession({
-          projectId: mainProject.id,
-          title: "Plan chat",
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "plan",
-        });
+        const oneOff = yield* orch.createChatSession(claudeChat("Plan chat", "plan"));
         const oneOffTask = yield* orch.sendToChatSession({
           chatSessionId: oneOff.id,
           prompt: "propose plan",
         });
         const oneOffEv = yield* Queue.take(queue);
-        if (oneOffEv._tag === "ApprovalRequested") {
-          yield* orch.resolveApproval(oneOffEv.approval.id, PlanApprove.make({}));
-        }
+        yield* orch.resolveApproval(oneOffEv.id, PlanApprove.make({}));
         yield* orch.waitTask(oneOffTask);
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "go" }),
-        );
+        yield* say(oneOff.id, "go");
 
         // Another harness starts a new conversation, which the approval doesn't cover
         yield* orch.updateChatSession({
           chatSessionId: oneOff.id,
-          title: decodeNonBlank("Plan chat"),
+          title: "Plan chat",
           target: { _tag: "Gemini", model: GeminiModel.make("gemini-helium") },
         });
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({ chatSessionId: oneOff.id, prompt: "elsewhere" }),
-        );
+        yield* say(oneOff.id, "elsewhere");
 
-        yield* Fiber.interrupt(sub);
         return { reviewerApproveExit, ownAfterResetMode };
       }).pipe(Effect.provide(layer)),
     );
@@ -2669,7 +2170,7 @@ describe("bot notes", () => {
   it("supports mixed concurrent pending requests (approval + question) and instructs workers on blocked questions", async () => {
     const prompts: Array<string> = [];
     const sessionId = decodeSessionId("sess-mixed");
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+    const layer = orchestratorOver({
       runTurn: (request, onRequest) => {
         prompts.push(request.prompt);
         return Stream.unwrap(
@@ -2682,9 +2183,9 @@ describe("bot notes", () => {
                     QuestionPrompt.make({
                       questions: [
                         QuestionItem.make({
-                          id: NonBlankString.make("q1"),
-                          question: NonBlankString.make("Continue?"),
-                          options: [QuestionOption.make({ label: NonBlankString.make("Yes") })],
+                          id: "q1",
+                          question: "Continue?",
+                          options: [QuestionOption.make({ label: "Yes" })],
                           multiSelect: false,
                           allowFreeText: false,
                         }),
@@ -2694,40 +2195,19 @@ describe("bot notes", () => {
                 ],
                 { concurrency: "unbounded" },
               );
-              return Stream.fromIterable([
-                SessionReady.make({ sessionId }),
-                TextDelta.make({ text: `${a._tag}+${q._tag}` }),
-                TurnCompleted.make({ sessionId }),
-              ]);
+              return reply(sessionId, `${a._tag}+${q._tag}`);
             }
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TextDelta.make({ text: "done" }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId, "done");
           }),
         );
       },
     });
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-    );
-
     const done = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(mainProject);
-        yield* orch.registerBot(claudeBot);
 
-        const requested = yield* Queue.unbounded<OrchestratorEvent>();
-        const sub = yield* orch.events.pipe(
-          Stream.filter((e) => e._tag === "ApprovalRequested"),
-          Stream.runForEach((e) => Queue.offer(requested, e)),
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const requested = yield* watchRequests;
 
         const t = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "both" });
         const e1 = yield* Queue.take(requested);
@@ -2743,17 +2223,16 @@ describe("bot notes", () => {
         }
 
         for (const ev of [e1, e2]) {
-          if (ev._tag !== "ApprovalRequested") continue;
-          if (ev.approval._tag === "Approval") {
-            yield* orch.resolveApproval(ev.approval.id, ApprovalAllow.make({}));
-          } else if (ev.approval._tag === "Question") {
+          if (ev._tag === "Approval") {
+            yield* orch.resolveApproval(ev.id, ApprovalAllow.make({}));
+          } else if (ev._tag === "Question") {
             yield* orch.resolveApproval(
-              ev.approval.id,
+              ev.id,
               QuestionAnswered.make({
                 answers: [
                   QuestionAnswer.make({
-                    questionId: NonBlankString.make("q1"),
-                    selectedLabels: [NonBlankString.make("Yes")],
+                    questionId: "q1",
+                    selectedLabels: ["Yes"],
                   }),
                 ],
               }),
@@ -2761,7 +2240,6 @@ describe("bot notes", () => {
           }
         }
         const finished = yield* orch.waitTask(t);
-        yield* Fiber.interrupt(sub);
 
         const wt = yield* orch.createWorkTask(
           { projectId: mainProject.id, title: "Clarify spec" },
@@ -2776,10 +2254,7 @@ describe("bot notes", () => {
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(done.state._tag).toBe("Done");
-    if (done.state._tag === "Done") {
-      expect(done.state.output).toBe("Allow+Answered");
-    }
+    expect(done.state).toMatchObject({ _tag: "Done", output: "Allow+Answered" });
     const workTaskPrompt = prompts.at(-1) ?? "";
     expect(workTaskPrompt).toContain('"blocked"');
     expect(workTaskPrompt).toContain("question");

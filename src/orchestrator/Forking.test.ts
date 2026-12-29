@@ -1,3 +1,11 @@
+import {
+  mainProject,
+  orchestratorOver,
+  reply,
+  claudeChat,
+  ask,
+  say,
+} from "../testing/orchestrator.ts";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { describe, expect, it } from "vitest";
@@ -41,8 +49,6 @@ import {
   ChatSession,
   ChatSessionId,
   OneOffSessionOwner,
-  ProjectConfig,
-  ProjectId,
   TaskId,
   TaskRecord,
   UserActor,
@@ -50,22 +56,16 @@ import {
 import { buildForkedChatSession } from "./forking.ts";
 import { OrchestratorStore } from "./Store.ts";
 
-const project = ProjectConfig.make({
-  id: ProjectId.make("proj-fork"),
-  name: NonBlankString.make("clankerscode"),
-  cwd: NonBlankString.make("/tmp/project-fork"),
-});
-
-const makeBot = (overrides?: Partial<BotConfig>): BotConfig =>
+const makeLead = (overrides?: Partial<BotConfig>): BotConfig =>
   BotConfig.make({
     id: BotId.make("bot-lead"),
-    projectId: project.id,
-    name: NonBlankString.make("@lead"),
+    projectId: mainProject.id,
+    name: "@lead",
     target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
     role: BotOwnRole.make({
       mode: "default",
       workerSetup: "slim",
-      systemPrompt: NonBlankString.make("You are the lead."),
+      systemPrompt: "You are the lead.",
     }),
     notes: "Prefer Effect v4.",
     ...overrides,
@@ -131,26 +131,22 @@ const makeStatefulHarness = () => {
 describe("Conversation forking", () => {
   it("forks a one-off chat, snapshots history and tool traces, and keeps both sides independent", async () => {
     const harness = makeStatefulHarness();
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(Layer.succeed(HarnessAdapter, harness.adapter)),
-    );
+    const layer = orchestratorOver(harness.adapter);
 
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(project);
         const source = yield* orch.createChatSession({
-          projectId: project.id,
-          title: NonBlankString.make("Refactor plan"),
+          projectId: mainProject.id,
+          title: "Refactor plan",
           target: { _tag: "Claude", model: ClaudeModel.make("claude-opus-5-6") },
           mode: "plan",
-          systemPrompt: NonBlankString.make("Review only."),
+          systemPrompt: "Review only.",
         });
 
         const t1 = yield* orch.sendToChatSession({
           chatSessionId: source.id,
-          prompt: NonBlankString.make("secret: MANGO-42"),
+          prompt: "secret: MANGO-42",
         });
         yield* orch.waitTask(t1);
 
@@ -159,21 +155,21 @@ describe("Conversation forking", () => {
         // Source moves on BEFORE the fork's first message.
         const t2 = yield* orch.sendToChatSession({
           chatSessionId: source.id,
-          prompt: NonBlankString.make("source-only: ZEBRA-99"),
+          prompt: "source-only: ZEBRA-99",
         });
         const srcTurn2 = yield* orch.waitTask(t2);
 
         // Fork receives its own first turn.
         const f1 = yield* orch.sendToChatSession({
           chatSessionId: forked.session.id,
-          prompt: NonBlankString.make("fork-only: ORCHID-77"),
+          prompt: "fork-only: ORCHID-77",
         });
         const forkTurn1 = yield* orch.waitTask(f1);
 
         // Source receives another turn after the fork has moved on.
         const t3 = yield* orch.sendToChatSession({
           chatSessionId: source.id,
-          prompt: NonBlankString.make("check source"),
+          prompt: "check source",
         });
         const srcTurn3 = yield* orch.waitTask(t3);
 
@@ -196,15 +192,15 @@ describe("Conversation forking", () => {
       }).pipe(Effect.scoped, Effect.provide(layer)),
     );
 
-    // Fork inherits project, model, folder, mode, system prompt, and context usage.
-    expect(outcome.forked.session.projectId).toBe(project.id);
+    // Fork inherits mainProject, model, folder, mode, system prompt, and context usage.
+    expect(outcome.forked.session.projectId).toBe(mainProject.id);
     expect(outcome.forked.session.owner).toEqual({
       _tag: "OneOff",
       title: "Fork of Refactor plan",
     });
     expect(outcome.forked.session.target._tag).toBe("Claude");
     expect(outcome.forked.session.target.model).toBe("claude-opus-5-6");
-    expect(outcome.forked.session.cwd).toBe(project.cwd);
+    expect(outcome.forked.session.cwd).toBe(mainProject.cwd);
     expect(outcome.forked.session.mode).toBe("plan");
     expect(outcome.forked.session.systemPrompt).toBe("Review only.");
     expect(outcome.forked.session.contextUsage).toEqual({ usedTokens: 1000, maxTokens: 200_000 });
@@ -237,39 +233,32 @@ describe("Conversation forking", () => {
 
     // Bidirectional independence & snapshot semantics:
     // Fork knows MANGO-42, does NOT know ZEBRA-99 (sent to source after fork).
-    expect(outcome.forkTurn1.state._tag).toBe("Done");
-    if (outcome.forkTurn1.state._tag === "Done") {
-      expect(outcome.forkTurn1.state.output).toBe("known=[secret: MANGO-42|fork-only: ORCHID-77]");
-    }
+    expect(outcome.forkTurn1.state).toMatchObject({
+      _tag: "Done",
+      output: "known=[secret: MANGO-42|fork-only: ORCHID-77]",
+    });
     // Source knows MANGO-42 and ZEBRA-99, does NOT know ORCHID-77.
-    expect(outcome.srcTurn3.state._tag).toBe("Done");
-    if (outcome.srcTurn3.state._tag === "Done") {
-      expect(outcome.srcTurn3.state.output).toBe(
-        "known=[secret: MANGO-42|source-only: ZEBRA-99|check source]",
-      );
-    }
+    expect(outcome.srcTurn3.state).toMatchObject({
+      _tag: "Done",
+      output: "known=[secret: MANGO-42|source-only: ZEBRA-99|check source]",
+    });
   });
 
   it("forks a bot's own conversation into a plain one-off chat without bot identity, notes, or work-task settling", async () => {
     const harness = makeStatefulHarness();
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(Layer.succeed(HarnessAdapter, harness.adapter)),
-      Layer.provide(
-        Layer.succeed(OrchestratorMcpUrl, NonBlankString.make("http://127.0.0.1:4321/mcp")),
-      ),
+    const layer = orchestratorOver(harness.adapter).pipe(
+      Layer.provide(Layer.succeed(OrchestratorMcpUrl, "http://127.0.0.1:4321/mcp")),
     );
 
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(project);
-        const bot = makeBot();
+        const bot = makeLead();
         yield* orch.registerBot(bot);
 
         // Run a work task in the bot's own conversation (session: "resume").
         const wt = yield* orch.createWorkTask(
-          { projectId: project.id, title: NonBlankString.make("Investigate bug") },
+          { projectId: mainProject.id, title: "Investigate bug" },
           UserActor.make({}),
         );
         const { taskId: dispatchRunId } = yield* orch.dispatchWorkTask(
@@ -297,7 +286,7 @@ describe("Conversation forking", () => {
         });
         const forkRunId = yield* orch.sendToChatSession({
           chatSessionId: forked.session.id,
-          prompt: NonBlankString.make("hello from fork"),
+          prompt: "hello from fork",
         });
         yield* orch.waitTask(forkRunId);
         const updateNotesOnFork = yield* Effect.flip(
@@ -346,52 +335,36 @@ describe("Conversation forking", () => {
       runTurn: (req) => {
         const sessionId = req.target.sessionId ?? SessionId.make("sess-live");
         if (!allowBlock) {
-          return Stream.fromIterable([
-            SessionReady.make({ sessionId }),
-            TextDelta.make({ text: "ok" }),
-            TurnCompleted.make({ sessionId }),
-          ]);
+          return reply(sessionId, "ok");
         }
         return Stream.unwrap(
           Effect.gen(function* () {
             yield* Deferred.succeed(turnStarted, undefined);
             yield* Deferred.await(turnGate);
-            return Stream.fromIterable([
-              SessionReady.make({ sessionId }),
-              TurnCompleted.make({ sessionId }),
-            ]);
+            return reply(sessionId);
           }),
         );
       },
       forkSession: (req) => Effect.succeed(SessionId.make(`fork-${req.sessionId}`)),
     };
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
-    );
+    const layer = orchestratorOver(adapter);
 
     const results = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(project);
-        const bot = makeBot();
+        const bot = makeLead();
         yield* orch.registerBot(bot);
 
         // 1. Fresh one-off chat without any harness session yet.
-        const freshChat = yield* orch.createChatSession({
-          projectId: project.id,
-          title: NonBlankString.make("Empty chat"),
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
+        const freshChat = yield* orch.createChatSession(claudeChat("Empty chat"));
         const noSessionErr = yield* Effect.flip(
           orch.forkChatSession({ chatSessionId: freshChat.id }),
         );
 
         // 2. Delegated worker session (session: "new").
         const wt = yield* orch.createWorkTask(
-          { projectId: project.id, title: NonBlankString.make("Worker task") },
+          { projectId: mainProject.id, title: "Worker task" },
           UserActor.make({}),
         );
         const { taskId: workerRunId } = yield* orch.dispatchWorkTask(
@@ -407,16 +380,12 @@ describe("Conversation forking", () => {
         );
 
         // 3. Give freshChat a harness session, then start a busy turn and refuse forking mid-turn.
-        const firstRun = yield* orch.sendToChatSession({
-          chatSessionId: freshChat.id,
-          prompt: NonBlankString.make("warm up"),
-        });
-        yield* orch.waitTask(firstRun);
+        yield* say(freshChat.id, "warm up");
 
         allowBlock = true;
         const busyRun = yield* orch.sendToChatSession({
           chatSessionId: freshChat.id,
-          prompt: NonBlankString.make("long turn"),
+          prompt: "long turn",
         });
         yield* Deferred.await(turnStarted);
         const busyErr = yield* Effect.flip(orch.forkChatSession({ chatSessionId: freshChat.id }));
@@ -468,58 +437,34 @@ describe("Conversation forking", () => {
             Effect.gen(function* () {
               yield* Deferred.succeed(cancelStarted, undefined);
               yield* Deferred.await(cancelGate);
-              return Stream.fromIterable([
-                SessionReady.make({ sessionId }),
-                TurnCompleted.make({ sessionId }),
-              ]);
+              return reply(sessionId);
             }),
           );
         }
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: `ok:${req.prompt}` }),
-          TurnCompleted.make({ sessionId }),
-        ]);
+        return reply(sessionId, `ok:${req.prompt}`);
       },
       forkSession: () => Effect.succeed(SessionId.make("fork-harness-1")),
     };
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
-    );
+    const layer = orchestratorOver(adapter);
 
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(project);
-        const source = yield* orch.createChatSession({
-          projectId: project.id,
-          title: NonBlankString.make("Source"),
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
-        const t1 = yield* orch.sendToChatSession({
-          chatSessionId: source.id,
-          prompt: NonBlankString.make("seed"),
-        });
-        yield* orch.waitTask(t1);
+        const source = yield* orch.createChatSession(claudeChat("Source"));
+        yield* say(source.id, "seed");
 
         const { session: fork } = yield* orch.forkChatSession({ chatSessionId: source.id });
 
         // First turn fails.
         mode = "fail";
-        const failRunId = yield* orch.sendToChatSession({
-          chatSessionId: fork.id,
-          prompt: NonBlankString.make("first attempt"),
-        });
-        const failedTask = yield* orch.waitTask(failRunId);
+        const failedTask = yield* say(fork.id, "first attempt");
 
         // Second turn is cancelled mid-flight.
         mode = "hang";
         const cancelRunId = yield* orch.sendToChatSession({
           chatSessionId: fork.id,
-          prompt: NonBlankString.make("second attempt"),
+          prompt: "second attempt",
         });
         yield* Deferred.await(cancelStarted);
         yield* orch.cancelTask(cancelRunId);
@@ -527,11 +472,7 @@ describe("Conversation forking", () => {
 
         // Third turn (retry) succeeds on the fork's own harness session.
         mode = "ok";
-        const retryRunId = yield* orch.sendToChatSession({
-          chatSessionId: fork.id,
-          prompt: NonBlankString.make("third attempt"),
-        });
-        const retryTask = yield* orch.waitTask(retryRunId);
+        const retryTask = yield* say(fork.id, "third attempt");
         const forkAfter = yield* orch.getChatSession(fork.id);
 
         return { failedTask, cancelledTask, retryTask, forkAfter };
@@ -567,35 +508,31 @@ describe("Conversation forking", () => {
         // Phase 1: create one-off chat + bot, run turns with tool calls, fork both, add own turn on chat fork.
         const ids = yield* Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(project);
-          const bot = makeBot();
+          yield* orch.registerProject(mainProject);
+          const bot = makeLead();
           yield* orch.registerBot(bot);
 
           const srcChat = yield* orch.createChatSession({
-            projectId: project.id,
-            title: NonBlankString.make("Alpha"),
+            projectId: mainProject.id,
+            title: "Alpha",
             target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
             mode: "default",
           });
           const srcChatRun = yield* orch.sendToChatSession({
             chatSessionId: srcChat.id,
-            prompt: NonBlankString.make("alpha turn 1"),
+            prompt: "alpha turn 1",
           });
           yield* orch.waitTask(srcChatRun);
 
           const chatFork = yield* orch.forkChatSession({ chatSessionId: srcChat.id });
           const chatForkOwnRun = yield* orch.sendToChatSession({
             chatSessionId: chatFork.session.id,
-            prompt: NonBlankString.make("fork own turn"),
+            prompt: "fork own turn",
           });
           yield* orch.waitTask(chatForkOwnRun);
 
           // Bot conversation + fork.
-          const botRun = yield* orch.delegateTask({
-            botId: bot.id,
-            prompt: NonBlankString.make("bot turn 1"),
-          });
-          yield* orch.waitTask(botRun);
+          yield* ask(bot.id, "bot turn 1");
           const botSession = (yield* orch.listChatSessions()).find(
             (s) => s.owner._tag === "Bot" && s.owner.botId === bot.id,
           )!;
@@ -696,16 +633,11 @@ describe("Conversation forking", () => {
         // Seed a source chat + fork, then delete the fork and confirm source is untouched.
         const afterForkDelete = yield* Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(project);
-          const source = yield* orch.createChatSession({
-            projectId: project.id,
-            title: NonBlankString.make("Keeper"),
-            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-            mode: "default",
-          });
+          yield* orch.registerProject(mainProject);
+          const source = yield* orch.createChatSession(claudeChat("Keeper"));
           const runId = yield* orch.sendToChatSession({
             chatSessionId: source.id,
-            prompt: NonBlankString.make("keep me"),
+            prompt: "keep me",
           });
           yield* orch.waitTask(runId);
 
@@ -720,14 +652,14 @@ describe("Conversation forking", () => {
         // Insert raw pre-fork JSON rows (no `forkedFrom` on chat_sessions, no `inheritedFrom` on tasks).
         const legacySessionJson = JSON.stringify({
           id: "sess-legacy",
-          projectId: project.id,
+          projectId: mainProject.id,
           owner: { _tag: "OneOff", title: "Legacy chat" },
           target: {
             _tag: "Claude",
             model: ClaudeModel.make("claude-sonnet-5-6"),
             sessionId: "old-claude-1",
           },
-          cwd: project.cwd,
+          cwd: mainProject.cwd,
           mode: "default",
           archived: false,
           createdAt: 100,
@@ -748,7 +680,7 @@ describe("Conversation forking", () => {
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             yield* sql`INSERT INTO chat_sessions (id, project_id, data, updated_at)
-              VALUES ('sess-legacy', ${project.id}, ${legacySessionJson}, 100)`;
+              VALUES ('sess-legacy', ${mainProject.id}, ${legacySessionJson}, 100)`;
             yield* sql`INSERT INTO tasks (id, bot_id, chat_session_id, data, updated_at)
               VALUES ('task-legacy', NULL, 'sess-legacy', ${legacyTaskJson}, 100)`;
           }),
@@ -777,10 +709,10 @@ describe("Conversation forking", () => {
     const parsedSession = await Effect.runPromise(
       Schema.decodeUnknownEffect(ChatSession)({
         id: "sess-old",
-        projectId: project.id,
+        projectId: mainProject.id,
         owner: { _tag: "OneOff", title: "Old" },
         target: { _tag: "Gemini", model: GeminiModel.make("gemini-4-neon") },
-        cwd: project.cwd,
+        cwd: mainProject.cwd,
         mode: "plan",
         createdAt: 1,
         updatedAt: 1,
@@ -806,11 +738,7 @@ describe("Conversation forking", () => {
     const adapter: HarnessAdapter["Service"] = {
       runTurn: (req) => {
         const sessionId = req.target.sessionId ?? SessionId.make(`sess-io-${(seq += 1)}`);
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: `ok:${req.prompt}` }),
-          TurnCompleted.make({ sessionId }),
-        ]);
+        return reply(sessionId, `ok:${req.prompt}`);
       },
       forkSession: (req) =>
         Effect.gen(function* () {
@@ -822,23 +750,15 @@ describe("Conversation forking", () => {
         }),
     };
 
-    const layer = Orchestrator.layer.pipe(
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
-    );
+    const layer = orchestratorOver(adapter);
 
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const orch = yield* Orchestrator;
-        yield* orch.registerProject(project);
-        const bot = makeBot();
+        const bot = makeLead();
         yield* orch.registerBot(bot);
 
-        const r1 = yield* orch.delegateTask({
-          botId: bot.id,
-          prompt: NonBlankString.make("hello"),
-        });
-        yield* orch.waitTask(r1);
+        yield* ask(bot.id, "hello");
         const botSession = (yield* orch.listChatSessions()).find(
           (s) => s.owner._tag === "Bot" && s.owner.botId === bot.id,
         )!;
@@ -852,35 +772,16 @@ describe("Conversation forking", () => {
         const sameHarnessFork = yield* orch.forkChatSession({ chatSessionId: botSession.id });
 
         // Slow fork on one chat does NOT block an unrelated chat from running a turn.
-        const chatA = yield* orch.createChatSession({
-          projectId: project.id,
-          title: NonBlankString.make("Chat A"),
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
-        const chatB = yield* orch.createChatSession({
-          projectId: project.id,
-          title: NonBlankString.make("Chat B"),
-          target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-          mode: "default",
-        });
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({
-            chatSessionId: chatA.id,
-            prompt: NonBlankString.make("seed A"),
-          }),
-        );
+        const chatA = yield* orch.createChatSession(claudeChat("Chat A"));
+        const chatB = yield* orch.createChatSession(claudeChat("Chat B"));
+        yield* say(chatA.id, "seed A");
 
         blockFork = true;
         const forkFiber = yield* Effect.forkChild(
           orch.forkChatSession({ chatSessionId: chatA.id }),
         );
         yield* Deferred.await(forkStarted);
-        const unrelatedRunId = yield* orch.sendToChatSession({
-          chatSessionId: chatB.id,
-          prompt: NonBlankString.make("unrelated B"),
-        });
-        const unrelatedTask = yield* orch.waitTask(unrelatedRunId);
+        const unrelatedTask = yield* say(chatB.id, "unrelated B");
         yield* Deferred.succeed(forkGate, undefined);
         const slowFork = yield* Fiber.join(forkFiber);
         blockFork = false;
@@ -923,23 +824,20 @@ describe("Conversation forking", () => {
         };
         return yield* Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(project);
-          const lead = makeBot();
-          const other = makeBot({
+          const lead = makeLead();
+          const other = makeLead({
             id: BotId.make("bot-other"),
-            name: NonBlankString.make("@other"),
+            name: "@other",
           });
           yield* orch.registerBot(lead);
           yield* orch.registerBot(other);
-          yield* orch.waitTask(
-            yield* orch.delegateTask({ botId: lead.id, prompt: NonBlankString.make("hello") }),
-          );
+          yield* ask(lead.id, "hello");
           const leadSession = (yield* orch.listChatSessions()).find(
             (session) => session.owner._tag === "Bot" && session.owner.botId === lead.id,
           )!;
           const newTask = (title: string) =>
             orch.createWorkTask(
-              { projectId: project.id, title: NonBlankString.make(title) },
+              { projectId: mainProject.id, title: NonBlankString.make(title) },
               UserActor.make({}),
             );
           const [forLead, forOther] = [yield* newTask("Lead"), yield* newTask("Other")];
@@ -951,7 +849,7 @@ describe("Conversation forking", () => {
           const message = yield* orch.sendBotMessage({
             fromBotId: other.id,
             toBotId: lead.id,
-            message: NonBlankString.make("ping"),
+            message: "ping",
           });
           const waiting = yield* Effect.forkChild(
             orch.dispatchWorkTask(
@@ -984,14 +882,7 @@ describe("Conversation forking", () => {
           yield* Fiber.join(fork);
           yield* Fiber.join(delivered);
           return { message, otherRun, promptsDuringFork };
-        }).pipe(
-          Effect.provide(
-            Orchestrator.layer.pipe(
-              Layer.provide(OrchestratorStore.layerMemory),
-              Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
-            ),
-          ),
-        );
+        }).pipe(Effect.provide(orchestratorOver(adapter)));
       }).pipe(Effect.scoped, Effect.timeout("5 seconds")),
     );
     expect(outcome.message._tag).toBe("Queued");
@@ -1002,10 +893,10 @@ describe("Conversation forking", () => {
   it("puts a fork back in plan mode when only the source's plan was approved", () => {
     const source = ChatSession.make({
       id: ChatSessionId.make("sess-plan"),
-      projectId: project.id,
-      owner: { _tag: "OneOff", title: NonBlankString.make("Plan") },
+      projectId: mainProject.id,
+      owner: { _tag: "OneOff", title: "Plan" },
       target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-      cwd: project.cwd,
+      cwd: mainProject.cwd,
       mode: "default",
       setup: "full",
       planApproved: true,
@@ -1013,15 +904,13 @@ describe("Conversation forking", () => {
       createdAt: 1,
       updatedAt: 1,
     });
-    const fork = buildForkedChatSession({
-      id: ChatSessionId.make("sess-fork"),
-      source,
-      sourceOwner: OneOffSessionOwner.make({ title: NonBlankString.make("Plan") }),
-      sourceName: NonBlankString.make("Plan"),
-      title: NonBlankString.make("Fork"),
-      forkedSessionId: SessionId.make("forked"),
-      now: 2,
-    });
+    const title = "Fork";
+    const fork = buildForkedChatSession(
+      ChatSessionId.make("sess-fork"),
+      { session: source, owner: OneOffSessionOwner.make({ title }), name: title, title },
+      SessionId.make("forked"),
+      2,
+    );
     expect(fork).toMatchObject({ mode: "plan", planApproved: false, grants: [] });
   });
 
@@ -1047,16 +936,10 @@ describe("Conversation forking", () => {
         };
         return yield* Effect.gen(function* () {
           const orch = yield* Orchestrator;
-          yield* orch.registerProject(project);
-          const chat = yield* orch.createChatSession({
-            projectId: project.id,
-            title: NonBlankString.make("Chat"),
-            target: { _tag: "Claude", model: ClaudeModel.make("claude-sonnet-5-6") },
-            mode: "default",
-          });
+          const chat = yield* orch.createChatSession(claudeChat("Chat"));
           const taskId = yield* orch.sendToChatSession({
             chatSessionId: chat.id,
-            prompt: NonBlankString.make("hello"),
+            prompt: "hello",
           });
           yield* Deferred.await(closing);
           const shown = yield* orch.getTask(taskId);
@@ -1065,14 +948,7 @@ describe("Conversation forking", () => {
           yield* Deferred.succeed(closeGate, undefined);
           const { session } = yield* Fiber.join(fork);
           return { shown, session, chat };
-        }).pipe(
-          Effect.provide(
-            Orchestrator.layer.pipe(
-              Layer.provide(OrchestratorStore.layerMemory),
-              Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
-            ),
-          ),
-        );
+        }).pipe(Effect.provide(orchestratorOver(adapter)));
       }).pipe(Effect.scoped, Effect.timeout("5 seconds")),
     );
     expect(outcome.shown.state._tag).toBe("Done");

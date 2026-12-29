@@ -19,6 +19,9 @@ export type HarnessId = typeof HarnessId.Type;
 export const UsageHarnessId = Schema.Literals(["claude", "gemini"]);
 export type UsageHarnessId = typeof UsageHarnessId.Type;
 
+export const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+export const PositiveFinite = Schema.Finite.check(Schema.isGreaterThan(0));
+
 export const ClaudeModel = NonBlankString.pipe(Schema.brand("ClaudeModel"));
 export type ClaudeModel = typeof ClaudeModel.Type;
 
@@ -38,15 +41,15 @@ export const DEFAULT_THINKING_LEVEL: GeminiThinkingLevel = "medium";
 
 export const ClaudeTarget = Schema.TaggedStruct("Claude", {
   model: ClaudeModel,
-  thinkingLevel: Schema.optionalKey(ClaudeThinkingLevel),
-  sessionId: Schema.optionalKey(SessionId),
+  thinkingLevel: Schema.optional(ClaudeThinkingLevel),
+  sessionId: Schema.optional(SessionId),
 });
 export type ClaudeTarget = typeof ClaudeTarget.Type;
 
 export const GeminiTarget = Schema.TaggedStruct("Gemini", {
   model: GeminiModel,
-  thinkingLevel: Schema.optionalKey(GeminiThinkingLevel),
-  sessionId: Schema.optionalKey(SessionId),
+  thinkingLevel: Schema.optional(GeminiThinkingLevel),
+  sessionId: Schema.optional(SessionId),
 });
 export type GeminiTarget = typeof GeminiTarget.Type;
 
@@ -57,8 +60,8 @@ export const OpenCodeModel = Schema.Union([
 
 export const OpenCodeTarget = Schema.TaggedStruct("OpenCode", {
   model: OpenCodeModel,
-  thinkingLevel: Schema.optionalKey(ThinkingLevel),
-  sessionId: Schema.optionalKey(SessionId),
+  thinkingLevel: Schema.optional(ThinkingLevel),
+  sessionId: Schema.optional(SessionId),
 });
 export type OpenCodeTarget = typeof OpenCodeTarget.Type;
 
@@ -98,27 +101,27 @@ export const TurnRequest = Schema.Struct({
   cwd: NonBlankString,
   mode: PermissionMode,
   setup: SessionSetup,
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  systemPrompt: Schema.optional(NonBlankString),
   /** Empty when the turn gets no MCP servers. */
   mcpServers: Schema.Array(McpServerSpec),
   /** Conversation-scoped always-allow grants to re-apply in default mode. */
-  grants: Schema.optionalKey(Schema.Array(SessionGrant)),
+  grants: Schema.optional(Schema.Array(SessionGrant)),
   /** Whether ExitPlanMode may switch this conversation out of plan mode. */
-  allowPlanApproval: Schema.optionalKey(Schema.Boolean),
+  allowPlanApproval: Schema.optional(Schema.Boolean),
 });
 export type TurnRequest = typeof TurnRequest.Type;
 
 export const ClaudeForkRequest = Schema.TaggedStruct("Claude", {
   sessionId: SessionId,
   cwd: NonBlankString,
-  title: Schema.optionalKey(NonBlankString),
+  title: Schema.optional(NonBlankString),
 });
 export type ClaudeForkRequest = typeof ClaudeForkRequest.Type;
 
 export const GeminiForkRequest = Schema.TaggedStruct("Gemini", {
   sessionId: SessionId,
   cwd: NonBlankString,
-  systemPrompt: Schema.optionalKey(NonBlankString),
+  systemPrompt: Schema.optional(NonBlankString),
 });
 export type GeminiForkRequest = typeof GeminiForkRequest.Type;
 
@@ -154,7 +157,7 @@ export type ToolStarted = typeof ToolStarted.Type;
 
 export const ToolSucceeded = Schema.TaggedStruct("ToolSucceeded", {
   toolCallId: ToolCallId,
-  detail: Schema.optionalKey(Schema.String),
+  detail: Schema.optional(Schema.String),
 });
 export type ToolSucceeded = typeof ToolSucceeded.Type;
 
@@ -169,7 +172,7 @@ export const Subagent = Schema.Struct({
   id: SubagentId,
   description: Schema.NonEmptyString,
   status: Schema.Literals(["running", "completed", "failed", "stopped"]),
-  totalTokens: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  totalTokens: NonNegativeFinite,
 });
 export type Subagent = typeof Subagent.Type;
 
@@ -177,8 +180,8 @@ export const SubagentUpdated = Schema.TaggedStruct("SubagentUpdated", { subagent
 export type SubagentUpdated = typeof SubagentUpdated.Type;
 
 export const ContextUsage = Schema.Struct({
-  usedTokens: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-  maxTokens: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
+  usedTokens: NonNegativeFinite,
+  maxTokens: Schema.optional(PositiveFinite),
 });
 export type ContextUsage = typeof ContextUsage.Type;
 
@@ -198,7 +201,7 @@ export const UsageWindow = Schema.Struct({
   /** Percentage of the window used, 0 to 100. */
   usedPercent: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   /** Epoch milliseconds when this window resets, if known. */
-  resetsAt: Schema.optionalKey(Schema.Finite),
+  resetsAt: Schema.optional(Schema.Finite),
   /** True when the harness explicitly reported this window as rejected / hit. */
   limitHit: Schema.Boolean,
 });
@@ -213,7 +216,7 @@ export type RateLimitUpdated = typeof RateLimitUpdated.Type;
 /** The last event of a turn, once any background subagents have reported back too. */
 export const TurnCompleted = Schema.TaggedStruct("TurnCompleted", {
   sessionId: SessionId,
-  costUsd: Schema.optionalKey(Schema.Finite),
+  costUsd: Schema.optional(Schema.Finite),
 });
 export type TurnCompleted = typeof TurnCompleted.Type;
 
