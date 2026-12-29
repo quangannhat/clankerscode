@@ -1,9 +1,13 @@
 import { Effect, Layer, Predicate } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { BrowserHost } from "effect/ui/html";
-import { Clipboard, ClipboardError, ControlPlaneCommandsLayer } from "../ControlPlaneLogic.ts";
+import { ControlPlaneCommandsLayer } from "../ControlPlaneLogic.ts";
 import { OrchestratorClient } from "../OrchestratorClient.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
+import { ListSlashCommands } from "./Composer.ts";
+import { BrowseDirectory } from "./NewProjectForm.ts";
+import { JiraPanelLayer } from "./JiraPanel.ts";
+import { Clipboard, ClipboardError, RoutinesPageLayer } from "./RoutinesPage.ts";
 
 const BrowserClipboardLayer = Layer.succeed(
   Clipboard,
@@ -31,7 +35,15 @@ const rootEl = document.getElementById("app");
 if (Predicate.isNotNull(rootEl)) {
   const clientLayer = OrchestratorClient.layerHttp("").pipe(Layer.provide(FetchHttpClient.layer));
   const appLayer = BrowserHost.mount(ControlPlaneWeb, {}, rootEl).pipe(
-    Layer.provide(ControlPlaneCommandsLayer),
+    Layer.provide(
+      Layer.mergeAll(
+        ControlPlaneCommandsLayer,
+        JiraPanelLayer,
+        RoutinesPageLayer,
+        BrowseDirectory.layer,
+        ListSlashCommands.layer,
+      ),
+    ),
     Layer.provide(BrowserClipboardLayer),
     Layer.provide(clientLayer),
   );

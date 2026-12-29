@@ -2,11 +2,9 @@ import { describe, expect, it } from "vitest";
 import { Effect, Record, Schema } from "effect";
 import { Story } from "effect/ui/testing";
 import {
-  HarnessCommandsReady,
   HarnessUsageAvailable,
   HarnessUsageSnapshot,
   HarnessUsageUnavailable,
-  SlashCommandOption,
   usageWarningsOf,
 } from "../harness/controlsSchema.ts";
 import { STARTER_ROLES } from "../orchestrator/roles.ts";
@@ -18,8 +16,8 @@ import {
   RoutineId,
   RoutineNotFound,
 } from "../routines/schema.ts";
-import { JiraKey, type JiraLinkOverview, JiraProjectKey, JiraUnavailable } from "../rpc/jira.ts";
-import { defaultJiraFilter, type JiraFilter } from "../rpc/jiraFilter.ts";
+import { JiraKey, JiraProjectKey, JiraUnavailable } from "../rpc/jira.ts";
+import { defaultJiraFilter } from "../rpc/jiraFilter.ts";
 import {
   ApprovalId,
   AutoTurnLimitReached,
@@ -51,7 +49,6 @@ import {
   RoleRemoved,
 } from "../orchestrator/schema.ts";
 import {
-  BrowseDirectory,
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
@@ -65,27 +62,16 @@ import {
   UpdateBot,
   UpdateChatSession,
   ImportJiraIssues,
-  LinkJiraProject,
   LoadHarnessModels,
   LoadHarnessUsage,
-  LoadJiraLinks,
-  LoadJiraProjects,
-  LoadJiraStatuses,
-  LoadRoutines,
-  LoadSlashCommands,
-  SyncJiraCopies,
-  UnlinkJiraProject,
   LoadSnapshot,
   LoadTaskTrace,
-  PreviewJiraIssue,
   QuestionRequestDraft,
-  SearchJira,
   RegisterBot,
   RegisterProject,
   DispatchWorkTask,
   ResolveApproval,
   UpdateWorkTask,
-  activeSlashMenu,
   isQuestionDraftReady,
 } from "./ControlPlaneLogic.ts";
 import { describeClientFailure } from "./OrchestratorClient.ts";
@@ -98,9 +84,6 @@ const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
-const decodeRegisterProjectArgs = Schema.decodeUnknownEffect(
-  Schema.Struct({ project: ProjectConfig }),
-);
 const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
 
 const mainProject = decodeProject({
@@ -164,12 +147,7 @@ describe("ControlPlaneLogic", () => {
           }),
         );
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
-        expect(s.subscriptions).toEqual([
-          "orchestrator-events",
-          "jira-copies",
-          "routines-changed",
-          "harness-models-init",
-        ]);
+        expect(s.subscriptions).toEqual(["orchestrator-events", "harness-models-init"]);
 
         // Blank prompt is ignored
         s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "   " })).send(
@@ -608,12 +586,6 @@ describe("ControlPlaneLogic", () => {
 
         s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" }))
           .send(ControlPlaneMessage.SelectedRoutinesView())
-          .resolve(
-            LoadRoutines,
-            ControlPlaneMessage.LoadedRoutines({
-              result: { routinesDir: "/tmp/routines", routines: [], loadErrors: [] },
-            }),
-          )
           .send(ControlPlaneMessage.OpenedTask({ taskId }));
         // The "Needs you" banner shows on every page, so opening a run also leaves Routines or Usage.
         expect(s.model.workspaceArea).toBe("projects");
@@ -622,21 +594,13 @@ describe("ControlPlaneLogic", () => {
         expect(s.model.selection).toEqual({ _tag: "Bot", botId: claudeBot.id });
         expect(s.model.drawer._tag).toBe("Closed");
 
-        // Invalid project form shows validation error
-        s.send(ControlPlaneMessage.ToggledNewProjectForm()).send(
-          ControlPlaneMessage.SubmittedNewProject(),
-        );
-        expect(s.model.error).toContain("Invalid project configuration");
-        expect(s.pending).toHaveLength(0);
-
         // Registering a project adds it and opens step 1 of the create dialog for that project
-        s.send(ControlPlaneMessage.ChangedNewProjectField({ field: "name", value: "api-repo" }))
-          .send(ControlPlaneMessage.ChangedNewProjectField({ field: "cwd", value: "/tmp/api" }))
-          .send(ControlPlaneMessage.SubmittedNewProject())
-          .expectExact(RegisterProject);
-
-        const newProj = (yield* decodeRegisterProjectArgs(s.pending[0]?.command.args)).project;
+        const newProj = decodeProject({ id: "api-repo", name: "api-repo", cwd: "/tmp/api" });
+        s.send(ControlPlaneMessage.ToggledNewProjectForm())
+          .send(ControlPlaneMessage.SubmittedNewProject({ project: newProj }))
+          .expectExact(RegisterProject.make({ project: newProj }));
         s.resolve(RegisterProject, ControlPlaneMessage.ProjectRegistered({ project: newProj }));
+        expect(s.model.addingProject).toBe(false);
         expect(s.model.projects).toHaveLength(2);
         expect(s.model.createDialog).toEqual({ _tag: "ChooseType", projectId: newProj.id });
 
@@ -940,89 +904,22 @@ describe("ControlPlaneLogic project scope", () => {
     );
   });
 
-  it("picks a project folder by browsing and names the project after it", async () => {
+  it("imports picked Jira work as tasks, and keeps picks until they are", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* Story.make(ControlPlaneLogic, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [],
-            bots: [],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-        const listing = (path: string, entries: ReadonlyArray<string>) => ({
-          path,
-          parent: "/home",
-          home: "/home/me",
-          isGitRepo: false,
-          truncated: false,
-          entries: entries.map((name) => ({ name, path: `${path}/${name}`, isGitRepo: true })),
-        });
-
-        // Browsing starts at home when no folder is typed yet
-        s.send(ControlPlaneMessage.ToggledNewProjectForm())
-          .send(ControlPlaneMessage.OpenedFolderBrowser())
-          .expectExact(BrowseDirectory);
-        expect(s.pending[0]?.command.args).toEqual({ path: null });
-        s.resolve(
-          BrowseDirectory,
-          ControlPlaneMessage.LoadedFolder({ listing: listing("/home/me", ["code"]) }),
-        );
-        const browserTag = () =>
-          s.model.newProjectForm._tag === "Open" ? s.model.newProjectForm.browser._tag : "Closed";
-        expect(browserTag()).toBe("Showing");
-
-        // A stray reply for a folder nobody is waiting on doesn't replace the listing
-        s.send(ControlPlaneMessage.LoadedFolder({ listing: listing("/stale", []) }));
-        expect(s.model.newProjectForm).toMatchObject({
-          browser: { _tag: "Showing", listing: { path: "/home/me" } },
-        });
-
-        // A folder that can't be read shows inside the browser, not as a global error
-        s.send(ControlPlaneMessage.BrowsedFolder({ path: "/root" })).expectExact(BrowseDirectory);
-        s.resolve(
-          BrowseDirectory,
-          ControlPlaneMessage.FolderBrowseFailed({ path: "/root", message: "EACCES" }),
-        );
-        expect(browserTag()).toBe("Failed");
-        expect(s.model.error).toBeNull();
-
-        // Choosing a folder fills the path, names the project after it, and closes the browser
-        s.send(ControlPlaneMessage.ChoseFolder({ path: "/home/me/code/rocket-shop" }));
-        expect(s.model.newProjectForm).toMatchObject({
-          _tag: "Open",
-          name: "rocket-shop",
-          cwd: "/home/me/code/rocket-shop",
-          browser: { _tag: "Hidden" },
-        });
-
-        // A listing that arrives after the browser closed is ignored
-        s.send(ControlPlaneMessage.LoadedFolder({ listing: listing("/late", []) }));
-        expect(browserTag()).toBe("Hidden");
-
-        s.send(ControlPlaneMessage.SubmittedNewProject()).expectExact(RegisterProject);
-        const project = decodeProject({
-          id: "rocket-shop",
-          name: "rocket-shop",
-          cwd: "/home/me/code/rocket-shop",
-        });
-        expect(s.pending[0]?.command.args).toEqual({ project });
-        s.resolve(RegisterProject, ControlPlaneMessage.ProjectRegistered({ project }));
-        expect(s.model.selectedProjectId).toBe(project.id);
-        expect(s.model.newProjectForm._tag).toBe("Closed");
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("searches synced Jira projects only, starting with the one you just linked", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* Story.make(ControlPlaneLogic, {});
+        const taskOf = (id: string, key: string) =>
+          WorkTask.make({
+            id: decodeWorkTaskId(id),
+            projectId: mainProject.id,
+            title: `Work ${key}`,
+            description: "",
+            status: "todo",
+            source: ExternalTaskSource.make({ provider: "jira", externalKey: decodeKey(key) }),
+            details: "",
+            activity: [],
+            updatedAt: 1,
+          });
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
@@ -1030,359 +927,43 @@ describe("ControlPlaneLogic project scope", () => {
             projects: [mainProject],
             bots: [],
             chatSessions: [],
-            workTasks: [],
+            workTasks: [taskOf("wt-1", "ABC-1")],
             tasks: [],
           }),
         );
-        const xyz = Schema.decodeUnknownSync(JiraProjectKey)("XYZ");
-        const overview = (links: JiraLinkOverview["links"]): JiraLinkOverview => ({
-          projectId: mainProject.id,
-          links,
-          suggestions: [],
-        });
-        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id }))
-          .expectExact(LoadJiraLinks, LoadJiraProjects)
-          .keepPending(LoadJiraProjects)
-          .resolve(
-            LoadJiraLinks,
-            ControlPlaneMessage.JiraLinksLoadFailed({ projectId: mainProject.id, message: "db" }),
-          )
-          // Not knowing what's synced, there's nothing to search
-          .expectExact(LoadJiraProjects);
-        expect(s.model.jiraImport).toMatchObject({
-          links: { _tag: "Failed", message: "db" },
-          results: { _tag: "Idle" },
-        });
-        s.send(ControlPlaneMessage.SearchedJira()).expectExact(LoadJiraProjects);
-        s.send(ControlPlaneMessage.RetriedJiraLinks())
-          .expectExact(LoadJiraProjects, LoadJiraLinks)
-          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: overview([]) }))
-          // Nothing synced: nothing to search, whatever the project list says
-          .expectExact(LoadJiraProjects);
-        s.send(ControlPlaneMessage.SearchedJira()).expectExact(LoadJiraProjects);
-        s.send(ControlPlaneMessage.PickedJiraStatus({ status: { _tag: "Any" } }));
-        expect(s.pending).toHaveLength(1);
-        expect(s.model.jiraFilter).toBeNull();
-        s.resolve(
-          LoadJiraProjects,
-          ControlPlaneMessage.JiraProjectsLoadFailed({ message: "old acli" }),
-        ).expectNone();
-        expect(s.model.jiraImport).toMatchObject({ results: { _tag: "Idle" } });
-
-        // Syncing a project shows it straight away (live until the first copy lands)
-        s.send(ControlPlaneMessage.LinkedJiraProject({ jiraProject: xyz })).expectExact(
-          LinkJiraProject,
-        );
-        s.resolve(
-          LinkJiraProject,
-          ControlPlaneMessage.JiraProjectLinked({
-            overview: overview([{ jiraProject: xyz, copy: { _tag: "Copying" } }]),
-            jiraProject: xyz,
-          }),
-        ).expectExact(SearchJira, LoadJiraStatuses, LoadJiraLinks);
-        expect(s.pending[0]?.command.args).toEqual({
-          filter: {
-            project: "XYZ",
-            assignee: "unassigned",
-            status: { _tag: "NotDone" },
-            text: "",
-          },
-        });
-        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "x" })).resolve(
-          LoadJiraStatuses,
-          ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject: xyz, message: "x" }),
-        );
-        s.resolve(
-          LoadJiraLinks,
-          ControlPlaneMessage.LoadedJiraLinks({
-            overview: overview([{ jiraProject: xyz, copy: { _tag: "Copying" } }]),
-          }),
-        ).expectNone();
-        expect(s.model.jiraImport).toMatchObject({ filter: { project: "XYZ" } });
-
-        // A link that fails says so, and stays where it was
-        const abc = Schema.decodeUnknownSync(JiraProjectKey)("ABC");
-        s.send(ControlPlaneMessage.LinkedJiraProject({ jiraProject: abc }))
-          .expectExact(LinkJiraProject)
-          .resolve(LinkJiraProject, ControlPlaneMessage.JiraLinkChangeFailed({ message: "nope" }))
-          .expectNone();
-        expect(s.model.error).toContain("nope");
-        expect(s.model.jiraImport).toMatchObject({ filter: { project: "XYZ" } });
-
-        // Unlinking the shown project moves on to another synced one
-        const both = overview([
-          { jiraProject: xyz, copy: { _tag: "Copying" } },
-          { jiraProject: abc, copy: { _tag: "Copying" } },
-        ]);
-        s.send(ControlPlaneMessage.LinkedJiraProject({ jiraProject: abc }))
-          .resolve(
-            LinkJiraProject,
-            ControlPlaneMessage.JiraProjectLinked({ overview: both, jiraProject: abc }),
-          )
-          .expectExact(SearchJira, LoadJiraStatuses, LoadJiraLinks)
-          .resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "x" }))
-          .resolve(
-            LoadJiraStatuses,
-            ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject: abc, message: "x" }),
-          )
-          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: both }));
-        expect(s.model.jiraImport).toMatchObject({ filter: { project: "ABC" } });
-        s.send(ControlPlaneMessage.UnlinkedJiraProject({ jiraProject: abc }))
-          .resolve(
-            UnlinkJiraProject,
-            ControlPlaneMessage.JiraProjectUnlinked({
-              overview: overview([{ jiraProject: xyz, copy: { _tag: "Copying" } }]),
-            }),
-          )
-          .expectExact(SearchJira, LoadJiraStatuses, LoadJiraLinks);
-        expect(s.model.jiraImport).toMatchObject({
-          filter: { project: "XYZ", status: { _tag: "NotDone" } },
-          statuses: { _tag: "Loading", jiraProject: "XYZ" },
-        });
-        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "x" }))
-          .resolve(
-            LoadJiraStatuses,
-            ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject: xyz, message: "x" }),
-          )
-          .resolve(
-            LoadJiraLinks,
-            ControlPlaneMessage.LoadedJiraLinks({
-              overview: overview([{ jiraProject: xyz, copy: { _tag: "Copying" } }]),
-            }),
-          )
-          .expectNone();
-
-        // Unlinking the last synced project leaves nothing to search
-        s.send(ControlPlaneMessage.UnlinkedJiraProject({ jiraProject: xyz })).expectExact(
-          UnlinkJiraProject,
-        );
-        s.resolve(
-          UnlinkJiraProject,
-          ControlPlaneMessage.JiraProjectUnlinked({ overview: overview([]) }),
-        )
-          .expectExact(LoadJiraLinks)
-          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: overview([]) }))
-          .expectNone();
-        expect(s.model.jiraImport).toMatchObject({
-          filter: { project: null },
-          results: { _tag: "Idle" },
-        });
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("finds Jira work with filters, previews it, and imports picks as tasks", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* Story.make(ControlPlaneLogic, {});
-        const alreadyHere = WorkTask.make({
-          id: decodeWorkTaskId("wt-1"),
-          projectId: mainProject.id,
-          title: "Imported before",
-          description: "",
-          status: "todo",
-          source: ExternalTaskSource.make({ provider: "jira", externalKey: decodeKey("ABC-1") }),
-          details: "",
-          activity: [],
-          updatedAt: 1,
-        });
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [],
-            chatSessions: [],
-            workTasks: [alreadyHere],
-            tasks: [],
-          }),
-        );
-        const issue = (key: string) => ({
-          key: decodeKey(key),
-          summary: `Work ${key}`,
-          status: "To Do",
-          statusCategory: "new" as const,
-          issueType: "Bug",
-          assignee: null,
-          url: null,
-        });
-        const abcFilter = defaultJiraFilter(Schema.decodeUnknownSync(JiraProjectKey)("ABC"));
-        const listed = (jql: string, keys: ReadonlyArray<string>, filter: JiraFilter = abcFilter) =>
-          ControlPlaneMessage.LoadedJiraIssues({
-            result: { jql, issues: keys.map(issue), truncated: false, source: { _tag: "Live" } },
-            filter,
+        const projectId = mainProject.id;
+        const picks = [decodeKey("ABC-2"), decodeKey("XYZ-2")];
+        const imported = (tasks: ReadonlyArray<WorkTask>, alreadyImported: typeof picks) =>
+          ControlPlaneMessage.JiraIssuesImported({
+            projectId,
+            result: { imported: tasks, alreadyImported },
           });
         const panel = () => s.model.jiraImport;
-        const projectKey = Schema.decodeUnknownSync(JiraProjectKey);
-        const abc = { key: projectKey("ABC"), name: "Alphabet" };
-        const xyz = { key: projectKey("XYZ"), name: "Last letters" };
 
-        const byFilter = (filter: Partial<JiraFilter>) => ({
-          filter: { ...defaultJiraFilter(abc.key), ...filter },
-        });
-        const statuses = [
-          { name: "To Do", category: "new" as const },
-          { name: "In Progress", category: "indeterminate" as const },
-          { name: "Done", category: "done" as const },
-        ];
-
-        const qqq = projectKey("QQQ");
-        const abcOverview: JiraLinkOverview = {
-          projectId: mainProject.id,
-          links: [abc.key, xyz.key].map((jiraProject) => ({
-            jiraProject,
-            copy: {
-              _tag: "Ready" as const,
-              syncedAt: 1,
-              issueCount: 3,
-              refreshing: false,
-              lastError: null,
-            },
-          })),
-          suggestions: [{ jiraProject: qqq, mentions: 4 }],
-        };
-        const xyzStatuses = ControlPlaneMessage.LoadedJiraStatuses({
-          jiraProject: xyz.key,
-          statuses: [{ name: "Open", category: "new" }],
-        });
-
-        // First open: the links and the project list load; the search starts in the
-        // Jira project this project keeps synced, over the one you looked at last
-        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id })).expectExact(
-          LoadJiraLinks,
-          LoadJiraProjects,
-        );
-        expect(panel()).toMatchObject({ _tag: "Open", results: { _tag: "Idle" } });
-        s.resolve(
-          LoadJiraProjects,
-          ControlPlaneMessage.LoadedJiraProjects({ list: { recent: [xyz], all: [abc, xyz] } }),
-        ).expectExact(LoadJiraLinks);
-        s.resolve(
-          LoadJiraLinks,
-          ControlPlaneMessage.LoadedJiraLinks({
-            overview: abcOverview,
-          }),
-        ).expectExact(SearchJira, LoadJiraStatuses);
-        // open work nobody has taken yet
-        expect(s.pending.map((p) => p.command.args)).toEqual([
-          byFilter({}),
-          { jiraProject: "ABC" },
-        ]);
-        s.resolve(SearchJira, listed("first", ["ABC-1", "ABC-2", "ABC-3"])).resolve(
-          LoadJiraStatuses,
-          ControlPlaneMessage.LoadedJiraStatuses({ jiraProject: abc.key, statuses }),
-        );
-        expect(panel()).toMatchObject({
-          results: { _tag: "Listed" },
-          statuses: { _tag: "Loaded", jiraProject: "ABC" },
-        });
-
-        // A finished sync of that project repeats the listed search quietly (not words
-        // still being typed) and refreshes the sync line
-        s.send(ControlPlaneMessage.ChangedJiraCopy({ jiraProject: qqq })).expectNone();
-        s.send(ControlPlaneMessage.ChangedJiraText({ text: "half-ty" }));
-        s.send(ControlPlaneMessage.ChangedJiraCopy({ jiraProject: abc.key })).expectExact(
-          LoadJiraLinks,
-          LoadJiraStatuses,
-          SearchJira,
-        );
-        expect(panel()).toMatchObject({ results: { _tag: "Listed" } });
-        expect(s.pending[2]?.command.args).toEqual(byFilter({}));
-        s.resolve(SearchJira, listed("again", ["ABC-1", "ABC-2", "ABC-3"]))
-          .resolve(
-            LoadJiraStatuses,
-            ControlPlaneMessage.LoadedJiraStatuses({ jiraProject: abc.key, statuses }),
-          )
-          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
-        expect(panel()).toMatchObject({ results: { _tag: "Listed" } });
-        s.send(ControlPlaneMessage.ChangedJiraText({ text: "" }));
-
-        // Refresh, keep synced and unlink go to the server
-        s.send(ControlPlaneMessage.RefreshedJiraCopies()).expectExact(
-          SyncJiraCopies.make({ projectId: mainProject.id }),
-        );
-        s.resolve(SyncJiraCopies, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
-        s.send(ControlPlaneMessage.LinkedJiraProject({ jiraProject: qqq })).expectExact(
-          LinkJiraProject.make({ input: { projectId: mainProject.id, jiraProject: qqq } }),
-        );
-        s.resolve(LinkJiraProject, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }));
-
-        // The project's own statuses: unticking one names the rest
-        s.send(ControlPlaneMessage.ToggledJiraStatus({ name: "In Progress" })).expectExact(
-          SearchJira,
-        );
-        expect(s.pending[0]?.command.args).toEqual(
-          byFilter({ status: { _tag: "Named", names: ["To Do"] } }),
-        );
-        s.resolve(SearchJira, listed("named", ["ABC-1", "ABC-2", "ABC-3"]));
-
-        // Already-imported items can't be picked; "pick all listed" takes only new ones
-        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("ABC-1") }));
-        expect(panel()).toMatchObject({ selected: [] });
-        s.send(ControlPlaneMessage.ToggledAllJiraIssues());
-        expect(panel()).toMatchObject({ selected: ["ABC-2", "ABC-3"] });
-        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("ABC-3") }));
-
-        // Reading an item before picking it; only the item asked for last may land
-        s.send(ControlPlaneMessage.PreviewedJiraIssue({ key: decodeKey("ABC-2") })).expectExact(
-          PreviewJiraIssue,
-        );
-        s.send(
-          ControlPlaneMessage.LoadedJiraPreview({ issue: { ...issue("ABC-9"), description: "" } }),
-        );
-        expect(panel()).toMatchObject({ preview: { _tag: "Loading", key: "ABC-2" } });
-        s.resolve(
-          PreviewJiraIssue,
-          ControlPlaneMessage.LoadedJiraPreview({
-            issue: { ...issue("ABC-2"), description: "It leaks." },
-          }),
-        );
-        expect(panel()).toMatchObject({
-          preview: { _tag: "Showing", issue: { key: "ABC-2", description: "It leaks." } },
-        });
-
-        // Filters search right away; words wait for Enter; picks survive new searches
-        s.send(ControlPlaneMessage.PickedJiraAssignee({ assignee: "mine" })).expectExact(
-          SearchJira,
-        );
-        expect(s.pending[0]?.command.args).toEqual(
-          byFilter({ assignee: "mine", status: { _tag: "Named", names: ["To Do"] } }),
-        );
-        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "not logged in" }));
-        expect(panel()).toMatchObject({ results: { _tag: "Failed", message: "not logged in" } });
-        expect(s.model.error).toBeNull();
-        s.send(ControlPlaneMessage.ChangedJiraText({ text: "lock" }));
-        expect(s.pending).toHaveLength(0);
-        s.send(ControlPlaneMessage.PickedJiraProject({ project: xyz.key }))
-          .expectExact(SearchJira, LoadJiraStatuses)
-          .resolve(SearchJira, listed("x", ["XYZ-1"]))
-          .resolve(LoadJiraStatuses, xyzStatuses)
-          .send(ControlPlaneMessage.SearchedJira())
-          .expectExact(SearchJira);
-        // another project has other statuses: back to "not done"
-        expect(s.pending[0]?.command.args).toEqual(
-          byFilter({ project: xyz.key, assignee: "mine", text: "lock" }),
-        );
-        expect(panel()).toMatchObject({ statuses: { _tag: "Loaded", jiraProject: "XYZ" } });
-        s.resolve(SearchJira, listed("y", ["XYZ-2"])).send(
-          ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("XYZ-2") }),
-        );
-        expect(panel()).toMatchObject({ selected: ["ABC-2", "XYZ-2"] });
+        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId }));
+        // Nothing picked: nothing to import
+        s.send(ControlPlaneMessage.SubmittedJiraImport()).expectNone();
+        s.send(ControlPlaneMessage.PickedJiraIssues({ keys: picks }));
 
         // A stray outside click doesn't throw away picks
         s.send(ControlPlaneMessage.ClosedJiraImport({ outsidePress: true }));
-        expect(panel()._tag).toBe("Open");
+        expect(panel()).toMatchObject({ _tag: "Open", picked: picks });
 
-        // An import failure keeps the dialog and the picks
-        s.send(ControlPlaneMessage.SubmittedJiraImport()).expectExact(ImportJiraIssues);
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { projectId: mainProject.id, keys: ["ABC-2", "XYZ-2"] },
+        // An import failure keeps the dialog and the picks, until the next change
+        s.send(ControlPlaneMessage.SubmittedJiraImport())
+          .expectExact(
+            ImportJiraIssues.make({
+              input: { projectId, keys: [decodeKey("ABC-2"), decodeKey("XYZ-2")] },
+            }),
+          )
+          .resolve(
+            ImportJiraIssues,
+            ControlPlaneMessage.JiraImportFailed({ projectId, message: "boom" }),
+          );
+        expect(panel()).toMatchObject({
+          picked: picks,
+          note: { _tag: "Failed", message: "boom" },
         });
-        s.resolve(
-          ImportJiraIssues,
-          ControlPlaneMessage.JiraImportFailed({ projectId: mainProject.id, message: "boom" }),
-        );
-        expect(panel()).toMatchObject({ note: { _tag: "Failed", message: "boom" } });
 
         // A reply for another project's dialog never lands in this one
         s.send(
@@ -1391,56 +972,33 @@ describe("ControlPlaneLogic project scope", () => {
             message: "elsewhere",
           }),
         );
-        expect(panel()).toMatchObject({ note: { _tag: "Failed", message: "boom" } });
+        expect(panel()).toMatchObject({ note: { message: "boom" } });
         expect(s.model.error).toBe("Jira import failed: elsewhere");
 
+        // The filter searched last is kept for the next time, and clears the note
+        const filter = defaultJiraFilter(Schema.decodeUnknownSync(JiraProjectKey)("XYZ"));
+        s.send(ControlPlaneMessage.SearchedJira({ filter }));
+        expect(panel()).toMatchObject({ picked: picks, note: null });
+        expect(s.model.jiraFilter).toEqual(filter);
+
         // Everything picked turned out to be imported already: say so, keep the dialog
-        s.send(ControlPlaneMessage.SubmittedJiraImport()).expectExact(ImportJiraIssues);
-        s.resolve(
+        s.send(ControlPlaneMessage.SubmittedJiraImport()).resolve(
           ImportJiraIssues,
-          ControlPlaneMessage.JiraIssuesImported({
-            projectId: mainProject.id,
-            result: { imported: [], alreadyImported: [decodeKey("ABC-2"), decodeKey("XYZ-2")] },
-          }),
+          imported([], picks),
         );
         expect(panel()).toMatchObject({
           _tag: "Open",
-          selected: [],
+          picked: [],
           note: { _tag: "Skipped", keys: ["ABC-2", "XYZ-2"] },
         });
 
         // Success closes the dialog, adds the task, and opens it
-        s.send(ControlPlaneMessage.ToggledJiraIssue({ key: decodeKey("XYZ-1") }))
+        s.send(ControlPlaneMessage.PickedJiraIssues({ keys: [decodeKey("XYZ-1")] }))
           .send(ControlPlaneMessage.SubmittedJiraImport())
-          .expectExact(ImportJiraIssues);
-        const created = WorkTask.make({
-          ...alreadyHere,
-          id: decodeWorkTaskId("wt-2"),
-          title: "Work XYZ-1",
-          source: ExternalTaskSource.make({ provider: "jira", externalKey: decodeKey("XYZ-1") }),
-        });
-        s.resolve(
-          ImportJiraIssues,
-          ControlPlaneMessage.JiraIssuesImported({
-            projectId: mainProject.id,
-            result: { imported: [created], alreadyImported: [] },
-          }),
-        );
+          .resolve(ImportJiraIssues, imported([taskOf("wt-2", "XYZ-1")], []));
         expect(panel()._tag).toBe("Closed");
         expect(s.model.workTasks.map((t) => t.id)).toEqual(["wt-1", "wt-2"]);
         expect(s.model.drawer).toEqual({ _tag: "WorkTaskDetail", workTaskId: "wt-2" });
-
-        // Reopening: projects are known and the last filter comes back, in the synced
-        // project you used last
-        s.send(ControlPlaneMessage.OpenedJiraImport({ projectId: mainProject.id }))
-          .expectExact(LoadJiraLinks)
-          .resolve(LoadJiraLinks, ControlPlaneMessage.LoadedJiraLinks({ overview: abcOverview }))
-          .expectExact(SearchJira, LoadJiraStatuses);
-        expect(s.pending[0]?.command.args).toEqual(
-          byFilter({ project: xyz.key, assignee: "mine", text: "lock" }),
-        );
-        s.resolve(LoadJiraStatuses, xyzStatuses);
-        s.resolve(SearchJira, listed("z", []));
       }).pipe(Effect.scoped),
     );
   });
@@ -1772,7 +1330,7 @@ describe("ControlPlaneLogic project scope", () => {
     );
   });
 
-  it("loads slash commands lazily per harness+cwd, navigates/accepts/dismisses, and gates usage refresh to the Usage view", async () => {
+  it("gates usage refresh to the Usage view", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* Story.make(ControlPlaneLogic, {});
@@ -1787,65 +1345,6 @@ describe("ControlPlaneLogic project scope", () => {
             tasks: [],
           }),
         );
-
-        // Typing '/' triggers LoadSlashCommands once for (claude, /tmp/project).
-        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/" })).expectExact(LoadSlashCommands);
-        expect(s.pending[0]?.command.args).toEqual({
-          harness: "claude",
-          cwd: mainProject.cwd,
-          refresh: false,
-        });
-        s.resolve(
-          LoadSlashCommands,
-          ControlPlaneMessage.LoadedSlashCommands({
-            harness: "claude",
-            cwd: mainProject.cwd,
-            list: HarnessCommandsReady.make({
-              commands: [
-                SlashCommandOption.make({
-                  name: NonBlankString.make("compact"),
-                  description: "Compact conversation",
-                }),
-                SlashCommandOption.make({
-                  name: NonBlankString.make("code-review"),
-                  description: "Review diff",
-                }),
-                SlashCommandOption.make({
-                  name: NonBlankString.make("code"),
-                  description: "Write it",
-                }),
-              ],
-              fetchedAt: 100,
-            }),
-          }),
-        );
-
-        // Filtering and cycling selection works; cached commands do not re-fetch.
-        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
-        expect(s.pending).toHaveLength(0);
-        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
-          "compact",
-          "code-review",
-          "code",
-        ]);
-        // An exact name comes first, wherever the harness listed it.
-        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/code" }));
-        expect(activeSlashMenu(s.model).matches.map((c) => c.name)).toEqual([
-          "code",
-          "code-review",
-        ]);
-        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/co" }));
-        s.send(ControlPlaneMessage.MovedSlashSelection({ delta: 1 }));
-        expect(activeSlashMenu(s.model).activeIndex).toBe(1);
-        s.send(ControlPlaneMessage.AcceptedSlashCommand());
-        expect(s.model.prompt).toBe("/code-review ");
-        expect(activeSlashMenu(s.model).open).toBe(false);
-
-        // Escape dismisses; ordinary text never opens the menu.
-        s.send(ControlPlaneMessage.ChangedPrompt({ prompt: "/c" }));
-        expect(activeSlashMenu(s.model).open).toBe(true);
-        s.send(ControlPlaneMessage.DismissedSlashMenu());
-        expect(activeSlashMenu(s.model).open).toBe(false);
 
         // Usage view refreshes on open and enables usage-view-refresh ONLY while open.
         expect(s.subscriptions).not.toContain("usage-view-refresh");

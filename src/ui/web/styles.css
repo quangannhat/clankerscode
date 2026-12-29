@@ -2720,3 +2720,8 @@ button.tool-chip:focus-visible {
 .usage-reset {
   font-size: 11.5px;
 }
+
+/* A wrapper that leaves layout to its children. */
+.contents {
+  display: contents;
+}

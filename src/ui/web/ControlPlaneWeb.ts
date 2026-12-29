@@ -1,6 +1,6 @@
 import { Match, Option, Predicate, Schema } from "effect";
 import { Html } from "effect/ui/html";
-import { Dialog, DialogTrigger } from "effect/ui/kit";
+import { DialogTrigger } from "effect/ui/kit";
 import {
   type HarnessModelStatus,
   type HarnessUsageStatus,
@@ -37,8 +37,6 @@ import type {
   WorkTaskActivity,
   WorkTaskActor,
 } from "../../orchestrator/schema.ts";
-import { describeCron, formatTimeUntil } from "../../routines/describeCron.ts";
-import type { RoutineRun, RoutineSummary } from "../../routines/schema.ts";
 import {
   MAX_BOT_NOTES,
   type Role,
@@ -48,14 +46,11 @@ import {
 } from "../../orchestrator/schema.ts";
 import {
   activeRunForWorkTask,
-  activeSlashMenu,
   actorLabel,
   ArchiveChatSession,
   botForkAvailability,
-  type FolderBrowserState,
   type ForkAvailability,
   ForkChatSession,
-  type NewProjectFormOpen,
   oneOffForkAvailability,
   avatarCandidates,
   newBotAvatarSeed,
@@ -63,9 +58,8 @@ import {
   CancelTask,
   ControlPlaneLogic,
   ControlPlaneMessage,
-  CopyRoutineOutput,
   CreateChatSession,
-  type CreateDialogState,
+  type CreateKind,
   CreateRole,
   CreateWorkTask,
   type NewSessionForm,
@@ -79,10 +73,8 @@ import {
   DelegateTask,
   DispatchWorkTask,
   ImportJiraIssues,
-  LinkJiraProject,
   LoadHarnessModels,
   LoadHarnessUsage,
-  LoadRoutines,
   ResetBotSession,
   DeleteChatSession,
   EditedBot,
@@ -94,26 +86,19 @@ import {
   targetChoice,
   UpdateBot,
   UpdateChatSession,
-  RunRoutine,
   SendToChatSession,
-  SetRoutinePaused,
-  SyncJiraCopies,
-  UnlinkJiraProject,
-  freshJiraKeys,
   importedJiraKeys,
-  linkedJiraProjects,
-  type JiraImportNote,
-  type JiraImportOpen,
-  type JiraPreview,
-  type JiraResults,
   RegisterBot,
   RegisterProject,
   ResolveApproval,
   runOriginsOf,
   toolCallKey,
 } from "../ControlPlaneLogic.ts";
-import { type JiraLink, JiraProjectKey } from "../../rpc/jira.ts";
-import { JiraAnyStatus, JiraNotDone, tickedStatuses } from "../../rpc/jiraFilter.ts";
+import { Button, DialogFrame, formatTimestamp, pathText, TabBar } from "./parts.ts";
+import { RoutinesPage } from "./RoutinesPage.ts";
+import { Composer } from "./Composer.ts";
+import { NewProjectForm } from "./NewProjectForm.ts";
+import { JiraPanel } from "./JiraPanel.ts";
 import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 import {
   pendingBadgeText,
@@ -121,13 +106,10 @@ import {
   renderPendingRequestCard,
 } from "./UserRequestCards.ts";
 
-const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
 const decodeWorkTaskStatus = Schema.decodeUnknownOption(WorkTaskStatus);
 const JIRA_DIALOG_ID = "jira-dialog";
 const ROLES_DIALOG_ID = "roles-dialog";
 const CREATE_DIALOG_ID = "create-dialog";
-const SLASH_MENU_ID = "slash-command-listbox";
-const slashOptionId = (name: string): string => `slash-command-opt-${name}`;
 
 const THINKING_LABELS: Readonly<Record<ThinkingLevel, string>> = {
   low: "Low",
@@ -154,21 +136,9 @@ const PROP_LABELS: Record<RoleGear["prop"], string> = {
 };
 const BACK_LABELS: Record<RoleGear["back"], string> = { none: "Nothing", net: "Bug net" };
 
-const importLabel = (picked: number, importing: boolean): string => {
-  if (importing) return "Importing…";
-  if (picked === 0) return "Import";
-  return `Import ${picked} as task${picked === 1 ? "" : "s"}`;
-};
-
 const decodeRoleId = Schema.decodeUnknownOption(RoleId);
 /** The role picker's value for "its own settings"; role ids are never this. */
 const OWN_ROLE = "__own__";
-
-/**
- * Paths are shown right-to-left so a long one is cut at the start, keeping the
- * folder name visible; a leading left-to-right mark keeps the "/" in place.
- */
-const pathText = (path: string): string => `\u200E${path}`;
 
 /** How a clanker looks while one of its runs is in this state. */
 const taskMood = Match.type<TaskRecord["state"]>().pipe(
@@ -199,37 +169,6 @@ const workTaskStatusMeta = (
     Match.when("done", () => ({ label: "Done", cls: "badge badge-ok" })),
     Match.exhaustive,
   );
-
-const formatTimestamp = (ms: number): string => {
-  const d = new Date(ms);
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-};
-
-const formatDurationMs = (startedAt: number, finishedAt: number): string => {
-  const ms = Math.max(0, finishedAt - startedAt);
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-};
-
-const routineRunBadge = (
-  run: RoutineRun | null,
-  paused: boolean,
-): { readonly label: string; readonly cls: string } => {
-  if (paused) return { label: "Paused", cls: "badge badge-muted" };
-  if (Predicate.isNull(run)) return { label: "Idle", cls: "badge badge-muted" };
-  return Match.type<RoutineRun["state"]>().pipe(
-    Match.tagsExhaustive({
-      Running: () => ({ label: "Running", cls: "badge badge-info" }),
-      Done: () => ({ label: "Done", cls: "badge badge-ok" }),
-      Failed: () => ({ label: "Failed", cls: "badge badge-danger" }),
-    }),
-  )(run.state);
-};
 
 const sourceBadgeLabel = (source: TaskSource): string =>
   Match.type<TaskSource>().pipe(
@@ -263,6 +202,12 @@ const subagentChipMeta = (
     Match.exhaustive,
   );
 
+/** A page's own error goes to the banner they share; null clears it. */
+const reported = ({ error }: { readonly error: string | null }) =>
+  Predicate.isNull(error)
+    ? ControlPlaneMessage.CommandSucceeded()
+    : ControlPlaneMessage.CommandFailed({ message: error });
+
 /** Thin HTML host adapter over `ControlPlaneLogic` — zero domain logic here. */
 export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
   view: (h, model) => {
@@ -295,6 +240,16 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         : undefined;
     const selectedBot =
       sel._tag === "Bot" ? projectBots.find((b) => b.id === sel.botId) : undefined;
+
+    /** Who answers a message typed now, and where they work. */
+    const composerTarget = Predicate.isNotUndefined(selectedChatSession)
+      ? { harness: harnessIdOfTarget(selectedChatSession.target), cwd: selectedChatSession.cwd }
+      : Predicate.isNotUndefined(selectedBot) && Predicate.isNotUndefined(selectedProject)
+        ? {
+            harness: harnessIdOfTarget(selectedBot.target),
+            cwd: selectedBot.cwd ?? selectedProject.cwd,
+          }
+        : null;
 
     const drawer = model.drawer;
     const selectedWorkTask =
@@ -381,8 +336,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       : itemEditFor(model.itemEdit, shownItem);
 
     const renderItemButtons = (item: EditedItem, label: string) => [
-      h.button
-        .attr("type", "button")
+      Button(h)
         .class("btn btn-sm")
         .attr("aria-label", `Edit ${label}`)
         .attr("aria-expanded", shownEdit._tag === "Editing" ? "true" : "false")
@@ -393,8 +347,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             : ControlPlaneMessage.StartedEditing({ item }),
         )
         .children("Edit"),
-      h.button
-        .attr("type", "button")
+      Button(h)
         .class("btn btn-sm btn-danger")
         .attr("aria-label", `Delete ${label}`)
         .on("click", ControlPlaneMessage.RequestedDelete({ item }))
@@ -481,8 +434,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .disabled(true)
                   .value("")
                   .children(h.option.attr("value", "").children("Thinking: Off")),
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("btn btn-sm")
               .attr("aria-label", "Refresh models")
               .attr("title", "Refresh model lists from harnesses")
@@ -554,8 +506,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   .class("btn btn-sm btn-primary")
                   .disabled(h.isRunning(UpdateBot) || h.isRunning(UpdateChatSession))
                   .children("Save"),
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-sm")
                   .on("click", ControlPlaneMessage.CancelledEdit())
                   .children("Cancel"),
@@ -581,14 +532,12 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     ? `Delete ${label}? Its sessions and run history go with it.`
                     : `Delete ${label}? Its messages go with it.`,
                 ),
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-sm btn-danger")
                   .disabled(h.isRunning(RemoveBot) || h.isRunning(DeleteChatSession))
                   .on("click", ControlPlaneMessage.ConfirmedDelete())
                   .children("Delete"),
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-sm")
                   .on("click", ControlPlaneMessage.CancelledEdit())
                   .children("Keep"),
@@ -807,8 +756,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           ? countLabel(task.toolCount)
           : "Tool calls";
         return h.div.class("tool-trace-section").children(
-          h.button
-            .attr("type", "button")
+          Button(h)
             .class("btn-link tool-trace-toggle")
             .attr("aria-expanded", "false")
             .on("click", ControlPlaneMessage.ToggledRunTrace({ taskId: task.id }))
@@ -835,8 +783,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             : "Tool calls";
       return h.div.class("tool-trace-section").children(
         showToggle &&
-          h.button
-            .attr("type", "button")
+          Button(h)
             .class("btn-link tool-trace-toggle")
             .attr("aria-expanded", trace.open && !hasUnloadedEarlier ? "true" : "false")
             .on("click", ControlPlaneMessage.ToggledRunTrace({ taskId: task.id }))
@@ -914,8 +861,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               renderToolTraceSection(task),
               renderSubagentChips(subagents),
               h.div.class("turn-actions").children(
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-danger")
                   .disabled(isCancellingTask)
                   .on("click", ControlPlaneMessage.RequestedCancel({ taskId: task.id }))
@@ -931,8 +877,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               renderSubagentChips(subagents),
               ...s.approvals.map(renderApprovalCard),
               h.div.class("turn-actions").children(
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-danger")
                   .disabled(isCancellingTask)
                   .on("click", ControlPlaneMessage.RequestedCancel({ taskId: task.id }))
@@ -1008,8 +953,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     .attr("title", "Ran in a separate worker, not in this bot's conversation")
                     .children("worker"),
               ),
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("task-origin")
               .on("click", ControlPlaneMessage.OpenedWorkTask({ workTaskId: origin.workTask.id }))
               .children(
@@ -1091,7 +1035,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const usageWarnings = usageWarningsOf(model.harnessUsage);
 
     const renderProjectRail = () => {
-      const isFormOpen = model.newProjectForm._tag === "Open";
+      const isFormOpen = model.addingProject;
       const onRoutines = model.workspaceArea === "routines";
       const onUsage = model.workspaceArea === "usage";
       const hasUsageLimitHit = usageWarnings.some((w) => w.window.limitHit);
@@ -1100,8 +1044,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .class("project-rail")
         .children(
           h.img.class("rail-logo").attrs({ src: "/assets/favicon.svg", alt: "clankerscode" }),
-          h.button
-            .attr("type", "button")
+          Button(h)
             .attr("aria-label", "Routines")
             .attr("aria-current", onRoutines ? "true" : undefined)
             .attr("title", "Scheduled routines (local/routines/*.ts)")
@@ -1110,8 +1053,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             )
             .on("click", ControlPlaneMessage.SelectedRoutinesView())
             .children("⏱"),
-          h.button
-            .attr("type", "button")
+          Button(h)
             .attr("aria-label", "Usage & limits")
             .attr("aria-current", onUsage ? "true" : undefined)
             .attr("title", "Subscription usage & limits")
@@ -1150,8 +1092,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   h.span.class(`rail-pulse rail-pulse-${pulse}`).attr("aria-hidden", "true"),
               );
           }),
-          h.button
-            .attr("type", "button")
+          Button(h)
             .attr("aria-label", isFormOpen ? "Close new project form" : "+ Project")
             .attr("aria-expanded", isFormOpen ? "true" : "false")
             .attr("title", "New project")
@@ -1176,34 +1117,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               gear: { hat: "crown", face: "monocle", prop: "none", back: "none" },
               size: "sm",
             }),
-          ),
-        );
-    };
-
-    const renderRoutineItem = (routine: RoutineSummary) => {
-      const isSelected = model.selectedRoutineId === routine.id;
-      const badge = routineRunBadge(routine.latestRun, routine.paused);
-      return h.button
-        .key(routine.id)
-        .attr("type", "button")
-        .attr("aria-pressed", isSelected ? "true" : "false")
-        .class(isSelected ? "bot-item bot-item-active" : "bot-item")
-        .on("click", ControlPlaneMessage.SelectedRoutine({ routineId: routine.id }))
-        .children(
-          h.div
-            .class("bot-row")
-            .children(
-              h.span.class("bot-name").children(routine.name),
-              h.span.class(badge.cls).children(badge.label),
-            ),
-          h.div.class("bot-meta routine-schedule-lines").children(
-            h.span.class("chip").attr("title", routine.cron).children(describeCron(routine.cron)),
-            !routine.paused &&
-              Predicate.isNotNull(routine.nextRunAt) &&
-              h.span
-                .class("routine-next-line")
-                .attr("title", formatTimestamp(routine.nextRunAt))
-                .children(`Next ${formatTimeUntil(routine.nextRunAt)}`),
           ),
         );
     };
@@ -1326,8 +1239,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         h.header.class("project-head").children(
           h.div.class("routine-head-row").children(
             h.h2.class("project-title").children("Usage & limits"),
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("btn btn-sm")
               .disabled(refreshing)
               .on("click", ControlPlaneMessage.RequestedRefreshUsage())
@@ -1352,8 +1264,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.header.class("chat-header").children(
             h.div.class("chat-header-row").children(
               h.strong.class("chat-title").children("Usage & limits"),
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn btn-sm")
                 .disabled(refreshing)
                 .on("click", ControlPlaneMessage.RequestedRefreshUsage())
@@ -1371,267 +1282,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   "OpenCode doesn't report usage. Check the provider you signed in to OpenCode with.",
                 ),
             ),
-        );
-    };
-
-    const renderRoutinesSidebar = () =>
-      h.div.class("project-pane").children(
-        h.header.class("project-head").children(
-          h.div.class("routine-head-row").children(
-            h.h2.class("project-title").children("Routines"),
-            h.button
-              .attr("type", "button")
-              .class("btn btn-sm")
-              .disabled(h.isRunning(LoadRoutines))
-              .on("click", ControlPlaneMessage.RequestedRefreshRoutines())
-              .children(h.isRunning(LoadRoutines) ? "Loading…" : "Refresh"),
-          ),
-          model.routinesDir.length > 0 &&
-            h.span
-              .class("project-path")
-              .attr("title", model.routinesDir)
-              .children(pathText(model.routinesDir)),
-        ),
-        h.div.class("sidebar-list").children(
-          ...model.routineLoadErrors.map((err) =>
-            h.div
-              .key(err.filePath)
-              .class("routine-load-error")
-              .children(
-                h.strong.children(err.filePath.split("/").at(-1) ?? err.filePath),
-                h.p.children(err.message),
-              ),
-          ),
-          model.routines.length === 0 &&
-            model.routineLoadErrors.length === 0 &&
-            h.p
-              .class("project-empty")
-              .children("No routines yet. Add *.ts files in local/routines/."),
-          ...model.routines.map(renderRoutineItem),
-        ),
-      );
-
-    const renderRoutineMainView = () => {
-      const selectedRoutine = model.routines.find((r) => r.id === model.selectedRoutineId);
-      if (Predicate.isUndefined(selectedRoutine)) {
-        return h.section
-          .attr("aria-label", "Routines")
-          .class("task-view")
-          .children(
-            h.header
-              .class("chat-header")
-              .children(
-                h.div
-                  .class("chat-header-row")
-                  .children(h.strong.class("chat-title").children("Routines")),
-              ),
-            Predicate.isNotNull(model.error) &&
-              h.p.attr("role", "alert").class("error-banner").children(model.error),
-            h.div
-              .class("empty-chat routine-empty")
-              .children(
-                h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                h.p.children(
-                  "Drop gitignored Effect-TS routines into local/routines/*.ts (exporting defineRoutine). Run `bun run generate-cron` to export OS crontab entries.",
-                ),
-              ),
-          );
-      }
-
-      const selectedRunRecord =
-        model.routineRuns.find((r) => r.id === model.selectedRoutineRunId) ??
-        model.routineRuns[0] ??
-        selectedRoutine.latestRun;
-      const isRunningNow =
-        h.isRunning(RunRoutine) || selectedRoutine.latestRun?.state._tag === "Running";
-      const hasRawInput =
-        Predicate.isNotNull(selectedRunRecord) &&
-        selectedRunRecord.state._tag === "Done" &&
-        Predicate.isNotUndefined(selectedRunRecord.state.rawInput) &&
-        selectedRunRecord.state.rawInput.length > 0;
-      const copyableText: string | undefined = Predicate.isNull(selectedRunRecord)
-        ? undefined
-        : Match.type<RoutineRun["state"]>().pipe(
-            Match.tagsExhaustive({
-              Running: () => undefined,
-              Done: (s) =>
-                model.routineOutputTab === "raw" && Predicate.isNotUndefined(s.rawInput)
-                  ? s.rawInput
-                  : s.output,
-              Failed: (s) => s.error,
-            }),
-          )(selectedRunRecord.state);
-      const isCopied =
-        Predicate.isNotNull(selectedRunRecord) && model.copiedRoutineRunId === selectedRunRecord.id;
-
-      return h.section
-        .attr("aria-label", "Routines")
-        .class("task-view")
-        .children(
-          h.header.class("chat-header").children(
-            h.div.class("chat-header-row").children(
-              h.div
-                .class("routine-header-info")
-                .children(
-                  h.strong.class("chat-title").children(selectedRoutine.name),
-                  h.div
-                    .class("routine-schedule-lines")
-                    .children(
-                      h.span
-                        .class("chip")
-                        .attr("title", selectedRoutine.cron)
-                        .children(describeCron(selectedRoutine.cron)),
-                      selectedRoutine.paused
-                        ? h.span.class("badge badge-muted").children("Paused")
-                        : Predicate.isNotNull(selectedRoutine.nextRunAt) &&
-                            h.span
-                              .class("muted-text routine-next-line")
-                              .children(
-                                `Next: ${formatTimeUntil(selectedRoutine.nextRunAt)} (${formatTimestamp(selectedRoutine.nextRunAt)})`,
-                              ),
-                    ),
-                ),
-              h.div.class("row-gap").children(
-                h.button
-                  .attr("type", "button")
-                  .class("btn btn-sm btn-primary")
-                  .disabled(isRunningNow)
-                  .on(
-                    "click",
-                    ControlPlaneMessage.RequestedRunRoutine({ routineId: selectedRoutine.id }),
-                  )
-                  .children(isRunningNow ? "Running…" : "Run now"),
-                h.button
-                  .attr("type", "button")
-                  .class("btn btn-sm")
-                  .disabled(h.isRunning(SetRoutinePaused))
-                  .on(
-                    "click",
-                    ControlPlaneMessage.RequestedToggleRoutinePaused({
-                      routineId: selectedRoutine.id,
-                      paused: !selectedRoutine.paused,
-                    }),
-                  )
-                  .children(selectedRoutine.paused ? "Resume" : "Pause"),
-              ),
-            ),
-          ),
-          Predicate.isNotNull(model.error) &&
-            h.p.attr("role", "alert").class("error-banner").children(model.error),
-          h.div.class("routine-body").children(
-            h.div
-              .class("routine-meta-bar")
-              .children(
-                Predicate.isNotUndefined(selectedRoutine.description) &&
-                  h.p.class("routine-desc").children(selectedRoutine.description),
-                h.span
-                  .class("muted-text routine-file")
-                  .attr("title", selectedRoutine.filePath)
-                  .children(selectedRoutine.filePath),
-              ),
-            Predicate.isNull(selectedRunRecord)
-              ? h.div
-                  .class("empty-chat")
-                  .children(h.p.children("No runs yet. Click Run now to test this routine."))
-              : h.div.class("routine-run-panel").children(
-                  h.div.class("routine-run-bar").children(
-                    h.div.class("tab-bar").children(
-                      h.button
-                        .attr("type", "button")
-                        .class(
-                          model.routineOutputTab === "output" ? "tab-btn tab-active" : "tab-btn",
-                        )
-                        .on(
-                          "click",
-                          ControlPlaneMessage.SelectedRoutineOutputTab({ tab: "output" }),
-                        )
-                        .children("Output"),
-                      hasRawInput &&
-                        h.button
-                          .attr("type", "button")
-                          .class(
-                            model.routineOutputTab === "raw" ? "tab-btn tab-active" : "tab-btn",
-                          )
-                          .on("click", ControlPlaneMessage.SelectedRoutineOutputTab({ tab: "raw" }))
-                          .children("Raw input"),
-                    ),
-                    h.div.class("row-gap").children(
-                      h.span
-                        .class(routineRunBadge(selectedRunRecord, false).cls)
-                        .children(routineRunBadge(selectedRunRecord, false).label),
-                      h.span.class("chip").children(selectedRunRecord.trigger),
-                      h.span
-                        .class("muted-text")
-                        .children(formatTimestamp(selectedRunRecord.state.startedAt)),
-                      Match.value(selectedRunRecord.state).pipe(
-                        Match.tagsExhaustive({
-                          Running: (): false => false,
-                          Done: (state) =>
-                            h.span
-                              .class("muted-text")
-                              .children(formatDurationMs(state.startedAt, state.finishedAt)),
-                          Failed: (state) =>
-                            h.span
-                              .class("muted-text")
-                              .children(formatDurationMs(state.startedAt, state.finishedAt)),
-                        }),
-                      ),
-                      Predicate.isNotUndefined(copyableText) &&
-                        h.button
-                          .attr("type", "button")
-                          .class("btn btn-sm")
-                          .disabled(h.isRunning(CopyRoutineOutput))
-                          .on(
-                            "click",
-                            ControlPlaneMessage.RequestedCopyRoutineOutput({
-                              runId: selectedRunRecord.id,
-                              text: copyableText,
-                            }),
-                          )
-                          .children(isCopied ? "Copied ✓" : "Copy"),
-                    ),
-                  ),
-                  Match.type<RoutineRun["state"]>().pipe(
-                    Match.tagsExhaustive({
-                      Running: () =>
-                        h.pre.class("routine-output").children("Routine is currently running…"),
-                      Done: (s) =>
-                        h.pre
-                          .class("routine-output")
-                          .children(
-                            model.routineOutputTab === "raw" && Predicate.isNotUndefined(s.rawInput)
-                              ? s.rawInput
-                              : s.output,
-                          ),
-                      Failed: (s) =>
-                        h.pre.class("routine-output routine-output-error").children(s.error),
-                    }),
-                  )(selectedRunRecord.state),
-                ),
-            model.routineRuns.length > 1 &&
-              h.div.class("routine-history").children(
-                h.h3.class("routine-history-title").children("Recent runs"),
-                h.div.class("routine-history-list").children(
-                  ...model.routineRuns.map((run) => {
-                    const active = selectedRunRecord?.id === run.id;
-                    const badge = routineRunBadge(run, false);
-                    return h.button
-                      .key(run.id)
-                      .attr("type", "button")
-                      .class(
-                        active
-                          ? "routine-history-pill routine-history-pill-active"
-                          : "routine-history-pill",
-                      )
-                      .on("click", ControlPlaneMessage.SelectedRoutineRun({ runId: run.id }))
-                      .children(
-                        h.span.class(badge.cls).children(badge.label),
-                        h.span.children(formatTimestamp(run.state.startedAt)),
-                      );
-                  }),
-                ),
-              ),
-          ),
         );
     };
 
@@ -1685,8 +1335,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           .class("sidebar-group")
           .attr("aria-label", label)
           .children(
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("sidebar-group-head")
               .attr("aria-expanded", collapsed ? "false" : "true")
               .on("click", ControlPlaneMessage.ToggledSidebarGroup({ group }))
@@ -1711,20 +1360,15 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             h.span.class("project-path").attr("title", project.cwd).children(pathText(project.cwd)),
           ),
         h.div.class("sidebar-header").children(
-          h.div.class("tab-bar").children(
-            h.button
-              .attr("type", "button")
-              .class(onBots ? "tab-btn tab-active" : "tab-btn")
-              .attr("aria-pressed", onBots ? "true" : "false")
-              .on("click", ControlPlaneMessage.SelectedTab({ tab: "sessions" }))
-              .children(`Bots (${projectBots.length})`),
-            h.button
-              .attr("type", "button")
-              .class(onBots ? "tab-btn" : "tab-btn tab-active")
-              .attr("aria-pressed", onBots ? "false" : "true")
-              .on("click", ControlPlaneMessage.SelectedTab({ tab: "tasks" }))
-              .children(`Tasks (${projectWorkTasks.length})`),
-          ),
+          TabBar(h, {
+            key: "sidebar",
+            value: onBots ? "sessions" : "tasks",
+            tabs: [
+              ["sessions", `Bots (${projectBots.length})`],
+              ["tasks", `Tasks (${projectWorkTasks.length})`],
+            ],
+            onSelect: (tab) => ControlPlaneMessage.SelectedTab({ tab }),
+          }),
           onBots
             ? DialogTrigger(h, {
                 element: h.button
@@ -1736,8 +1380,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 },
                 onPress: ControlPlaneMessage.OpenedCreateDialog({ projectId: project.id }),
               }).children("+ New")
-            : h.button
-                .attr("type", "button")
+            : Button(h)
                 .class("btn btn-sm")
                 .attr(
                   "aria-label",
@@ -1782,614 +1425,49 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       );
     };
 
-    const renderJiraNote = (note: JiraImportNote) =>
-      Match.type<JiraImportNote>().pipe(
-        Match.tagsExhaustive({
-          Failed: ({ message }) =>
-            h.p.attr("role", "alert").class("jira-error").children(`Import failed: ${message}`),
-          Skipped: ({ keys }) =>
-            h.p
-              .attr("role", "status")
-              .class("jira-note")
-              .children(`Already in this project: ${keys.join(", ")}`),
-        }),
-      )(note);
-
-    /** Segmented native radios: one tab stop, arrow keys move, the group has a name. */
-    const renderJiraChoice = <A extends string>(
-      legend: string,
-      name: string,
-      value: A,
-      options: ReadonlyArray<readonly [A, string]>,
-      onPick: (value: A) => ControlPlaneMessage,
-    ) =>
-      h.fieldset.class("jira-choice").children(
-        h.legend.class("field-label").children(legend),
-        h.div.class("jira-segments").children(
-          ...options.map(([option, label]) =>
-            h.label
-              .key(option)
-              .class(option === value ? "jira-segment jira-segment-on" : "jira-segment")
-              .children(
-                h.input
-                  .attr("type", "radio")
-                  .attr("name", name)
-                  .class("visually-hidden")
-                  .checked(option === value)
-                  .on("change", () => onPick(option)),
-                label,
-              ),
-          ),
-        ),
-      );
-
-    const clock = (ms: number) =>
-      new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
-    /** The chosen project's own statuses as chips; "Not done" or "Any" until they load. */
-    const renderJiraStatuses = (panel: typeof JiraImportOpen.Type) => {
-      const statuses = panel.statuses;
-      if (statuses._tag !== "Loaded" || statuses.statuses.length === 0) {
-        return h.div.class("jira-field").children(
-          renderJiraChoice(
-            "Status",
-            "jira-status",
-            Match.value(panel.filter.status).pipe(
-              Match.tagsExhaustive({
-                Any: () => "Any" as const,
-                NotDone: () => "NotDone" as const,
-                Named: () => "NotDone" as const,
-              }),
-            ),
-            [
-              ["NotDone", "Not done"],
-              ["Any", "Any"],
-            ],
-            (tag) =>
-              ControlPlaneMessage.PickedJiraStatus({
-                status: tag === "Any" ? JiraAnyStatus.make({}) : JiraNotDone.make({}),
-              }),
-          ),
-          statuses._tag === "Loading" &&
-            h.span.class("jira-note").children(`Loading ${statuses.jiraProject} statuses…`),
-          statuses._tag === "Failed" &&
-            h.span.class("jira-note").children(`Couldn't load statuses: ${statuses.message}`),
-        );
-      }
-      const ticked = tickedStatuses(panel.filter.status, statuses.statuses);
-      return h.fieldset.class("jira-choice jira-statuses").children(
-        h.legend.class("field-label").children(`Status in ${statuses.jiraProject}`),
-        h.div.class("jira-status-chips").children(
-          ...statuses.statuses.map((status) => {
-            const on = ticked.includes(status.name);
-            return h.label
-              .key(status.name)
-              .class(
-                ["jira-status-chip", `jira-cat-${status.category}`, on && "jira-status-on"]
-                  .filter(Predicate.isString)
-                  .join(" "),
-              )
-              .children(
-                h.input
-                  .attr("type", "checkbox")
-                  .class("visually-hidden")
-                  .checked(on)
-                  .on("change", () => ControlPlaneMessage.ToggledJiraStatus({ name: status.name })),
-                status.name,
-              );
-          }),
-          h.button
-            .attr("type", "button")
-            .class("btn-link")
-            .disabled(panel.filter.status._tag === "NotDone")
-            .on("click", ControlPlaneMessage.PickedJiraStatus({ status: JiraNotDone.make({}) }))
-            .children("Not done"),
-          h.button
-            .attr("type", "button")
-            .class("btn-link")
-            .disabled(panel.filter.status._tag === "Any")
-            .on("click", ControlPlaneMessage.PickedJiraStatus({ status: JiraAnyStatus.make({}) }))
-            .children("All"),
-        ),
-      );
-    };
-
-    /**
-     * Link, unlink and sync each answer with the whole link list; one at a time
-     * keeps an older answer from landing after a newer one.
-     */
-    const changingJiraLinks = () =>
-      h.isRunning(LinkJiraProject) || h.isRunning(UnlinkJiraProject) || h.isRunning(SyncJiraCopies);
-
-    /** How fresh the shown project's copy is, and the buttons to refresh or unlink it. */
-    const renderJiraSyncLine = (link: JiraLink) => {
-      const chosen = link.jiraProject;
-      const syncing = h.isRunning(SyncJiraCopies);
-      const busy = changingJiraLinks();
-      const button = (label: string, message: ControlPlaneMessage, disabled: boolean) =>
-        h.button
-          .attr("type", "button")
-          .class("btn-link")
-          .disabled(disabled)
-          .on("click", message)
-          .children(label);
-      const unlink = button(
-        "Unlink",
-        ControlPlaneMessage.UnlinkedJiraProject({ jiraProject: chosen }),
-        busy,
-      );
-      const line = (text: string, ...actions: ReadonlyArray<ReturnType<typeof button>>) =>
-        h.p
-          .attr("aria-label", "Sync")
-          .class("jira-sync")
-          .children(h.span.children(text), ...actions);
-      const refresh = (label: string) =>
-        button(syncing ? "Syncing…" : label, ControlPlaneMessage.RefreshedJiraCopies(), busy);
-      return Match.value(link.copy).pipe(
-        Match.tagsExhaustive({
-          Waiting: () => line(`${chosen} will be copied here for instant search.`, unlink),
-          Copying: () =>
-            line(
-              `Copying ${chosen} to this machine. The first sync takes about 30s; until then searches ask Jira directly.`,
-              unlink,
-            ),
-          CopyFailed: ({ message }) =>
-            line(`Couldn't copy ${chosen}: ${message}`, refresh("Retry"), unlink),
-          Ready: ({ syncedAt, issueCount, refreshing, lastError }) =>
-            line(
-              [
-                refreshing ? `Syncing ${chosen}…` : `${chosen} synced ${clock(syncedAt)}`,
-                `${issueCount} items`,
-                Predicate.isNull(lastError) ? null : `last sync failed: ${lastError}`,
-              ]
-                .filter(Predicate.isNotNull)
-                .join(" · "),
-              refresh("Refresh"),
-              unlink,
-            ),
-        }),
-      );
-    };
-
-    /**
-     * Searching happens in synced projects only: the picker lists those, and every
-     * other Jira project waits in "Sync another project".
-     */
-    const renderJiraProjectPicker = (panel: typeof JiraImportOpen.Type) => {
-      const projects = model.jiraProjects;
-      const list = projects._tag === "Loaded" ? projects.list : { recent: [], all: [] };
-      const names = new Map<string, string>(list.all.map((p) => [p.key, p.name]));
-      const label = (key: string) => {
-        const name = names.get(key);
-        return Predicate.isUndefined(name) ? key : `${name} (${key})`;
-      };
-      const linked = linkedJiraProjects(panel);
-      const synced = new Set<string>(linked);
-      const suggestions =
-        panel.links._tag === "Loaded"
-          ? panel.links.overview.suggestions.filter((s) => !synced.has(s.jiraProject))
-          : [];
-      const suggested = new Set<string>(suggestions.map((s) => s.jiraProject));
-      const recent = list.recent.filter((p) => !synced.has(p.key) && !suggested.has(p.key));
-      const recentKeys = new Set<string>(recent.map((p) => p.key));
-      const others = list.all.filter(
-        (p) => !synced.has(p.key) && !suggested.has(p.key) && !recentKeys.has(p.key),
-      );
-      const option = (key: string, text: string) =>
-        h.option.key(key).attr("value", key).children(text);
-      return h.div.class("jira-projects").children(
-        linked.length > 0 &&
-          h.div.class("jira-field").children(
-            h.label.class("field-label").attr("for", "jira-project").children("Jira project"),
-            h.select
-              .id("jira-project")
-              .class("jira-select")
-              .value(panel.filter.project ?? "")
-              .on("change", ({ value }) =>
-                Option.match(decodeJiraProjectKey(value), {
-                  onNone: () => undefined,
-                  onSome: (project) => ControlPlaneMessage.PickedJiraProject({ project }),
-                }),
-              )
-              .children(...linked.map((key) => option(key, label(key)))),
-            Option.match(
-              Option.fromUndefinedOr(
-                panel.links._tag === "Loaded"
-                  ? panel.links.overview.links.find((l) => l.jiraProject === panel.filter.project)
-                  : undefined,
-              ),
-              { onNone: () => null, onSome: renderJiraSyncLine },
-            ),
-          ),
-        h.div.class("jira-field").children(
-          h.label.class("field-label").attr("for", "jira-link").children("Sync another project"),
-          h.select
-            .id("jira-link")
-            .class("jira-select")
-            // Until the links load, linked projects can't be told apart from the rest.
-            .disabled(
-              projects._tag === "Loading" || panel.links._tag !== "Loaded" || changingJiraLinks(),
-            )
-            .value("")
-            .on("change", ({ value }) =>
-              Option.match(decodeJiraProjectKey(value), {
-                onNone: () => undefined,
-                onSome: (jiraProject) => ControlPlaneMessage.LinkedJiraProject({ jiraProject }),
-              }),
-            )
-            .children(
-              h.option
-                .attr("value", "")
-                .children(
-                  h.isRunning(LinkJiraProject)
-                    ? "Linking…"
-                    : projects._tag === "Loading" || panel.links._tag === "Loading"
-                      ? "Loading projects…"
-                      : "Choose a Jira project…",
-                ),
-              suggestions.length > 0 &&
-                h.optgroup
-                  .attr("label", "Mentioned in this repository")
-                  .children(
-                    ...suggestions.map((s) =>
-                      option(s.jiraProject, `${label(s.jiraProject)} · ${s.mentions}×`),
-                    ),
-                  ),
-              recent.length > 0 &&
-                h.optgroup
-                  .attr("label", "Recent in Jira")
-                  .children(...recent.map((p) => option(p.key, label(p.key)))),
-              others.length > 0 &&
-                h.optgroup
-                  .attr("label", "All projects")
-                  .children(...others.map((p) => option(p.key, label(p.key)))),
-            ),
-          projects._tag === "Failed" &&
-            h.p.class("jira-note").children(`Couldn't list projects: ${projects.message}`),
-        ),
-      );
-    };
-
-    const renderJiraResults = (
-      panel: typeof JiraImportOpen.Type,
-      imported: ReadonlySet<string>,
-    ) => {
-      const previewKey = Match.type<JiraPreview>().pipe(
-        Match.tagsExhaustive({
-          None: () => null,
-          Loading: ({ key }) => key,
-          Showing: ({ issue }) => issue.key,
-          Failed: ({ key }) => key,
-        }),
-      )(panel.preview);
-      return Match.type<JiraResults>().pipe(
-        Match.tagsExhaustive({
-          Idle: () =>
-            Match.value(panel.links).pipe(
-              Match.tagsExhaustive({
-                Loading: () =>
-                  h.p
-                    .attr("role", "status")
-                    .class("jira-note")
-                    .children("Loading synced projects…"),
-                Failed: ({ message }) =>
-                  h.p
-                    .attr("role", "alert")
-                    .class("jira-error")
-                    .children(
-                      `Couldn't load synced projects: ${message} `,
-                      h.button
-                        .attr("type", "button")
-                        .class("btn-link")
-                        .on("click", ControlPlaneMessage.RetriedJiraLinks())
-                        .children("Retry"),
-                    ),
-                Loaded: () =>
-                  h.p
-                    .attr("role", "status")
-                    .class("jira-note")
-                    .children(
-                      "Nothing synced yet. Pick a Jira project under “Sync another project” to search its work here.",
-                    ),
-              }),
-            ),
-          Searching: () =>
-            h.p.attr("role", "status").class("jira-note").children("Searching Jira…"),
-          Failed: ({ message }) => h.p.attr("role", "alert").class("jira-error").children(message),
-          Listed: ({ result }) =>
-            result.issues.length === 0
-              ? h.p
-                  .attr("role", "status")
-                  .class("jira-note")
-                  .children("Nothing matches. Try Anyone or Any status, or fewer words.")
-              : h.div.class("jira-results").children(
-                  h.p.class("jira-source").children(
-                    Match.value(result.source).pipe(
-                      Match.tagsExhaustive({
-                        Local: ({ syncedAt }) => `From your copy, synced ${clock(syncedAt)}`,
-                        Live: () => "Live from Jira",
-                      }),
-                    ),
-                  ),
-                  h.ul
-                    .attr("aria-label", "Jira work items")
-                    .class("jira-list")
-                    .children(
-                      ...result.issues.map((issue) => {
-                        const isImported = imported.has(issue.key);
-                        const isPicked = panel.selected.includes(issue.key);
-                        const isPreviewed = previewKey === issue.key;
-                        return h.li
-                          .key(issue.key)
-                          .class(
-                            [
-                              "jira-row",
-                              isImported && "jira-row-imported",
-                              isPicked && "jira-row-picked",
-                              isPreviewed && "jira-row-previewed",
-                            ]
-                              .filter(Predicate.isString)
-                              .join(" "),
-                          )
-                          .children(
-                            // Already a task here: nothing to pick, so no checkbox.
-                            isImported
-                              ? h.span.class("jira-check-spacer").attr("aria-hidden", "true")
-                              : h.input
-                                  .attr("type", "checkbox")
-                                  .class("jira-check")
-                                  .attr("aria-label", `Pick ${issue.key}`)
-                                  .checked(isPicked)
-                                  .on("change", () =>
-                                    ControlPlaneMessage.ToggledJiraIssue({ key: issue.key }),
-                                  ),
-                            h.button
-                              .attr("type", "button")
-                              .class("jira-row-main")
-                              .attr("aria-pressed", isPreviewed ? "true" : "false")
-                              .on(
-                                "click",
-                                ControlPlaneMessage.PreviewedJiraIssue({ key: issue.key }),
-                              )
-                              .children(
-                                h.span
-                                  .class("jira-row-top")
-                                  .children(
-                                    h.span.class("jira-key").children(issue.key),
-                                    h.span.class("chip").children(issue.status),
-                                    isImported && h.span.class("chip chip-git").children("Added"),
-                                  ),
-                                h.span
-                                  .class("jira-summary")
-                                  .children(
-                                    issue.summary.trim().length > 0
-                                      ? issue.summary
-                                      : "(no summary)",
-                                  ),
-                                h.span
-                                  .class("jira-meta")
-                                  .children(
-                                    [issue.issueType, issue.assignee ?? "Unassigned"]
-                                      .filter((part) => part.length > 0)
-                                      .join(" · "),
-                                  ),
-                              ),
-                          );
-                      }),
-                    ),
-                  result.truncated &&
-                    h.p
-                      .class("jira-note")
-                      .children(
-                        `Showing the newest ${result.issues.length}. Pick a project or add words to see others.`,
-                      ),
-                ),
-        }),
-      )(panel.results);
-    };
-
-    const renderJiraPreview = (panel: typeof JiraImportOpen.Type, imported: ReadonlySet<string>) =>
-      Match.type<JiraPreview>().pipe(
-        Match.tagsExhaustive({
-          None: () =>
-            h.p
-              .class("jira-note jira-preview-empty")
-              .children("Click a work item to read it here."),
-          Loading: ({ key }) =>
-            h.p.attr("role", "status").class("jira-note").children(`Loading ${key}…`),
-          Failed: ({ key, message }) =>
-            h.p.attr("role", "alert").class("jira-error").children(`Can't open ${key}: ${message}`),
-          Showing: ({ issue }) => {
-            const isImported = imported.has(issue.key);
-            const isPicked = panel.selected.includes(issue.key);
-            return h.article.class("jira-preview-body").children(
-              h.div
-                .class("jira-row-top")
-                .children(
-                  h.span.class("jira-key").children(issue.key),
-                  h.span.class("chip").children(issue.status),
-                  Predicate.isNotNull(issue.url) &&
-                    h.a
-                      .class("jira-open")
-                      .attr("href", issue.url)
-                      .attr("target", "_blank")
-                      .attr("rel", "noreferrer")
-                      .children("Open in Jira ↗"),
-                ),
-              h.h3
-                .class("jira-preview-title")
-                .children(issue.summary.trim().length > 0 ? issue.summary : "(no summary)"),
-              h.p
-                .class("jira-meta")
-                .children(
-                  [issue.issueType, issue.assignee ?? "Unassigned"]
-                    .filter((part) => part.length > 0)
-                    .join(" · "),
-                ),
-              isImported
-                ? h.p.class("jira-note").children("Already a task in this project.")
-                : h.button
-                    .attr("type", "button")
-                    .class(isPicked ? "btn btn-sm" : "btn btn-sm btn-primary")
-                    .on("click", ControlPlaneMessage.ToggledJiraIssue({ key: issue.key }))
-                    .children(isPicked ? "Unpick" : "Pick this one"),
-              h.div
-                .class("jira-desc")
-                .children(
-                  issue.description.length > 0 ? issue.description : "No description in Jira.",
-                ),
-            );
-          },
-        }),
-      )(panel.preview);
-
     /** Find Jira work with filters, read it, pick it, import it as tasks. */
     const renderJiraDialog = () => {
       const panel = model.jiraImport;
-      return Dialog(h, {
+      const open = panel._tag === "Open";
+      const project = open ? projectById.get(panel.projectId) : undefined;
+      return DialogFrame(h, {
         key: "jira",
-        props: { open: panel._tag === "Open", id: JIRA_DIALOG_ID },
-        onEmit: {
-          RequestedOpen: () => undefined,
-          RequestedClose: ({ reason }) =>
-            ControlPlaneMessage.ClosedJiraImport({ outsidePress: reason === "outside-press" }),
-          Settled: () => undefined,
-        },
-        view: (dialog) => {
-          const body = (panel: typeof JiraImportOpen.Type) => {
-            const project = projectById.get(panel.projectId);
-            const imported = importedJiraKeys(model.workTasks, panel.projectId);
-            const fresh = freshJiraKeys(panel, model.workTasks);
-            const allListedPicked =
-              fresh.length > 0 && fresh.every((k) => panel.selected.includes(k));
-            const picked = panel.selected.length;
-            const importing = h.isRunning(ImportJiraIssues);
-            return [
-              h.header
-                .class("jira-dialog-head")
-                .children(
-                  dialog
-                    .title(h.h2.class("jira-dialog-title"))
-                    .children(
-                      `Find Jira work${Predicate.isNotUndefined(project) ? ` for ${project.name}` : ""}`,
-                    ),
-                  dialog
-                    .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
-                    .children("×"),
-                ),
-              h.form
-                .attr("role", "search")
-                .attr("aria-label", "Search Jira")
-                .class("jira-filters")
-                .on("submit", ControlPlaneMessage.SearchedJira())
-                .children(
-                  renderJiraProjectPicker(panel),
-                  renderJiraChoice(
-                    "Assigned to",
-                    "jira-assignee",
-                    panel.filter.assignee,
-                    [
-                      ["unassigned", "Nobody"],
-                      ["mine", "Me"],
-                      ["anyone", "Anyone"],
-                    ],
-                    (assignee) => ControlPlaneMessage.PickedJiraAssignee({ assignee }),
-                  ),
-                  renderJiraStatuses(panel),
-                  h.div.class("jira-field jira-field-grow").children(
-                    h.label.class("field-label").attr("for", "jira-text").children("Find"),
-                    h.div.class("jira-search-row").children(
-                      h.input
-                        .id("jira-text")
-                        .attr("type", "search")
-                        .attr("placeholder", "Words, or a key like ABC-123")
-                        .attr("autocomplete", "off")
-                        .value(panel.filter.text)
-                        .on("input", ({ value }) =>
-                          ControlPlaneMessage.ChangedJiraText({ text: value }),
-                        ),
-                      h.button
-                        .attr("type", "submit")
-                        .class("btn btn-sm btn-primary")
-                        .disabled(panel.results._tag === "Idle")
-                        .children("Search"),
-                    ),
-                  ),
-                ),
-              h.div
-                .class("jira-body")
-                .children(
-                  h.section
-                    .attr("aria-label", "Results")
-                    .class("jira-results-pane")
-                    .children(renderJiraResults(panel, imported)),
-                  h.section
-                    .attr("aria-label", "Preview")
-                    .class("jira-preview")
-                    .children(renderJiraPreview(panel, imported)),
-                ),
-              h.footer.class("jira-dialog-foot").children(
-                h.div.class("jira-foot-left").children(
-                  Predicate.isNotNull(panel.note) && renderJiraNote(panel.note),
-                  picked === 0
-                    ? h.span.class("jira-note").children("Nothing picked yet")
-                    : h.ul
-                        .attr("aria-label", "Picked")
-                        .class("jira-picks")
-                        .children(
-                          ...panel.selected.map((key) =>
-                            h.li
-                              .key(key)
-                              .class("jira-pick-chip")
-                              .children(
-                                key,
-                                h.button
-                                  .attr("type", "button")
-                                  .class("jira-unpick")
-                                  .attr("aria-label", `Unpick ${key}`)
-                                  .on("click", ControlPlaneMessage.ToggledJiraIssue({ key }))
-                                  .children("×"),
-                              ),
-                          ),
-                        ),
-                  h.button
-                    .attr("type", "button")
-                    .class("btn btn-sm")
-                    .disabled(fresh.length === 0)
-                    .on("click", ControlPlaneMessage.ToggledAllJiraIssues())
-                    .children(allListedPicked ? "Unpick listed" : "Pick all listed"),
-                ),
-                h.div.class("row-gap").children(
-                  dialog.close(h.button.class("btn")).children("Cancel"),
-                  h.button
-                    .attr("type", "button")
-                    .class("btn btn-primary")
-                    .disabled(picked === 0 || importing)
-                    .on("click", ControlPlaneMessage.SubmittedJiraImport())
-                    .children(importLabel(picked, importing)),
-                ),
-              ),
-            ];
-          };
-          return h.div
-            .class("jira-dialog-host")
-            .children(
-              dialog
-                .portal(h.div)
-                ?.children(
-                  dialog.backdrop(h.div.class("jira-backdrop")),
-                  dialog
-                    .viewport(h.div.class("jira-viewport"))
-                    .children(
-                      dialog
-                        .popup(h.div.class("jira-dialog"))
-                        .children(...(panel._tag === "Open" ? body(panel) : [])),
-                    ),
-                ),
-            );
-        },
+        id: JIRA_DIALOG_ID,
+        open,
+        title: `Find Jira work${Predicate.isNotUndefined(project) ? ` for ${project.name}` : ""}`,
+        onClose: (outsidePress) => ControlPlaneMessage.ClosedJiraImport({ outsidePress }),
+        children: [
+          open &&
+            JiraPanel(h, {
+              key: panel.projectId,
+              props: {
+                projectId: panel.projectId,
+                picked: panel.picked,
+                imported: importedJiraKeys(model.workTasks, panel.projectId),
+                importing: h.isRunning(ImportJiraIssues),
+                note: panel.note,
+                remembered: model.jiraFilter,
+              },
+              onEmit: {
+                Searched: ({ filter }) => ControlPlaneMessage.SearchedJira({ filter }),
+                Picked: ({ keys }) => ControlPlaneMessage.PickedJiraIssues({ keys }),
+                Submitted: () => ControlPlaneMessage.SubmittedJiraImport(),
+                Cancelled: () => ControlPlaneMessage.ClosedJiraImport({ outsidePress: false }),
+                Failed: ({ message }) => ControlPlaneMessage.CommandFailed({ message }),
+              },
+            }),
+        ],
       });
     };
+
+    const renderRoutines = () =>
+      RoutinesPage(h, {
+        props: { selected: model.selectedRoutineId, error: model.error },
+        onEmit: {
+          Selected: ({ routineId }) => ControlPlaneMessage.SelectedRoutine({ routineId }),
+          Reported: reported,
+        },
+      });
 
     /** Bots, in any project, that have the role. */
     const botsWithRole = (roleId: RoleId) =>
@@ -2538,8 +1616,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                         .children(
                           `Held by ${users.map((b) => b.name).join(", ")}; changes apply from their next run.`,
                         )
-                    : h.button
-                        .attr("type", "button")
+                    : Button(h)
                         .class("btn btn-danger")
                         .disabled(h.isRunning(RemoveRole))
                         .on("click", ControlPlaneMessage.RequestedRoleRemoval({ roleId }))
@@ -2557,235 +1634,50 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
     const renderRolesDialog = () => {
       const dialogState = model.rolesDialog;
-      return Dialog(h, {
-        key: "roles",
-        props: { open: dialogState._tag === "Open", id: ROLES_DIALOG_ID },
-        onEmit: {
-          RequestedOpen: () => undefined,
-          RequestedClose: () => ControlPlaneMessage.ClosedRoles(),
-          Settled: () => undefined,
-        },
-        view: (dialog) => {
-          const body = (open: typeof RolesDialogOpen.Type) => {
-            const editingId = open.editing._tag === "Existing" ? open.editing.roleId : null;
-            return [
-              h.header
-                .class("jira-dialog-head")
-                .children(
-                  h.div.children(
-                    dialog.title(h.h2.class("jira-dialog-title")).children("Roles"),
-                    dialog
-                      .description(h.p.class("role-note"))
-                      .children(
-                        "Shared by every project. A bot with a role works as the role says now.",
-                      ),
-                  ),
-                  dialog
-                    .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
-                    .children("×"),
-                ),
-              h.div.class("roles-body").children(
-                h.nav
-                  .attr("aria-label", "All roles")
-                  .class("roles-list")
-                  .children(
-                    h.ul.children(
-                      ...model.roles.map((role) => {
-                        const count = botsWithRole(role.id).length;
-                        return h.li.key(role.id).children(
-                          h.button
-                            .attr("type", "button")
-                            .attr("aria-current", role.id === editingId ? "true" : undefined)
-                            .class(
-                              role.id === editingId ? "role-item role-item-active" : "role-item",
-                            )
-                            .on("click", ControlPlaneMessage.PickedRoleToEdit({ roleId: role.id }))
-                            .children(
-                              clankerAvatar(h, { seed: role.botName, gear: role.gear, size: "sm" }),
-                              h.span.class("role-item-name").children(role.name),
-                              h.span
-                                .class("role-item-count")
-                                .children(count === 1 ? "1 bot" : `${count} bots`),
-                            ),
-                        );
-                      }),
-                    ),
-                    h.button
-                      .attr("type", "button")
-                      .class(
-                        open.editing._tag === "New" ? "btn btn-sm role-new-active" : "btn btn-sm",
-                      )
-                      .on("click", ControlPlaneMessage.StartedNewRole())
-                      .children("+ New role"),
-                  ),
-                renderRoleEditor(open),
-              ),
-            ];
-          };
-          return h.div
-            .class("jira-dialog-host")
+      const body = (open: typeof RolesDialogOpen.Type) => {
+        const editingId = open.editing._tag === "Existing" ? open.editing.roleId : null;
+        return h.div.class("roles-body").children(
+          h.nav
+            .attr("aria-label", "All roles")
+            .class("roles-list")
             .children(
-              dialog
-                .portal(h.div)
-                ?.children(
-                  dialog.backdrop(h.div.class("jira-backdrop")),
-                  dialog
-                    .viewport(h.div.class("jira-viewport"))
-                    .children(
-                      dialog
-                        .popup(h.div.class("jira-dialog roles-dialog"))
-                        .children(...(dialogState._tag === "Open" ? body(dialogState) : [])),
-                    ),
-                ),
-            );
-        },
+              h.ul.children(
+                ...model.roles.map((role) => {
+                  const count = botsWithRole(role.id).length;
+                  return h.li.key(role.id).children(
+                    Button(h)
+                      .attr("aria-current", role.id === editingId ? "true" : undefined)
+                      .class(role.id === editingId ? "role-item role-item-active" : "role-item")
+                      .on("click", ControlPlaneMessage.PickedRoleToEdit({ roleId: role.id }))
+                      .children(
+                        clankerAvatar(h, { seed: role.botName, gear: role.gear, size: "sm" }),
+                        h.span.class("role-item-name").children(role.name),
+                        h.span
+                          .class("role-item-count")
+                          .children(count === 1 ? "1 bot" : `${count} bots`),
+                      ),
+                  );
+                }),
+              ),
+              Button(h)
+                .class(open.editing._tag === "New" ? "btn btn-sm role-new-active" : "btn btn-sm")
+                .on("click", ControlPlaneMessage.StartedNewRole())
+                .children("+ New role"),
+            ),
+          renderRoleEditor(open),
+        );
+      };
+      return DialogFrame(h, {
+        key: "roles",
+        id: ROLES_DIALOG_ID,
+        class: "roles-dialog",
+        open: dialogState._tag === "Open",
+        title: "Roles",
+        note: "Shared by every project. A bot with a role works as the role says now.",
+        onClose: () => ControlPlaneMessage.ClosedRoles(),
+        children: [dialogState._tag === "Open" && body(dialogState)],
       });
     };
-
-    const renderFolderBrowser = (browser: FolderBrowserState) =>
-      Match.type<FolderBrowserState>().pipe(
-        Match.tagsExhaustive({
-          Hidden: (): false => false,
-          Loading: () =>
-            h.div
-              .attr("role", "status")
-              .class("folder-browser folder-browser-note")
-              .children("Looking…"),
-          Failed: ({ path, message }) =>
-            h.div.class("folder-browser").children(
-              h.p
-                .attr("role", "alert")
-                .class("folder-error")
-                .children(`Can't open ${path}: ${message}`),
-              h.button
-                .attr("type", "button")
-                .class("btn btn-sm")
-                .on("click", ControlPlaneMessage.BrowsedFolder({ path: null }))
-                .children("Go home"),
-            ),
-          Showing: ({ listing }) =>
-            h.div
-              .attr("role", "group")
-              .attr("aria-label", "Folder browser")
-              .class("folder-browser")
-              .children(
-                h.div
-                  .class("folder-here")
-                  .children(
-                    h.span
-                      .class("folder-path")
-                      .attr("title", listing.path)
-                      .children(pathText(listing.path)),
-                    listing.isGitRepo && h.span.class("chip chip-git").children("git"),
-                  ),
-                h.div.class("row-gap").children(
-                  h.button
-                    .attr("type", "button")
-                    .class("btn btn-sm")
-                    .disabled(Predicate.isNull(listing.parent))
-                    .on("click", ControlPlaneMessage.BrowsedFolder({ path: listing.parent }))
-                    .children("↑ Up"),
-                  h.button
-                    .attr("type", "button")
-                    .class("btn btn-sm")
-                    .on("click", ControlPlaneMessage.BrowsedFolder({ path: listing.home }))
-                    .children("~ Home"),
-                  h.button
-                    .attr("type", "button")
-                    .class("btn btn-sm btn-primary")
-                    .on("click", ControlPlaneMessage.ChoseFolder({ path: listing.path }))
-                    .children("Use this folder"),
-                ),
-                h.ul
-                  .attr("aria-label", "Folders")
-                  .class("folder-list")
-                  .children(
-                    listing.entries.length === 0 &&
-                      h.li.class("folder-browser-note").children("No folders here"),
-                    listing.truncated &&
-                      h.li
-                        .class("folder-browser-note")
-                        .children("Too many folders to list them all; type the path instead."),
-                    ...listing.entries.map((entry) =>
-                      h.li
-                        .key(entry.path)
-                        .class("folder-row")
-                        .children(
-                          h.button
-                            .attr("type", "button")
-                            .class("folder-open")
-                            .on("click", ControlPlaneMessage.BrowsedFolder({ path: entry.path }))
-                            .children(
-                              h.span.class("folder-icon").attr("aria-hidden", "true").children("▸"),
-                              entry.name,
-                              entry.isGitRepo && h.span.class("chip chip-git").children("git"),
-                            ),
-                          entry.isGitRepo &&
-                            h.button
-                              .attr("type", "button")
-                              .class("btn btn-sm")
-                              .attr("aria-label", `Use ${entry.name}`)
-                              .on("click", ControlPlaneMessage.ChoseFolder({ path: entry.path }))
-                              .children("Use"),
-                        ),
-                    ),
-                  ),
-              ),
-        }),
-      )(browser);
-
-    const renderNewProjectForm = (form: typeof NewProjectFormOpen.Type) =>
-      h.form
-        .attr("aria-label", "New project")
-        .class("project-form")
-        .on("submit", ControlPlaneMessage.SubmittedNewProject())
-        .children(
-          h.h2.class("project-title").children("New project"),
-          h.label.class("field-label").attr("for", "new-project-dir").children("Folder"),
-          h.div.class("folder-field").children(
-            h.input
-              .id("new-project-dir")
-              .attr("placeholder", "/path/to/repo")
-              .value(form.cwd)
-              .on("input", ({ value }) =>
-                ControlPlaneMessage.ChangedNewProjectField({ field: "cwd", value }),
-              ),
-            form.browser._tag === "Hidden"
-              ? h.button
-                  .attr("type", "button")
-                  .class("btn")
-                  .on("click", ControlPlaneMessage.OpenedFolderBrowser())
-                  .children("Browse")
-              : h.button
-                  .attr("type", "button")
-                  .class("btn")
-                  .on("click", ControlPlaneMessage.ClosedFolderBrowser())
-                  .children("Hide"),
-          ),
-          renderFolderBrowser(form.browser),
-          h.label.class("field-label").attr("for", "new-project-name").children("Name"),
-          h.input
-            .id("new-project-name")
-            .attr("placeholder", "Defaults to the folder name")
-            .value(form.name)
-            .on("input", ({ value }) =>
-              ControlPlaneMessage.ChangedNewProjectField({ field: "name", value }),
-            ),
-          h.div
-            .class("row-gap")
-            .children(
-              h.button
-                .attr("type", "submit")
-                .class("btn btn-primary")
-                .disabled(h.isRunning(RegisterProject))
-                .children("Create Project"),
-              h.button
-                .attr("type", "button")
-                .class("btn")
-                .on("click", ControlPlaneMessage.ToggledNewProjectForm())
-                .children("Cancel"),
-            ),
-        );
 
     /** Pick the new bot's face: the automatic one (from its name) or one of a shuffled batch. */
     const renderAvatarPicker = (form: NewBotForm) => {
@@ -2805,8 +1697,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           .class("avatar-picker-head")
           .children(
             h.legend.class("avatar-picker-label").children("Face"),
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("btn btn-sm")
               .attr("aria-label", "Shuffle faces")
               .on("click", ControlPlaneMessage.ShuffledAvatars())
@@ -2943,16 +1834,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.footer
             .class("create-dialog-foot")
             .children(
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn")
                 .on("click", ControlPlaneMessage.ReturnedToCreateType())
                 .children("← Back"),
               h.div
                 .class("row-gap")
                 .children(
-                  h.button
-                    .attr("type", "button")
+                  Button(h)
                     .class("btn")
                     .on("click", ControlPlaneMessage.ClosedCreateDialog())
                     .children("Cancel"),
@@ -3006,16 +1895,14 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           h.footer
             .class("create-dialog-foot")
             .children(
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn")
                 .on("click", ControlPlaneMessage.ReturnedToCreateType())
                 .children("← Back"),
               h.div
                 .class("row-gap")
                 .children(
-                  h.button
-                    .attr("type", "button")
+                  Button(h)
                     .class("btn")
                     .on("click", ControlPlaneMessage.ClosedCreateDialog())
                     .children("Cancel"),
@@ -3029,129 +1916,70 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         );
     };
 
-    const renderCreateDialog = () => {
-      const createState = model.createDialog;
-      return Dialog(h, {
-        key: "create",
-        props: { open: createState._tag !== "Closed", id: CREATE_DIALOG_ID },
-        onEmit: {
-          RequestedOpen: () => undefined,
-          RequestedClose: () => ControlPlaneMessage.ClosedCreateDialog(),
-          Settled: () => undefined,
-        },
-        view: (dialog) => {
-          const content = Match.type<CreateDialogState>().pipe(
-            Match.tagsExhaustive({
-              Closed: () => [],
-              ChooseType: ({ projectId }) => {
-                const projectName =
-                  model.projects.find((p) => p.id === projectId)?.name ?? projectId;
-                return [
-                  h.header
-                    .class("jira-dialog-head")
-                    .children(
-                      h.div.children(
-                        h.span.class("create-step-badge").children("Step 1 of 2"),
-                        dialog
-                          .title(h.h2.class("jira-dialog-title"))
-                          .children(`New in ${projectName}`),
-                        dialog
-                          .description(h.p.class("role-note"))
-                          .children("Pick a bot to come back to, or a one-off chat."),
-                      ),
-                      dialog
-                        .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
-                        .children("×"),
-                    ),
-                  h.div.class("create-type-grid").children(
-                    h.button
-                      .attr("type", "button")
-                      .class("create-type-card")
-                      .on("click", ControlPlaneMessage.PickedCreateKind({ kind: "bot" }))
-                      .children(
-                        h.div
-                          .class("create-type-head")
-                          .children(
-                            h.span.class("create-type-title").children("Bot"),
-                            h.span.class("chip").children("Named"),
-                          ),
-                        h.p
-                          .class("create-type-desc")
-                          .children(
-                            "Keeps one ongoing conversation. Tasks you hand it continue there, or start a fresh worker.",
-                          ),
-                      ),
-                    h.button
-                      .attr("type", "button")
-                      .class("create-type-card")
-                      .on("click", ControlPlaneMessage.PickedCreateKind({ kind: "one_off" }))
-                      .children(
-                        h.div
-                          .class("create-type-head")
-                          .children(
-                            h.span.class("create-type-title").children("One-off chat"),
-                            h.span.class("chip").children("Standalone"),
-                          ),
-                        h.p
-                          .class("create-type-desc")
-                          .children(
-                            "Quick standalone conversation separate from your bots' context. Archive anytime.",
-                          ),
-                      ),
-                  ),
-                ];
-              },
-              Bot: ({ form }) => [
-                h.header
-                  .class("jira-dialog-head")
-                  .children(
-                    h.div.children(
-                      h.span.class("create-step-badge").children("Step 2 of 2"),
-                      dialog.title(h.h2.class("jira-dialog-title")).children("New bot"),
-                      dialog
-                        .description(h.p.class("role-note"))
-                        .children("Keeps one ongoing conversation until you reset it."),
-                    ),
-                    dialog
-                      .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
-                      .children("×"),
-                  ),
-                renderNewBotFormFields(form),
-              ],
-              OneOff: ({ form }) => [
-                h.header
-                  .class("jira-dialog-head")
-                  .children(
-                    h.div.children(
-                      h.span.class("create-step-badge").children("Step 2 of 2"),
-                      dialog.title(h.h2.class("jira-dialog-title")).children("New one-off chat"),
-                      dialog
-                        .description(h.p.class("role-note"))
-                        .children("Standalone session separate from your bots' context."),
-                    ),
-                    dialog
-                      .close(h.button.class("btn btn-sm").attr("aria-label", "Close"))
-                      .children("×"),
-                  ),
-                renderNewSessionFormFields(form),
-              ],
-            }),
-          )(createState);
-          return h.div
-            .class("jira-dialog-host")
+    const typeCard = (kind: CreateKind, title: string, chip: string, description: string) =>
+      Button(h)
+        .class("create-type-card")
+        .on("click", ControlPlaneMessage.PickedCreateKind({ kind }))
+        .children(
+          h.div
+            .class("create-type-head")
             .children(
-              dialog
-                .portal(h.div)
-                ?.children(
-                  dialog.backdrop(h.div.class("jira-backdrop")),
-                  dialog
-                    .viewport(h.div.class("jira-viewport"))
-                    .children(
-                      dialog.popup(h.div.class("jira-dialog create-dialog")).children(...content),
-                    ),
+              h.span.class("create-type-title").children(title),
+              h.span.class("chip").children(chip),
+            ),
+          h.p.class("create-type-desc").children(description),
+        );
+
+    const renderCreateDialog = () => {
+      const state = model.createDialog;
+      const { step, title, note, children } = Match.value(state).pipe(
+        Match.tagsExhaustive({
+          Closed: () => ({ step: "", title: "", note: "", children: null }),
+          ChooseType: ({ projectId }) => ({
+            step: "Step 1 of 2",
+            title: `New in ${projectById.get(projectId)?.name ?? projectId}`,
+            note: "Pick a bot to come back to, or a one-off chat.",
+            children: h.div
+              .class("create-type-grid")
+              .children(
+                typeCard(
+                  "bot",
+                  "Bot",
+                  "Named",
+                  "Keeps one ongoing conversation. Tasks you hand it continue there, or start a fresh worker.",
                 ),
-            );
-        },
+                typeCard(
+                  "one_off",
+                  "One-off chat",
+                  "Standalone",
+                  "Quick standalone conversation separate from your bots' context. Archive anytime.",
+                ),
+              ),
+          }),
+          Bot: ({ form }) => ({
+            step: "Step 2 of 2",
+            title: "New bot",
+            note: "Keeps one ongoing conversation until you reset it.",
+            children: renderNewBotFormFields(form),
+          }),
+          OneOff: ({ form }) => ({
+            step: "Step 2 of 2",
+            title: "New one-off chat",
+            note: "Standalone session separate from your bots' context.",
+            children: renderNewSessionFormFields(form),
+          }),
+        }),
+      );
+      return DialogFrame(h, {
+        key: "create",
+        id: CREATE_DIALOG_ID,
+        class: "create-dialog",
+        open: state._tag !== "Closed",
+        step,
+        title,
+        note,
+        onClose: () => ControlPlaneMessage.ClosedCreateDialog(),
+        children: [children],
       });
     };
 
@@ -3173,8 +2001,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           Dispatched: (e) =>
             h.span.children(
               `${who} handed it to ${botById.get(e.botId)?.name ?? e.botId} · `,
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn-link")
                 .on("click", ControlPlaneMessage.OpenedTask({ taskId: e.runId }))
                 .children(`run ${e.runId} →`),
@@ -3290,8 +2117,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     ),
                   ),
                 (workTask.status === "done" || workTask.status === "blocked") &&
-                  h.button
-                    .attr("type", "button")
+                  Button(h)
                     .class("btn btn-sm")
                     .disabled(statusBusy)
                     .on(
@@ -3303,8 +2129,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                     )
                     .children("Reopen"),
                 Predicate.isNotUndefined(activeRun) &&
-                  h.button
-                    .attr("type", "button")
+                  Button(h)
                     .class("btn-link")
                     .on("click", ControlPlaneMessage.OpenedTask({ taskId: activeRun.id }))
                     .children(`Run ${activeRun.id} active →`),
@@ -3327,8 +2152,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .attr("aria-label", "Review actions")
               .class("review-bar")
               .children(
-                h.button
-                  .attr("type", "button")
+                Button(h)
                   .class("btn btn-primary")
                   .disabled(statusBusy)
                   .on(
@@ -3444,8 +2268,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                 .class("btn btn-primary")
                 .disabled(h.isRunning(CreateWorkTask))
                 .children("Create Task"),
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn")
                 .on("click", ControlPlaneMessage.ClosedNewWorkTaskForm())
                 .children("Cancel"),
@@ -3488,8 +2311,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
       Match.value(availability).pipe(
         Match.tagsExhaustive({
           Ready: ({ chatSessionId }) =>
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("btn btn-sm")
               .attr(
                 "title",
@@ -3498,8 +2320,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .on("click", ControlPlaneMessage.RequestedForkSession({ chatSessionId }))
               .children("Fork"),
           Unavailable: ({ reason }) =>
-            h.button
-              .attr("type", "button")
+            Button(h)
               .class("btn btn-sm")
               .disabled(true)
               .attr("title", reason)
@@ -3513,8 +2334,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         Match.tagsExhaustive({
           Bot: ({ sourceBotId, sourceName }) =>
             botById.has(sourceBotId)
-              ? h.button
-                  .attr("type", "button")
+              ? Button(h)
                   .class("btn-link fork-source-link")
                   .on("click", ControlPlaneMessage.SelectedBot({ botId: sourceBotId }))
                   .children(sourceName)
@@ -3522,8 +2342,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           OneOff: ({ sourceSessionId, sourceName }) => {
             const src = sessionById.get(sourceSessionId);
             return Predicate.isNotUndefined(src) && !src.archived && src.owner._tag === "OneOff"
-              ? h.button
-                  .attr("type", "button")
+              ? Button(h)
                   .class("btn-link fork-source-link")
                   .on(
                     "click",
@@ -3575,8 +2394,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             .class(top.window.limitHit ? "usage-warn-bar usage-warn-bar-danger" : "usage-warn-bar")
             .children(
               h.span.class("usage-warn-text").children(summary),
-              h.button
-                .attr("type", "button")
+              Button(h)
                 .class("btn btn-sm")
                 .on("click", ControlPlaneMessage.SelectedUsageView())
                 .children("Usage & limits"),
@@ -3584,41 +2402,41 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         })(),
       h.main.class("shell").children(
         renderProjectRail(),
-        h.aside
-          .attr(
-            "aria-label",
-            model.workspaceArea === "routines"
-              ? "Routines"
-              : model.workspaceArea === "usage"
-                ? "Usage & limits"
-                : "Project",
-          )
-          .class("sidebar")
-          .children(
-            model.workspaceArea === "routines"
-              ? renderRoutinesSidebar()
-              : model.workspaceArea === "usage"
-                ? renderUsageSidebar()
-                : model.newProjectForm._tag === "Open"
-                  ? renderNewProjectForm(model.newProjectForm)
-                  : Predicate.isNotUndefined(selectedProject)
-                    ? renderProjectSidebar(selectedProject)
-                    : h.div
-                        .class("empty-chat")
-                        .children(
-                          h.img
-                            .class("mascot")
-                            .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                          h.p.children("No projects yet. Pick a folder to start one."),
-                          h.button
-                            .attr("type", "button")
-                            .class("btn btn-primary")
-                            .on("click", ControlPlaneMessage.ToggledNewProjectForm())
-                            .children("New project"),
-                        ),
-          ),
         model.workspaceArea === "routines"
-          ? renderRoutineMainView()
+          ? renderRoutines()
+          : h.aside
+              .attr("aria-label", model.workspaceArea === "usage" ? "Usage & limits" : "Project")
+              .class("sidebar")
+              .children(
+                model.workspaceArea === "usage"
+                  ? renderUsageSidebar()
+                  : model.addingProject
+                    ? NewProjectForm(h, {
+                        props: { creating: h.isRunning(RegisterProject) },
+                        onEmit: {
+                          Submitted: ({ project }) =>
+                            ControlPlaneMessage.SubmittedNewProject({ project }),
+                          Cancelled: () => ControlPlaneMessage.ToggledNewProjectForm(),
+                          Reported: reported,
+                        },
+                      })
+                    : Predicate.isNotUndefined(selectedProject)
+                      ? renderProjectSidebar(selectedProject)
+                      : h.div
+                          .class("empty-chat")
+                          .children(
+                            h.img
+                              .class("mascot")
+                              .attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
+                            h.p.children("No projects yet. Pick a folder to start one."),
+                            Button(h)
+                              .class("btn btn-primary")
+                              .on("click", ControlPlaneMessage.ToggledNewProjectForm())
+                              .children("New project"),
+                          ),
+              ),
+        model.workspaceArea === "routines"
+          ? null
           : model.workspaceArea === "usage"
             ? renderUsageMainView()
             : model.sidebarTab === "tasks"
@@ -3694,8 +2512,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                   ? selectedChatSession.owner.title
                                   : selectedChatSession.id,
                               ),
-                              h.button
-                                .attr("type", "button")
+                              Button(h)
                                 .class("btn btn-sm")
                                 .disabled(h.isRunning(ArchiveChatSession))
                                 .on(
@@ -3744,8 +2561,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                                   ),
                                 ),
                                 openBotSessions.length > 0 &&
-                                  h.button
-                                    .attr("type", "button")
+                                  Button(h)
                                     .class("btn btn-sm")
                                     .disabled(h.isRunning(ResetBotSession))
                                     .on(
@@ -3829,149 +2645,24 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       ),
                     Predicate.isNotNull(model.error) &&
                       h.p.attr("role", "alert").class("error-banner").children(model.error),
-                    (() => {
-                      const slashMenu = activeSlashMenu(model);
-                      return h.div.class("composer-wrap").children(
-                        slashMenu.open &&
-                          h.div.class("slash-menu").children(
-                            slashMenu.loading
-                              ? h.p
-                                  .attr("role", "status")
-                                  .class("slash-menu-note")
-                                  .children("Loading slash commands…")
-                              : Predicate.isNotUndefined(slashMenu.unavailableReason)
-                                ? h.p
-                                    .attr("role", "status")
-                                    .class("slash-menu-note")
-                                    .children(slashMenu.unavailableReason)
-                                : slashMenu.matches.length === 0
-                                  ? h.p
-                                      .attr("role", "status")
-                                      .class("slash-menu-note")
-                                      .children("No matching commands")
-                                  : h.ul
-                                      .id(SLASH_MENU_ID)
-                                      .attr("role", "listbox")
-                                      .attr("aria-label", "Slash commands")
-                                      .class("slash-menu-list")
-                                      .children(
-                                        ...slashMenu.matches.map((cmd, idx) => {
-                                          const isActive = idx === slashMenu.activeIndex;
-                                          return h.li
-                                            .key(cmd.name)
-                                            .id(slashOptionId(cmd.name))
-                                            .attr("role", "option")
-                                            .attr("aria-selected", isActive ? "true" : "false")
-                                            .class(
-                                              isActive
-                                                ? "slash-option slash-option-active"
-                                                : "slash-option",
-                                            )
-                                            .on(
-                                              "click",
-                                              ControlPlaneMessage.PickedSlashCommand({
-                                                name: cmd.name,
-                                              }),
-                                            )
-                                            .children(
-                                              h.span
-                                                .class("slash-option-head")
-                                                .children(
-                                                  h.span
-                                                    .class("slash-option-name")
-                                                    .children(`/${cmd.name}`),
-                                                  Predicate.isNotUndefined(cmd.argumentHint) &&
-                                                    h.span
-                                                      .class("slash-option-hint")
-                                                      .children(cmd.argumentHint),
-                                                ),
-                                              cmd.description.length > 0 &&
-                                                h.span
-                                                  .class("slash-option-desc")
-                                                  .children(cmd.description),
-                                            );
-                                        }),
-                                      ),
-                          ),
-                        h.form
-                          .class("composer")
-                          .on("submit", ControlPlaneMessage.SubmittedPrompt())
-                          .children(
-                            (() => {
-                              const listboxRendered =
-                                slashMenu.open &&
-                                !slashMenu.loading &&
-                                Predicate.isUndefined(slashMenu.unavailableReason) &&
-                                slashMenu.matches.length > 0;
-                              const activeCmd = listboxRendered
-                                ? slashMenu.matches[slashMenu.activeIndex]
-                                : undefined;
-                              return h.input
-                                .attr("aria-label", "Prompt")
-                                .attr("role", slashMenu.open ? "combobox" : undefined)
-                                .attr("aria-haspopup", slashMenu.open ? "listbox" : undefined)
-                                .attr("aria-autocomplete", slashMenu.open ? "list" : undefined)
-                                .attr("aria-expanded", slashMenu.open ? "true" : undefined)
-                                .attr("aria-controls", listboxRendered ? SLASH_MENU_ID : undefined)
-                                .attr(
-                                  "aria-activedescendant",
-                                  Predicate.isNotUndefined(activeCmd)
-                                    ? slashOptionId(activeCmd.name)
-                                    : undefined,
-                                )
-                                .attr(
-                                  "placeholder",
-                                  Predicate.isNotUndefined(selectedChatSession)
-                                    ? `Message ${selectedChatSession.owner._tag === "OneOff" ? selectedChatSession.owner.title : selectedChatSession.id}...`
-                                    : Predicate.isNotUndefined(selectedBot)
-                                      ? `Message ${selectedBot.name}...`
-                                      : "Select a bot or chat to send a message...",
-                                )
-                                .class("composer-input")
-                                .value(model.prompt)
-                                .on("input", ({ value }) =>
-                                  ControlPlaneMessage.ChangedPrompt({ prompt: value }),
-                                )
-                                .on(
-                                  "keydown",
-                                  ({ key, alt, ctrl, meta, shift, composing }) => {
-                                    if (!slashMenu.open || composing || alt || ctrl || meta) {
-                                      return undefined;
-                                    }
-                                    if (key === "ArrowDown") {
-                                      return ControlPlaneMessage.MovedSlashSelection({ delta: 1 });
-                                    }
-                                    if (key === "ArrowUp") {
-                                      return ControlPlaneMessage.MovedSlashSelection({ delta: -1 });
-                                    }
-                                    if (key === "Escape") {
-                                      return ControlPlaneMessage.DismissedSlashMenu();
-                                    }
-                                    if (
-                                      (key === "Enter" || key === "Tab") &&
-                                      !shift &&
-                                      slashMenu.matches.length > 0
-                                    ) {
-                                      return ControlPlaneMessage.AcceptedSlashCommand();
-                                    }
-                                    return undefined;
-                                  },
-                                  { preventDefault: true },
-                                );
-                            })(),
-                            h.button
-                              .attr("type", "submit")
-                              .class("btn btn-primary")
-                              .disabled(
-                                (Predicate.isUndefined(selectedBot) &&
-                                  Predicate.isUndefined(selectedChatSession)) ||
-                                  h.isRunning(DelegateTask) ||
-                                  h.isRunning(SendToChatSession),
-                              )
-                              .children("Send"),
-                          ),
-                      );
-                    })(),
+                    Composer(h, {
+                      // A fresh one per chat: a menu left open doesn't follow you to the next.
+                      key: selectedChatSession?.id ?? selectedBot?.id ?? "none",
+                      props: {
+                        prompt: model.prompt,
+                        placeholder: Predicate.isNotUndefined(selectedChatSession)
+                          ? `Message ${selectedChatSession.owner._tag === "OneOff" ? selectedChatSession.owner.title : selectedChatSession.id}...`
+                          : Predicate.isNotUndefined(selectedBot)
+                            ? `Message ${selectedBot.name}...`
+                            : "Select a bot or chat to send a message...",
+                        target: composerTarget,
+                        sending: h.isRunning(DelegateTask) || h.isRunning(SendToChatSession),
+                      },
+                      onEmit: {
+                        Changed: ({ prompt }) => ControlPlaneMessage.ChangedPrompt({ prompt }),
+                        Submitted: () => ControlPlaneMessage.SubmittedPrompt(),
+                      },
+                    }),
                   ),
       ),
       renderJiraDialog(),

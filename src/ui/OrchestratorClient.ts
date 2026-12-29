@@ -1,4 +1,4 @@
-import { Context, Layer, Match } from "effect";
+import { Context, Effect, Fiber, Layer, Match, Schedule, Stream } from "effect";
 import type { HttpClient } from "effect/http";
 import {
   type Rpc,
@@ -69,3 +69,31 @@ export class OrchestratorClient extends Context.Service<
       Layer.provide(RpcSerialization.layerNdjson),
     );
 }
+
+/** The body of a query or command that calls the server; it fails with the sentence to show. */
+export const callServer = <Args, A>(
+  call: (client: OrchestratorClient["Service"], args: Args) => Effect.Effect<A, ClientFailure>,
+) =>
+  Effect.map(
+    OrchestratorClient,
+    (client) => (args: Args) => Effect.mapError(call(client, args), describeClientFailure),
+  );
+
+/** Follows a server feed for as long as it's watched, reconnecting whenever it drops. */
+export const liveFeed = <A, E>(
+  open: (client: OrchestratorClient["Service"]) => Stream.Stream<A, E>,
+): Stream.Stream<A, never, OrchestratorClient> =>
+  Stream.unwrap(
+    Effect.map(OrchestratorClient, (client) =>
+      open(client).pipe(
+        Stream.repeat(Schedule.spaced("2 seconds")),
+        Stream.retry(Schedule.spaced("2 seconds")),
+        // The retry never gives up, so this only discharges the error type.
+        Stream.catch(() => Stream.empty),
+      ),
+    ),
+  );
+
+/** Leaving the screen that asked doesn't cut off work the server has started on. */
+export const toCompletion = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Effect.forkDetach(work), Fiber.join);

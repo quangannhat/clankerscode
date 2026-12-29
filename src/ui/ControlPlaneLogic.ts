@@ -1,12 +1,10 @@
 import {
   Array as Arr,
-  Context,
   Effect,
   Layer,
   Match,
   Option,
   Predicate,
-  Schedule,
   Schema,
   Stream,
   Struct,
@@ -16,18 +14,12 @@ import {
   DEFAULT_CLAUDE_MODEL,
   GEMINI_THINKING_LEVELS,
   HarnessCatalog,
-  HarnessCommandList,
-  HarnessCommandsUnavailable,
   HarnessUsageSnapshot,
   HarnessUsageUnavailable,
   clampThinkingLevel,
   fallbackCatalog,
-  filterSlashCommands,
-  harnessIdOfTarget,
   mergeUsageWindow,
-  slashQueryOf,
   supportedThinkingForTarget,
-  type SlashCommandOption,
 } from "../harness/controlsSchema.ts";
 import {
   ClaudeModel,
@@ -35,7 +27,6 @@ import {
   DEFAULT_THINKING_LEVEL,
   GeminiTarget,
   OpenCodeTarget,
-  HarnessId,
   HarnessTarget,
   NonBlankString,
   PermissionMode,
@@ -89,37 +80,13 @@ import {
   WorkTaskStatus,
   type WorkTaskActor,
 } from "../orchestrator/schema.ts";
-import {
-  RoutineId,
-  RoutineListResult,
-  RoutineLoadError,
-  RoutineRun,
-  RoutineRunId,
-  RoutineSummary,
-} from "../routines/schema.ts";
-import { DirectoryListing } from "../rpc/directories.ts";
-import {
-  ImportJiraIssuesInput,
-  JiraImportResult,
-  JiraIssueDetail,
-  JiraKey,
-  JiraLinkInput,
-  JiraLinkOverview,
-  JiraProjectKey,
-  JiraProjectList,
-  JiraSearchResult,
-  JiraStatus,
-} from "../rpc/jira.ts";
-import {
-  JiraAssigneeFilter,
-  JiraFilter,
-  JiraNotDone,
-  JiraStatusFilter,
-  toggleStatus,
-} from "../rpc/jiraFilter.ts";
+import { RoutineId } from "../routines/schema.ts";
+import { ImportJiraIssuesInput, JiraImportResult, JiraKey } from "../rpc/jira.ts";
+import { JiraFilter } from "../rpc/jiraFilter.ts";
 import {
   type ClientFailure,
   describeClientFailure,
+  liveFeed,
   OrchestratorClient,
 } from "./OrchestratorClient.ts";
 
@@ -131,16 +98,6 @@ export type SidebarGroup = typeof SidebarGroup.Type;
 
 export const WorkspaceArea = Schema.Literals(["projects", "routines", "usage"]);
 export type WorkspaceArea = typeof WorkspaceArea.Type;
-
-export const SlashCommandsLoading = Schema.TaggedStruct("Loading", {});
-export const SlashCommandsLoaded = Schema.TaggedStruct("Loaded", { list: HarnessCommandList });
-export const SlashCommandsCacheEntry = Schema.Union([SlashCommandsLoading, SlashCommandsLoaded]);
-export type SlashCommandsCacheEntry = typeof SlashCommandsCacheEntry.Type;
-
-export const slashCommandsKey = (harness: HarnessId, cwd: string): string => `${harness}:${cwd}`;
-
-export const RoutineOutputTab = Schema.Literals(["output", "raw"]);
-export type RoutineOutputTab = typeof RoutineOutputTab.Type;
 
 export const TraceLoadStatus = Schema.Literals(["idle", "loading", "loaded"]);
 export type TraceLoadStatus = typeof TraceLoadStatus.Type;
@@ -374,37 +331,6 @@ const targetOfChoice = (
   });
 };
 
-export const NewProjectField = Schema.Literals(["name", "cwd"]);
-export type NewProjectField = typeof NewProjectField.Type;
-
-/** The new-project form's folder browser, walking the server's filesystem. */
-export const FolderBrowserHidden = Schema.TaggedStruct("Hidden", {});
-export const FolderBrowserLoading = Schema.TaggedStruct("Loading", {
-  /** Null = start at the home folder. */
-  path: Schema.NullOr(Schema.String),
-});
-export const FolderBrowserShowing = Schema.TaggedStruct("Showing", { listing: DirectoryListing });
-export const FolderBrowserFailed = Schema.TaggedStruct("Failed", {
-  path: Schema.String,
-  message: Schema.String,
-});
-export const FolderBrowserState = Schema.Union([
-  FolderBrowserHidden,
-  FolderBrowserLoading,
-  FolderBrowserShowing,
-  FolderBrowserFailed,
-]);
-export type FolderBrowserState = typeof FolderBrowserState.Type;
-
-export const NewProjectFormClosed = Schema.TaggedStruct("Closed", {});
-export const NewProjectFormOpen = Schema.TaggedStruct("Open", {
-  name: Schema.String,
-  cwd: Schema.String,
-  browser: FolderBrowserState,
-});
-export const NewProjectFormState = Schema.Union([NewProjectFormClosed, NewProjectFormOpen]);
-export type NewProjectFormState = typeof NewProjectFormState.Type;
-
 export const NewBotField = Schema.Literals([
   "name",
   "model",
@@ -527,55 +453,6 @@ export const NewWorkTaskFormOpen = Schema.TaggedStruct("Open", {
 export const NewWorkTaskFormState = Schema.Union([NewWorkTaskFormClosed, NewWorkTaskFormOpen]);
 export type NewWorkTaskFormState = typeof NewWorkTaskFormState.Type;
 
-/** Jira projects for the picker: fetched once, the first time the dialog opens. */
-export const JiraProjectsNotLoaded = Schema.TaggedStruct("NotLoaded", {});
-export const JiraProjectsLoading = Schema.TaggedStruct("Loading", {});
-export const JiraProjectsLoaded = Schema.TaggedStruct("Loaded", { list: JiraProjectList });
-export const JiraProjectsFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
-export const JiraProjectsState = Schema.Union([
-  JiraProjectsNotLoaded,
-  JiraProjectsLoading,
-  JiraProjectsLoaded,
-  JiraProjectsFailed,
-]);
-export type JiraProjectsState = typeof JiraProjectsState.Type;
-
-/** The work item shown beside the results, so you can read it before picking it. */
-export const JiraPreviewNone = Schema.TaggedStruct("None", {});
-export const JiraPreviewLoading = Schema.TaggedStruct("Loading", { key: JiraKey });
-export const JiraPreviewShowing = Schema.TaggedStruct("Showing", { issue: JiraIssueDetail });
-export const JiraPreviewFailed = Schema.TaggedStruct("Failed", {
-  key: JiraKey,
-  message: Schema.String,
-});
-export const JiraPreview = Schema.Union([
-  JiraPreviewNone,
-  JiraPreviewLoading,
-  JiraPreviewShowing,
-  JiraPreviewFailed,
-]);
-export type JiraPreview = typeof JiraPreview.Type;
-
-/**
- * Nothing to search yet: the links are loading or failed, or no Jira project is
- * synced here. Only synced projects are searched.
- */
-export const JiraResultsIdle = Schema.TaggedStruct("Idle", {});
-export const JiraResultsSearching = Schema.TaggedStruct("Searching", {});
-export const JiraResultsListed = Schema.TaggedStruct("Listed", {
-  result: JiraSearchResult,
-  /** The search that found these, so a refresh repeats it rather than a half-typed draft. */
-  filter: JiraFilter,
-});
-export const JiraResultsFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
-export const JiraResults = Schema.Union([
-  JiraResultsIdle,
-  JiraResultsSearching,
-  JiraResultsListed,
-  JiraResultsFailed,
-]);
-export type JiraResults = typeof JiraResults.Type;
-
 /** What came of the last import, shown in the panel while it stays open. */
 export const JiraImportFailedNote = Schema.TaggedStruct("Failed", { message: Schema.String });
 export const JiraImportSkippedNote = Schema.TaggedStruct("Skipped", {
@@ -584,216 +461,29 @@ export const JiraImportSkippedNote = Schema.TaggedStruct("Skipped", {
 export const JiraImportNote = Schema.Union([JiraImportFailedNote, JiraImportSkippedNote]);
 export type JiraImportNote = typeof JiraImportNote.Type;
 
-/** Which Jira projects the dialog's project keeps synced locally. */
-export const JiraLinksLoading = Schema.TaggedStruct("Loading", {});
-export const JiraLinksLoaded = Schema.TaggedStruct("Loaded", { overview: JiraLinkOverview });
-export const JiraLinksFailed = Schema.TaggedStruct("Failed", { message: Schema.String });
-export const JiraLinksState = Schema.Union([JiraLinksLoading, JiraLinksLoaded, JiraLinksFailed]);
-export type JiraLinksState = typeof JiraLinksState.Type;
-
-/** The chosen Jira project's own statuses, for the Status filter. */
-export const JiraStatusesNone = Schema.TaggedStruct("None", {});
-export const JiraStatusesLoading = Schema.TaggedStruct("Loading", { jiraProject: JiraProjectKey });
-export const JiraStatusesLoaded = Schema.TaggedStruct("Loaded", {
-  jiraProject: JiraProjectKey,
-  statuses: Schema.Array(JiraStatus),
-});
-export const JiraStatusesFailed = Schema.TaggedStruct("Failed", {
-  jiraProject: JiraProjectKey,
-  message: Schema.String,
-});
-export const JiraStatusesState = Schema.Union([
-  JiraStatusesNone,
-  JiraStatusesLoading,
-  JiraStatusesLoaded,
-  JiraStatusesFailed,
-]);
-export type JiraStatusesState = typeof JiraStatusesState.Type;
-
-/** The dialog's filters: no project while no synced one is shown, and nothing is searched. */
-export const JiraFilterDraft = Schema.Struct({
-  ...JiraFilter.fields,
-  project: Schema.NullOr(JiraProjectKey),
-});
-export type JiraFilterDraft = typeof JiraFilterDraft.Type;
-
-const blankJiraFilter: JiraFilterDraft = {
-  project: null,
-  assignee: "unassigned",
-  status: JiraNotDone.make({}),
-  text: "",
-};
-
-/** The search the dialog's filters make, once they're in a project. */
-const jiraSearchFilter = (filter: JiraFilterDraft): Option.Option<JiraFilter> => {
-  const project = filter.project;
-  return Predicate.isNull(project) ? Option.none() : Option.some({ ...filter, project });
-};
-
-/** Filters worth reopening the dialog with: the ones searched last. */
-const rememberJiraFilter = (filter: JiraFilterDraft, current: JiraFilter | null) =>
-  Option.getOrElse(jiraSearchFilter(filter), () => current);
-
 /** The "Find Jira work" dialog, opened from a project's Tasks tab. */
 export const JiraImportClosed = Schema.TaggedStruct("Closed", {});
 export const JiraImportOpen = Schema.TaggedStruct("Open", {
   projectId: ProjectId,
-  filter: JiraFilterDraft,
-  results: JiraResults,
-  preview: JiraPreview,
-  /** Picked keys, in the order they were picked; kept across searches. */
-  selected: Schema.Array(JiraKey),
+  /** Picked keys, in the order they were picked. */
+  picked: Schema.Array(JiraKey),
   /** Why the last import added nothing; the panel stays open so you can act on it. */
   note: Schema.NullOr(JiraImportNote),
-  links: JiraLinksState,
-  statuses: JiraStatusesState,
 });
 export const JiraImportState = Schema.Union([JiraImportClosed, JiraImportOpen]);
 export type JiraImportState = typeof JiraImportState.Type;
-
-/** Jira projects the dialog's project keeps synced; none until the links load. */
-export const linkedJiraProjects = (
-  panel: typeof JiraImportOpen.Type,
-): ReadonlyArray<JiraProjectKey> =>
-  panel.links._tag === "Loaded" ? panel.links.overview.links.map((l) => l.jiraProject) : [];
-
-type StartingJiraProject =
-  | { readonly _tag: "Waiting" }
-  | { readonly _tag: "None" }
-  | { readonly _tag: "Picked"; readonly project: JiraProjectKey };
-
-/**
- * The synced Jira project a fresh dialog starts in: the one you used last if
- * it's synced here, else the first.
- */
-const startingJiraProject = (
-  panel: typeof JiraImportOpen.Type,
-  remembered: JiraFilter | null,
-): StartingJiraProject => {
-  if (panel.links._tag === "Loading") return { _tag: "Waiting" };
-  const linked = linkedJiraProjects(panel);
-  const last = remembered?.project ?? null;
-  const project = Predicate.isNotNull(last) && linked.includes(last) ? last : (linked[0] ?? null);
-  return Predicate.isNull(project) ? { _tag: "None" } : { _tag: "Picked", project };
-};
-
-/** The dialog moved to `project`: statuses picked elsewhere don't apply here. */
-const showJiraProject = (panel: typeof JiraImportOpen.Type, project: JiraProjectKey | null) =>
-  JiraImportOpen.make({
-    ...panel,
-    filter: {
-      ...panel.filter,
-      project,
-      status: project === panel.filter.project ? panel.filter.status : JiraNotDone.make({}),
-    },
-    // Only synced projects are searched: with none, there's nothing to search.
-    results: Predicate.isNull(project) ? JiraResultsIdle.make({}) : JiraResultsSearching.make({}),
-    note: null,
-  });
-
-/** Listed items this project has no task for yet: the ones worth picking. */
-export const freshJiraKeys = (
-  panel: typeof JiraImportOpen.Type,
-  workTasks: ReadonlyArray<WorkTask>,
-): ReadonlyArray<JiraKey> => {
-  if (panel.results._tag !== "Listed") return [];
-  const imported = importedJiraKeys(workTasks, panel.projectId);
-  return panel.results.result.issues.map((i) => i.key).filter((key) => !imported.has(key));
-};
-
-/**
- * Searches start once the links are known, in a synced project. A project
- * that stopped being synced (unlinked) gives way to another synced one.
- */
-const settleJiraProject = (panel: typeof JiraImportOpen.Type, remembered: JiraFilter | null) => {
-  const linked = linkedJiraProjects(panel);
-  if (panel.results._tag === "Idle") {
-    return Match.value(startingJiraProject(panel, remembered)).pipe(
-      Match.tagsExhaustive({
-        Waiting: () => ({ next: panel, search: false }),
-        None: () => ({ next: showJiraProject(panel, null), search: false }),
-        Picked: ({ project }) => {
-          const shown = showJiraProject(panel, project);
-          // Back in the project you used last: so are the statuses you picked there.
-          const next =
-            Predicate.isNotNull(remembered) && project === remembered.project
-              ? JiraImportOpen.make({
-                  ...shown,
-                  filter: { ...shown.filter, status: remembered.status },
-                })
-              : shown;
-          return { next, search: true };
-        },
-      }),
-    );
-  }
-  const shown = panel.filter.project;
-  if (panel.links._tag !== "Loaded" || (Predicate.isNotNull(shown) && linked.includes(shown))) {
-    return { next: panel, search: false };
-  }
-  const next = showJiraProject(panel, linked[0] ?? null);
-  return { next, search: Predicate.isNotNull(next.filter.project) };
-};
-
-/**
- * What follows a change to the dialog: the search, if one is due, and loading
- * the statuses of a Jira project the dialog hasn't loaded them for.
- */
-const jiraFollowUps = (panel: typeof JiraImportOpen.Type, search: boolean) => {
-  const current = panel.statuses;
-  const toLoad = Option.filter(
-    Option.fromNullishOr(panel.filter.project),
-    (project) => current._tag === "None" || current.jiraProject !== project,
-  );
-  const statuses: JiraStatusesState = Predicate.isNull(panel.filter.project)
-    ? JiraStatusesNone.make({})
-    : Option.match(toLoad, {
-        onNone: () => current,
-        onSome: (jiraProject) => JiraStatusesLoading.make({ jiraProject }),
-      });
-  return {
-    panel: JiraImportOpen.make({ ...panel, statuses }),
-    commands: [
-      ...(search
-        ? Option.toArray(jiraSearchFilter(panel.filter)).map((filter) =>
-            SearchJira.make({ filter }),
-          )
-        : []),
-      ...Option.toArray(
-        Option.map(toLoad, (jiraProject) => LoadJiraStatuses.make({ jiraProject })),
-      ),
-    ],
-  };
-};
-
-/**
- * A filter change: search right away, unless the dialog still waits to know
- * which project to start in; it searches with this filter once it does.
- */
-const refilter = (panel: typeof JiraImportOpen.Type, filter: JiraFilterDraft) => {
-  const waiting = panel.results._tag === "Idle";
-  const next = JiraImportOpen.make({
-    ...panel,
-    filter,
-    results: waiting ? panel.results : JiraResultsSearching.make({}),
-    note: null,
-  });
-  return { next, search: !waiting };
-};
 
 /** Jira keys a project already has tasks for. */
 export const importedJiraKeys = (
   workTasks: ReadonlyArray<WorkTask>,
   projectId: ProjectId,
-): ReadonlySet<string> =>
-  new Set(
-    workTasks.flatMap((task) =>
-      task.projectId === projectId &&
-      task.source._tag === "External" &&
-      task.source.provider === "jira"
-        ? [task.source.externalKey]
-        : [],
-    ),
+): ReadonlyArray<string> =>
+  workTasks.flatMap((task) =>
+    task.projectId === projectId &&
+    task.source._tag === "External" &&
+    task.source.provider === "jira"
+      ? [task.source.externalKey]
+      : [],
   );
 
 /** What a new bot or chat starts on: our usual Claude model while it's offered, else the first. */
@@ -807,16 +497,6 @@ const defaultTarget = (catalog: HarnessCatalog): HarnessTarget => {
 
 const closedDrawer = (): DrawerState => DrawerClosed.make({});
 const closedJiraImport = (): JiraImportState => JiraImportClosed.make({});
-const closedNewProjectForm = (): NewProjectFormState => NewProjectFormClosed.make({});
-const openNewProjectForm = (): NewProjectFormState =>
-  NewProjectFormOpen.make({ name: "", cwd: "", browser: FolderBrowserHidden.make({}) });
-
-/** The last segment of a path, for naming a project after its folder. */
-export const folderName = (path: string): string =>
-  path
-    .split(/[\\/]/)
-    .filter((part) => part.length > 0)
-    .at(-1) ?? "";
 const closedCreateDialog = (): CreateDialogState => CreateDialogClosed.make({});
 const ownBotRole = (): NewBotRole =>
   NewBotOwnRole.make({ mode: "default", workerSetup: "slim", systemPrompt: "" });
@@ -1019,7 +699,7 @@ const applyChatSessionUpdate = (model: ControlPlaneModel, session: ChatSession) 
   return { chatSessions };
 };
 
-const slugifyId = (raw: string): string =>
+export const slugifyId = (raw: string): string =>
   raw
     .trim()
     .toLowerCase()
@@ -1085,14 +765,7 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ClosedDrawer: {},
   SelectedProject: { projectId: ProjectId },
   ToggledNewProjectForm: {},
-  OpenedFolderBrowser: {},
-  BrowsedFolder: { path: Schema.NullOr(Schema.String) },
-  LoadedFolder: { listing: DirectoryListing },
-  FolderBrowseFailed: { path: Schema.String, message: Schema.String },
-  ChoseFolder: { path: Schema.String },
-  ClosedFolderBrowser: {},
-  ChangedNewProjectField: { field: NewProjectField, value: Schema.String },
-  SubmittedNewProject: {},
+  SubmittedNewProject: { project: ProjectConfig },
   ProjectRegistered: { project: ProjectConfig },
   OpenedCreateDialog: { projectId: ProjectId },
   PickedCreateKind: { kind: CreateKind },
@@ -1143,34 +816,9 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   OpenedJiraImport: { projectId: ProjectId },
   /** An outside press is ignored while something is picked, so a stray click loses nothing. */
   ClosedJiraImport: { outsidePress: Schema.Boolean },
-  PickedJiraProject: { project: JiraProjectKey },
-  PickedJiraAssignee: { assignee: JiraAssigneeFilter },
-  PickedJiraStatus: { status: JiraStatusFilter },
-  ToggledJiraStatus: { name: Schema.String },
-  LoadedJiraStatuses: { jiraProject: JiraProjectKey, statuses: Schema.Array(JiraStatus) },
-  JiraStatusesLoadFailed: { jiraProject: JiraProjectKey, message: Schema.String },
-  ChangedJiraText: { text: Schema.String },
-  SearchedJira: {},
-  LoadedJiraProjects: { list: JiraProjectList },
-  LoadedJiraLinks: { overview: JiraLinkOverview },
-  JiraProjectLinked: { overview: JiraLinkOverview, jiraProject: JiraProjectKey },
-  JiraProjectUnlinked: { overview: JiraLinkOverview },
-  JiraLinkChangeFailed: { message: Schema.String },
-  RetriedJiraLinks: {},
-  JiraLinksLoadFailed: { projectId: ProjectId, message: Schema.String },
-  LinkedJiraProject: { jiraProject: JiraProjectKey },
-  UnlinkedJiraProject: { jiraProject: JiraProjectKey },
-  RefreshedJiraCopies: {},
-  /** A local copy finished syncing on the server. */
-  ChangedJiraCopy: { jiraProject: JiraProjectKey },
-  JiraProjectsLoadFailed: { message: Schema.String },
-  PreviewedJiraIssue: { key: JiraKey },
-  LoadedJiraPreview: { issue: JiraIssueDetail },
-  JiraPreviewLoadFailed: { key: JiraKey, message: Schema.String },
-  LoadedJiraIssues: { result: JiraSearchResult, filter: JiraFilter },
-  JiraSearchFailed: { message: Schema.String },
-  ToggledJiraIssue: { key: JiraKey },
-  ToggledAllJiraIssues: {},
+  /** Filters worth reopening the dialog with: the ones searched last. */
+  SearchedJira: { filter: JiraFilter },
+  PickedJiraIssues: { keys: Schema.Array(JiraKey) },
   SubmittedJiraImport: {},
   JiraIssuesImported: { projectId: ProjectId, result: JiraImportResult },
   JiraImportFailed: { projectId: ProjectId, message: Schema.String },
@@ -1186,14 +834,8 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   TaskTraceLoadFailed: { taskId: TaskId, message: Schema.String },
   ToggledToolCall: { taskId: TaskId, toolCallId: ToolCallId },
   ChangedPrompt: { prompt: Schema.String },
-  MovedSlashSelection: { delta: Schema.Int },
-  AcceptedSlashCommand: {},
-  PickedSlashCommand: { name: NonBlankString },
-  DismissedSlashMenu: {},
   RequestedRefreshModels: {},
   LoadedHarnessModels: { catalog: HarnessCatalog },
-  LoadedSlashCommands: { harness: HarnessId, cwd: NonBlankString, list: HarnessCommandList },
-  SlashCommandsLoadFailed: { harness: HarnessId, cwd: NonBlankString, message: Schema.String },
   SelectedUsageView: {},
   RequestedRefreshUsage: {},
   LoadedHarnessUsage: { usage: HarnessUsageSnapshot },
@@ -1229,17 +871,6 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ReceivedEvent: { event: OrchestratorEvent },
   SelectedRoutinesView: {},
   SelectedRoutine: { routineId: RoutineId },
-  SelectedRoutineRun: { runId: RoutineRunId },
-  SelectedRoutineOutputTab: { tab: RoutineOutputTab },
-  RequestedRefreshRoutines: {},
-  RequestedRunRoutine: { routineId: RoutineId },
-  RequestedToggleRoutinePaused: { routineId: RoutineId, paused: Schema.Boolean },
-  RequestedCopyRoutineOutput: { runId: RoutineRunId, text: Schema.String },
-  RoutineOutputCopied: { runId: RoutineRunId },
-  LoadedRoutines: { result: RoutineListResult },
-  LoadedRoutineRuns: { routineId: RoutineId, runs: Schema.Array(RoutineRun) },
-  RoutineRan: { run: RoutineRun },
-  RoutinesChanged: {},
   CommandSucceeded: {},
   CommandFailed: { message: Schema.String },
 });
@@ -1277,27 +908,6 @@ export class LoadSnapshot extends Command.Service<LoadSnapshot>()("clankerscode/
           tasks: client.ListTasks(),
         }),
         ControlPlaneMessage.LoadedSnapshot,
-      ),
-    ),
-  );
-}
-
-export class BrowseDirectory extends Command.Service<BrowseDirectory>()(
-  "clankerscode/ui/BrowseDirectory",
-  {
-    args: { path: Schema.NullOr(Schema.String) },
-    success: ControlPlaneMessage,
-    // Clicking through folders quickly: only the latest listing may land.
-    mode: "switch",
-  },
-) {
-  static readonly layer = this.toLayer(
-    // Failures stay inside the browser panel rather than the global error banner.
-    viaServer((client, { path }) =>
-      reply(
-        client.BrowseDirectory({ path }),
-        (listing) => ControlPlaneMessage.LoadedFolder({ listing }),
-        (message) => ControlPlaneMessage.FolderBrowseFailed({ path: path ?? "~", message }),
       ),
     ),
   );
@@ -1493,133 +1103,6 @@ export class DeleteChatSession extends Command.Service<DeleteChatSession>()(
   );
 }
 
-export class SearchJira extends Command.Service<SearchJira>()("clankerscode/ui/SearchJira", {
-  args: { filter: JiraFilter },
-  success: ControlPlaneMessage,
-  // A newer search replaces one still running.
-  mode: "switch",
-}) {
-  static readonly layer = this.toLayer(
-    // Failures stay in the Jira panel rather than the global error banner.
-    viaServer((client, { filter }) =>
-      reply(
-        client.SearchJira({ filter }),
-        (result) => ControlPlaneMessage.LoadedJiraIssues({ result, filter }),
-        (message) => ControlPlaneMessage.JiraSearchFailed({ message }),
-      ),
-    ),
-  );
-}
-
-export class LoadJiraProjects extends Command.Service<LoadJiraProjects>()(
-  "clankerscode/ui/LoadJiraProjects",
-  { args: {}, success: ControlPlaneMessage },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client) =>
-      reply(
-        client.ListJiraProjects(),
-        (list) => ControlPlaneMessage.LoadedJiraProjects({ list }),
-        (message) => ControlPlaneMessage.JiraProjectsLoadFailed({ message }),
-      ),
-    ),
-  );
-}
-
-export class LoadJiraStatuses extends Command.Service<LoadJiraStatuses>()(
-  "clankerscode/ui/LoadJiraStatuses",
-  { args: { jiraProject: JiraProjectKey }, success: ControlPlaneMessage, mode: "switch" },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { jiraProject }) =>
-      reply(
-        client.JiraStatuses({ jiraProject }),
-        (statuses) => ControlPlaneMessage.LoadedJiraStatuses({ jiraProject, statuses }),
-        (message) => ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject, message }),
-      ),
-    ),
-  );
-}
-
-const replyJiraLinks = (
-  projectId: ProjectId,
-  call: Effect.Effect<JiraLinkOverview, ClientFailure>,
-): Effect.Effect<ControlPlaneMessage> =>
-  reply(
-    call,
-    (overview) => ControlPlaneMessage.LoadedJiraLinks({ overview }),
-    (message) => ControlPlaneMessage.JiraLinksLoadFailed({ projectId, message }),
-  );
-
-export class LoadJiraLinks extends Command.Service<LoadJiraLinks>()(
-  "clankerscode/ui/LoadJiraLinks",
-  { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { projectId }) =>
-      replyJiraLinks(projectId, client.JiraLinks({ projectId })),
-    ),
-  );
-}
-
-export class LinkJiraProject extends Command.Service<LinkJiraProject>()(
-  "clankerscode/ui/LinkJiraProject",
-  { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
-) {
-  static readonly layer = this.toLayer(
-    // Replies name the project linked, so the dialog can switch to it.
-    viaServer((client, { input }) =>
-      reply(
-        client.LinkJiraProject(input),
-        (overview) =>
-          ControlPlaneMessage.JiraProjectLinked({ overview, jiraProject: input.jiraProject }),
-        (message) => ControlPlaneMessage.JiraLinkChangeFailed({ message }),
-      ),
-    ),
-  );
-}
-
-export class UnlinkJiraProject extends Command.Service<UnlinkJiraProject>()(
-  "clankerscode/ui/UnlinkJiraProject",
-  { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { input }) =>
-      reply(
-        client.UnlinkJiraProject(input),
-        (overview) => ControlPlaneMessage.JiraProjectUnlinked({ overview }),
-        (message) => ControlPlaneMessage.JiraLinkChangeFailed({ message }),
-      ),
-    ),
-  );
-}
-
-/** Syncs the project's Jira copies now; finished syncs re-run the search via `ChangedJiraCopy`. */
-export class SyncJiraCopies extends Command.Service<SyncJiraCopies>()(
-  "clankerscode/ui/SyncJiraCopies",
-  { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { projectId }) => replyJiraLinks(projectId, client.SyncJira({ projectId }))),
-  );
-}
-
-export class PreviewJiraIssue extends Command.Service<PreviewJiraIssue>()(
-  "clankerscode/ui/PreviewJiraIssue",
-  // Clicking down the list: only the last item clicked may land.
-  { args: { key: JiraKey }, success: ControlPlaneMessage, mode: "switch" },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { key }) =>
-      reply(
-        client.GetJiraIssue({ key }),
-        (issue) => ControlPlaneMessage.LoadedJiraPreview({ issue }),
-        (message) => ControlPlaneMessage.JiraPreviewLoadFailed({ key, message }),
-      ),
-    ),
-  );
-}
-
 export class ImportJiraIssues extends Command.Service<ImportJiraIssues>()(
   "clankerscode/ui/ImportJiraIssues",
   {
@@ -1745,81 +1228,6 @@ export class ResolveApproval extends Command.Service<ResolveApproval>()(
   );
 }
 
-export class LoadRoutines extends Command.Service<LoadRoutines>()("clankerscode/ui/LoadRoutines", {
-  args: {},
-  success: ControlPlaneMessage,
-  mode: "switch",
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client) =>
-      reply(client.ListRoutines(), (result) => ControlPlaneMessage.LoadedRoutines({ result })),
-    ),
-  );
-}
-
-export class LoadRoutineRuns extends Command.Service<LoadRoutineRuns>()(
-  "clankerscode/ui/LoadRoutineRuns",
-  { args: { routineId: RoutineId }, success: ControlPlaneMessage, mode: "switch" },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { routineId }) =>
-      reply(client.ListRoutineRuns({ routineId }), (runs) =>
-        ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs }),
-      ),
-    ),
-  );
-}
-
-export class RunRoutine extends Command.Service<RunRoutine>()("clankerscode/ui/RunRoutine", {
-  args: { routineId: RoutineId },
-  success: ControlPlaneMessage,
-}) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { routineId }) =>
-      reply(client.RunRoutine({ routineId }), (run) => ControlPlaneMessage.RoutineRan({ run })),
-    ),
-  );
-}
-
-export class SetRoutinePaused extends Command.Service<SetRoutinePaused>()(
-  "clankerscode/ui/SetRoutinePaused",
-  { args: { routineId: RoutineId, paused: Schema.Boolean }, success: ControlPlaneMessage },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { routineId, paused }) =>
-      reply(client.SetRoutinePaused({ routineId, paused }), commandSucceeded),
-    ),
-  );
-}
-
-export class ClipboardError extends Schema.TaggedError<ClipboardError>()("ClipboardError", {
-  message: Schema.String,
-}) {}
-
-/** Host-provided clipboard seam (browser provides `navigator.clipboard`, tests/TUI provide their own). */
-export class Clipboard extends Context.Service<
-  Clipboard,
-  { readonly writeText: (text: string) => Effect.Effect<void, ClipboardError> }
->()("clankerscode/ui/Clipboard") {}
-
-export class CopyRoutineOutput extends Command.Service<CopyRoutineOutput>()(
-  "clankerscode/ui/CopyRoutineOutput",
-  { args: { runId: RoutineRunId, text: Schema.String }, success: ControlPlaneMessage },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const clipboard = yield* Clipboard;
-      return ({ runId, text }) =>
-        clipboard.writeText(text).pipe(
-          Effect.match({
-            onSuccess: () => ControlPlaneMessage.RoutineOutputCopied({ runId }),
-            onFailure: (err) => ControlPlaneMessage.CommandFailed({ message: err.message }),
-          }),
-        );
-    }),
-  );
-}
-
 export class LoadHarnessModels extends Command.Service<LoadHarnessModels>()(
   "clankerscode/ui/LoadHarnessModels",
   { args: { refresh: Schema.Boolean }, success: ControlPlaneMessage, mode: "switch" },
@@ -1828,24 +1236,6 @@ export class LoadHarnessModels extends Command.Service<LoadHarnessModels>()(
     viaServer((client, { refresh }) =>
       reply(client.GetHarnessModels({ refresh }), (catalog) =>
         ControlPlaneMessage.LoadedHarnessModels({ catalog }),
-      ),
-    ),
-  );
-}
-
-export class LoadSlashCommands extends Command.Service<LoadSlashCommands>()(
-  "clankerscode/ui/LoadSlashCommands",
-  {
-    args: { harness: HarnessId, cwd: NonBlankString, refresh: Schema.Boolean },
-    success: ControlPlaneMessage,
-  },
-) {
-  static readonly layer = this.toLayer(
-    viaServer((client, { harness, cwd, refresh }) =>
-      reply(
-        client.GetSlashCommands({ harness, cwd, refresh }),
-        (list) => ControlPlaneMessage.LoadedSlashCommands({ harness, cwd, list }),
-        (message) => ControlPlaneMessage.SlashCommandsLoadFailed({ harness, cwd, message }),
       ),
     ),
   );
@@ -1869,22 +1259,7 @@ export class LoadHarnessUsage extends Command.Service<LoadHarnessUsage>()(
 export const ControlPlaneCommandsLayer = Layer.mergeAll(
   LoadSnapshot.layer,
   LoadHarnessModels.layer,
-  LoadSlashCommands.layer,
   LoadHarnessUsage.layer,
-  LoadRoutines.layer,
-  LoadRoutineRuns.layer,
-  RunRoutine.layer,
-  SetRoutinePaused.layer,
-  CopyRoutineOutput.layer,
-  BrowseDirectory.layer,
-  SearchJira.layer,
-  LoadJiraProjects.layer,
-  LoadJiraLinks.layer,
-  LoadJiraStatuses.layer,
-  LinkJiraProject.layer,
-  UnlinkJiraProject.layer,
-  SyncJiraCopies.layer,
-  PreviewJiraIssue.layer,
   ImportJiraIssues.layer,
   RegisterProject.layer,
   RegisterBot.layer,
@@ -1935,28 +1310,18 @@ export const ControlPlaneModel = Schema.Struct({
   requestDrafts: Schema.Record(ApprovalId, RequestDraft),
   prompt: Schema.String,
   harnessCatalog: HarnessCatalog,
-  slashCommandsByKey: Schema.Record(Schema.String, SlashCommandsCacheEntry),
-  slashMenuIndex: Schema.Int,
-  slashMenuDismissed: Schema.Boolean,
   harnessUsage: Schema.NullOr(HarnessUsageSnapshot),
-  newProjectForm: NewProjectFormState,
+  /** The new-project form is open in place of the project's sidebar. */
+  addingProject: Schema.Boolean,
   createDialog: CreateDialogState,
   rolesDialog: RolesDialogState,
   newWorkTaskForm: NewWorkTaskFormState,
   jiraImport: JiraImportState,
   /** The last filter searched, so reopening picks up where you were; null until first use. */
   jiraFilter: Schema.NullOr(JiraFilter),
-  jiraProjects: JiraProjectsState,
   delegateDraft: DelegateDraft,
   sendBackComment: Schema.String,
-  routinesDir: Schema.String,
-  routines: Schema.Array(RoutineSummary),
-  routineLoadErrors: Schema.Array(RoutineLoadError),
   selectedRoutineId: Schema.NullOr(RoutineId),
-  routineRuns: Schema.Array(RoutineRun),
-  selectedRoutineRunId: Schema.NullOr(RoutineRunId),
-  routineOutputTab: RoutineOutputTab,
-  copiedRoutineRunId: Schema.NullOr(RoutineRunId),
   error: Schema.NullOr(Schema.String),
 });
 export type ControlPlaneModel = typeof ControlPlaneModel.Type;
@@ -2177,43 +1542,11 @@ const keepByTaskIds = <V>(
   return next;
 };
 
-/** Follows a server feed for as long as the UI is mounted, reconnecting whenever it drops. */
-const liveFeed = <A, E>(
-  key: string,
-  open: (client: OrchestratorClient["Service"]) => Stream.Stream<A, E>,
-  toMessage: (value: A) => ControlPlaneMessage,
-) =>
-  Subscription.make(
-    key,
-    Stream.unwrap(
-      Effect.map(OrchestratorClient, (client) =>
-        open(client).pipe(
-          Stream.repeat(Schedule.spaced("2 seconds")),
-          Stream.retry(Schedule.spaced("2 seconds")),
-          Stream.map(toMessage),
-          // The retry never gives up, so this only discharges the error type.
-          Stream.catch(() => Stream.empty),
-        ),
-      ),
-    ),
-  );
-
-const eventSub = liveFeed(
+const eventSub = Subscription.make(
   "orchestrator-events",
-  (client) => client.Events(),
-  (event) => ControlPlaneMessage.ReceivedEvent({ event }),
-);
-
-const jiraCopiesSub = liveFeed(
-  "jira-copies",
-  (client) => client.JiraCopyChanged(),
-  ({ jiraProject }) => ControlPlaneMessage.ChangedJiraCopy({ jiraProject }),
-);
-
-const routinesSub = liveFeed(
-  "routines-changed",
-  (client) => client.RoutinesChanged(),
-  () => ControlPlaneMessage.RoutinesChanged(),
+  liveFeed((client) => client.Events()).pipe(
+    Stream.map((event) => ControlPlaneMessage.ReceivedEvent({ event })),
+  ),
 );
 
 const harnessModelsSub = Subscription.make(
@@ -2237,93 +1570,9 @@ const usageRefreshSub = Subscription.make(
   ),
 );
 
-export const activeComposerContext = (
-  model: ControlPlaneModel,
-): Option.Option<{ readonly harness: HarnessId; readonly cwd: NonBlankString }> => {
-  const sel = model.selection;
-  if (sel._tag === "Bot") {
-    const bot = model.bots.find((b) => b.id === sel.botId);
-    if (Predicate.isUndefined(bot)) return Option.none();
-    const project = model.projects.find((p) => p.id === bot.projectId);
-    const cwd = bot.cwd ?? project?.cwd;
-    if (Predicate.isUndefined(cwd)) return Option.none();
-    return Option.some({ harness: harnessIdOfTarget(bot.target), cwd });
-  }
-  if (sel._tag === "ChatSession") {
-    const session = model.chatSessions.find(
-      (s) => s.id === sel.chatSessionId && !s.archived && s.owner._tag === "OneOff",
-    );
-    if (Predicate.isUndefined(session)) return Option.none();
-    return Option.some({ harness: harnessIdOfTarget(session.target), cwd: session.cwd });
-  }
-  return Option.none();
-};
-
-export interface ActiveSlashMenuState {
-  readonly open: boolean;
-  readonly query: string;
-  readonly loading: boolean;
-  readonly unavailableReason: string | undefined;
-  readonly matches: ReadonlyArray<SlashCommandOption>;
-  readonly activeIndex: number;
-}
-
-/** Pure view-model of the composer slash-command menu. */
-export const activeSlashMenu = (model: ControlPlaneModel): ActiveSlashMenuState => {
-  const closed: ActiveSlashMenuState = {
-    open: false,
-    query: "",
-    loading: false,
-    unavailableReason: undefined,
-    matches: [],
-    activeIndex: 0,
-  };
-  if (model.slashMenuDismissed) return closed;
-  const queryOpt = slashQueryOf(model.prompt);
-  if (Option.isNone(queryOpt)) return closed;
-  const ctxOpt = activeComposerContext(model);
-  if (Option.isNone(ctxOpt)) return closed;
-  const key = slashCommandsKey(ctxOpt.value.harness, ctxOpt.value.cwd);
-  const entry = model.slashCommandsByKey[key];
-  if (Predicate.isUndefined(entry) || entry._tag === "Loading") {
-    return {
-      open: true,
-      query: queryOpt.value,
-      loading: true,
-      unavailableReason: undefined,
-      matches: [],
-      activeIndex: 0,
-    };
-  }
-  if (entry.list._tag === "Unavailable") {
-    return {
-      open: true,
-      query: queryOpt.value,
-      loading: false,
-      unavailableReason: entry.list.reason,
-      matches: [],
-      activeIndex: 0,
-    };
-  }
-  const matches = filterSlashCommands(entry.list.commands, queryOpt.value);
-  const activeIndex =
-    matches.length === 0
-      ? 0
-      : ((model.slashMenuIndex % matches.length) + matches.length) % matches.length;
-  return {
-    open: true,
-    query: queryOpt.value,
-    loading: false,
-    unavailableReason: undefined,
-    matches,
-    activeIndex,
-  };
-};
-
 const decodePermissionMode = Schema.decodeUnknownOption(PermissionMode);
 const decodeSessionChoice = Schema.decodeUnknownOption(SessionChoice);
 const decodeSessionSetup = Schema.decodeUnknownOption(SessionSetup);
-const decodeProjectConfig = Schema.decodeUnknownOption(ProjectConfig);
 const decodeBotConfig = Schema.decodeUnknownOption(BotConfig);
 const decodeRoleGear = Schema.decodeUnknownOption(RoleGear);
 const decodeCreateChatSessionInput = Schema.decodeUnknownOption(CreateChatSessionInput);
@@ -2389,33 +1638,20 @@ export const ControlPlaneLogic = Component.define({
       requestDrafts: {},
       prompt: "",
       harnessCatalog: fallbackCatalog(),
-      slashCommandsByKey: {},
-      slashMenuIndex: 0,
-      slashMenuDismissed: false,
       harnessUsage: null,
-      newProjectForm: closedNewProjectForm(),
+      addingProject: false,
       createDialog: closedCreateDialog(),
       rolesDialog: RolesDialogClosed.make({}),
       newWorkTaskForm: closedNewWorkTaskForm(),
       jiraImport: closedJiraImport(),
       jiraFilter: null,
-      jiraProjects: JiraProjectsNotLoaded.make({}),
       delegateDraft: emptyDelegateDraft(),
       sendBackComment: "",
-      routinesDir: "",
-      routines: [],
-      routineLoadErrors: [],
       selectedRoutineId: null,
-      routineRuns: [],
-      selectedRoutineRunId: null,
-      routineOutputTab: "output",
-      copiedRoutineRunId: null,
       error: null,
     }).run(LoadSnapshot.make({})),
   subscriptions: ({ model }) => [
     eventSub,
-    jiraCopiesSub,
-    routinesSub,
     harnessModelsSub,
     ...(model.workspaceArea === "usage" ? [usageRefreshSub] : []),
   ],
@@ -2433,9 +1669,7 @@ export const ControlPlaneLogic = Component.define({
       $.evolve({
         ...switchProject($.model, projectId),
         workspaceArea: "projects",
-        newProjectForm: closedNewProjectForm(),
-        slashMenuIndex: 0,
-        slashMenuDismissed: $.model.prompt.startsWith("/"),
+        addingProject: false,
       }),
     SelectedBot: ($, { botId }) => {
       const bot = $.model.bots.find((b) => b.id === botId);
@@ -2444,8 +1678,6 @@ export const ControlPlaneLogic = Component.define({
         ...switchProject($.model, bot.projectId),
         selection: SelectionBot.make({ botId }),
         itemEdit: itemEditFor($.model.itemEdit, EditedBot.make({ botId })),
-        slashMenuIndex: 0,
-        slashMenuDismissed: $.model.prompt.startsWith("/"),
         error: null,
       });
     },
@@ -2459,8 +1691,6 @@ export const ControlPlaneLogic = Component.define({
         selection: SelectionChatSession.make({ chatSessionId }),
         sidebarTab: "sessions",
         itemEdit: itemEditFor($.model.itemEdit, EditedChatSession.make({ chatSessionId })),
-        slashMenuIndex: 0,
-        slashMenuDismissed: $.model.prompt.startsWith("/"),
         error: null,
       });
     },
@@ -2523,96 +1753,11 @@ export const ControlPlaneLogic = Component.define({
     ToggledNewProjectForm: ($) =>
       $.evolve({
         workspaceArea: "projects",
-        newProjectForm:
-          $.model.newProjectForm._tag === "Open" ? closedNewProjectForm() : openNewProjectForm(),
+        addingProject: !$.model.addingProject,
         error: null,
       }),
-    OpenedFolderBrowser: ($) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      const path = form.cwd.trim().length > 0 ? form.cwd.trim() : null;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({
-          ...form,
-          browser: FolderBrowserLoading.make({ path }),
-        }),
-      }).run(BrowseDirectory.make({ path }));
-    },
-    BrowsedFolder: ($, { path }) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({
-          ...form,
-          browser: FolderBrowserLoading.make({ path }),
-        }),
-      }).run(BrowseDirectory.make({ path }));
-    },
-    LoadedFolder: ($, { listing }) => {
-      const form = $.model.newProjectForm;
-      // Only the request the browser is waiting on may land; it may have closed meanwhile.
-      if (form._tag !== "Open" || form.browser._tag !== "Loading") return $.model;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({
-          ...form,
-          browser: FolderBrowserShowing.make({ listing }),
-        }),
-      });
-    },
-    FolderBrowseFailed: ($, { path, message }) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open" || form.browser._tag !== "Loading") return $.model;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({
-          ...form,
-          browser: FolderBrowserFailed.make({ path, message }),
-        }),
-      });
-    },
-    ChoseFolder: ($, { path }) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({
-          name: form.name.trim().length > 0 ? form.name : folderName(path),
-          cwd: path,
-          browser: FolderBrowserHidden.make({}),
-        }),
-        error: null,
-      });
-    },
-    ClosedFolderBrowser: ($) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      return $.evolve({
-        newProjectForm: NewProjectFormOpen.make({ ...form, browser: FolderBrowserHidden.make({}) }),
-      });
-    },
-    ChangedNewProjectField: ($, { field, value }) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      const nextForm: NewProjectFormState = Match.value(field).pipe(
-        Match.when("name", () => NewProjectFormOpen.make({ ...form, name: value })),
-        Match.when("cwd", () => NewProjectFormOpen.make({ ...form, cwd: value })),
-        Match.exhaustive,
-      );
-      return $.evolve({ newProjectForm: nextForm, error: null });
-    },
-    SubmittedNewProject: ($) => {
-      const form = $.model.newProjectForm;
-      if (form._tag !== "Open") return $.model;
-      const projectOpt = decodeProjectConfig({
-        id: slugifyId(form.name),
-        name: form.name.trim(),
-        cwd: form.cwd.trim(),
-      });
-      if (Option.isNone(projectOpt)) {
-        return $.evolve({
-          error: "Invalid project configuration. Provide a name and working directory.",
-        });
-      }
-      return $.evolve({ error: null }).run(RegisterProject.make({ project: projectOpt.value }));
-    },
+    SubmittedNewProject: ($, { project }) =>
+      $.evolve({ error: null }).run(RegisterProject.make({ project })),
     ProjectRegistered: ($, { project }) =>
       $.evolve({
         projects: upsertById($.model.projects, project),
@@ -2620,7 +1765,7 @@ export const ControlPlaneLogic = Component.define({
         selectedProjectId: project.id,
         selection: SelectionNone.make({}),
         drawer: closedDrawer(),
-        newProjectForm: closedNewProjectForm(),
+        addingProject: false,
         createDialog: CreateDialogChooseType.make({ projectId: project.id }),
         error: null,
       }),
@@ -3242,333 +2387,38 @@ export const ControlPlaneLogic = Component.define({
     OpenedJiraImport: ($, { projectId }) => {
       const current = $.model.jiraImport;
       if (current._tag === "Open" && current.projectId === projectId) return $.model;
-      const projects = $.model.jiraProjects;
-      const needsProjects = projects._tag === "NotLoaded" || projects._tag === "Failed";
-      // The search waits until the links say which Jira project to start in.
-      const panel = JiraImportOpen.make({
-        projectId,
-        filter: $.model.jiraFilter ?? blankJiraFilter,
-        results: JiraResultsIdle.make({}),
-        preview: JiraPreviewNone.make({}),
-        selected: [],
-        note: null,
-        links: JiraLinksLoading.make({}),
-        statuses: JiraStatusesNone.make({}),
-      });
-      const opened = $.evolve({
-        jiraImport: panel,
-        jiraProjects: needsProjects ? JiraProjectsLoading.make({}) : projects,
+      return $.evolve({
+        jiraImport: JiraImportOpen.make({ projectId, picked: [], note: null }),
         newWorkTaskForm: closedNewWorkTaskForm(),
         sidebarTab: "tasks",
         error: null,
-      }).run(LoadJiraLinks.make({ projectId }));
-      return needsProjects ? opened.run(LoadJiraProjects.make({})) : opened;
+      });
     },
     ClosedJiraImport: ($, { outsidePress }) => {
       const panel = $.model.jiraImport;
-      if (panel._tag === "Open" && outsidePress && panel.selected.length > 0) return $.model;
+      if (panel._tag === "Open" && outsidePress && panel.picked.length > 0) return $.model;
       return $.evolve({ jiraImport: closedJiraImport() });
     },
-    // The project list names projects and offers more to sync; searches don't wait for it.
-    LoadedJiraProjects: ($, { list }) =>
-      $.evolve({ jiraProjects: JiraProjectsLoaded.make({ list }) }),
-    JiraProjectsLoadFailed: ($, { message }) =>
-      $.evolve({ jiraProjects: JiraProjectsFailed.make({ message }) }),
-    LoadedJiraLinks: ($, { overview }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.projectId !== overview.projectId) return $.model;
-      const withLinks = JiraImportOpen.make({
-        ...panel,
-        links: JiraLinksLoaded.make({ overview }),
-      });
-      const { next, search } = settleJiraProject(withLinks, $.model.jiraFilter);
-      const step = jiraFollowUps(next, search);
-      return $.evolve({ jiraImport: step.panel }).run(...step.commands);
-    },
-    JiraLinksLoadFailed: ($, { projectId, message }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.projectId !== projectId) return $.model;
-      // A refresh that failed keeps the links already shown.
-      if (panel.links._tag === "Loaded") {
-        return $.evolve({ error: `Couldn't refresh Jira links: ${message}` });
-      }
-      const withFailure = JiraImportOpen.make({
-        ...panel,
-        links: JiraLinksFailed.make({ message }),
-      });
-      // Without links nothing is known to be synced: say so rather than search.
-      const { next, search } = settleJiraProject(withFailure, $.model.jiraFilter);
-      const step = jiraFollowUps(next, search);
-      return $.evolve({ jiraImport: step.panel }).run(...step.commands);
-    },
-    JiraProjectLinked: ($, { overview, jiraProject }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.projectId !== overview.projectId) return $.model;
-      // You just chose to sync it: show it.
-      const next = showJiraProject(
-        JiraImportOpen.make({ ...panel, links: JiraLinksLoaded.make({ overview }) }),
-        jiraProject,
-      );
-      const step = jiraFollowUps(next, true);
-      // Asking again replaces any links request still out, whose older answer would
-      // otherwise land after this one and move the dialog off the new project.
-      return $.evolve({
-        jiraImport: step.panel,
-        jiraFilter: rememberJiraFilter(next.filter, $.model.jiraFilter),
-      }).run(...step.commands, LoadJiraLinks.make({ projectId: panel.projectId }));
-    },
-    JiraLinkChangeFailed: ($, { message }) =>
-      $.evolve({ error: `Couldn't change Jira links: ${message}` }),
-    JiraProjectUnlinked: ($, { overview }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.projectId !== overview.projectId) return $.model;
-      const { next, search } = settleJiraProject(
-        JiraImportOpen.make({ ...panel, links: JiraLinksLoaded.make({ overview }) }),
-        $.model.jiraFilter,
-      );
-      const step = jiraFollowUps(next, search);
-      // As after linking: an older links answer must not bring the project back.
-      return $.evolve({ jiraImport: step.panel }).run(
-        ...step.commands,
-        LoadJiraLinks.make({ projectId: panel.projectId }),
-      );
-    },
-    RetriedJiraLinks: ($) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.links._tag !== "Failed") return $.model;
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, links: JiraLinksLoading.make({}) }),
-      }).run(LoadJiraLinks.make({ projectId: panel.projectId }));
-    },
-    LinkedJiraProject: ($, { jiraProject }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open") return $.model;
-      return $.run(LinkJiraProject.make({ input: { projectId: panel.projectId, jiraProject } }));
-    },
-    UnlinkedJiraProject: ($, { jiraProject }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open") return $.model;
-      return $.run(UnlinkJiraProject.make({ input: { projectId: panel.projectId, jiraProject } }));
-    },
-    RefreshedJiraCopies: ($) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open") return $.model;
-      return $.run(SyncJiraCopies.make({ projectId: panel.projectId }));
-    },
-    ChangedJiraCopy: ($, { jiraProject }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || !linkedJiraProjects(panel).includes(jiraProject)) {
-        return $.model;
-      }
-      // Showing that project: refresh its statuses, and quietly repeat the search
-      // that's listed, keeping picks and preview.
-      const shown = panel.filter.project === jiraProject;
-      const listed = panel.results;
-      const searchAgain =
-        listed._tag === "Listed" && listed.filter.project === jiraProject
-          ? [SearchJira.make({ filter: listed.filter })]
-          : [];
-      return $.run(
-        LoadJiraLinks.make({ projectId: panel.projectId }),
-        ...(shown ? [LoadJiraStatuses.make({ jiraProject })] : []),
-        ...searchAgain,
-      );
-    },
-    PickedJiraProject: ($, { project }) => {
-      const panel = $.model.jiraImport;
-      // Only synced projects are offered, and searched.
-      if (panel._tag !== "Open" || !linkedJiraProjects(panel).includes(project)) return $.model;
-      const next = showJiraProject(panel, project);
-      const step = jiraFollowUps(next, true);
-      return $.evolve({
-        jiraImport: step.panel,
-        jiraFilter: rememberJiraFilter(next.filter, $.model.jiraFilter),
-      }).run(...step.commands);
-    },
-    PickedJiraAssignee: ($, { assignee }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open") return $.model;
-      const { next, search } = refilter(panel, { ...panel.filter, assignee });
-      const step = jiraFollowUps(next, search);
-      return $.evolve({
-        jiraImport: step.panel,
-        jiraFilter: search
-          ? rememberJiraFilter(next.filter, $.model.jiraFilter)
-          : $.model.jiraFilter,
-      }).run(...step.commands);
-    },
-    PickedJiraStatus: ($, { status }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open") return $.model;
-      const { next, search } = refilter(panel, { ...panel.filter, status });
-      const step = jiraFollowUps(next, search);
-      return $.evolve({
-        jiraImport: step.panel,
-        jiraFilter: search
-          ? rememberJiraFilter(next.filter, $.model.jiraFilter)
-          : $.model.jiraFilter,
-      }).run(...step.commands);
-    },
-    ToggledJiraStatus: ($, { name }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.statuses._tag !== "Loaded") return $.model;
-      const status = toggleStatus(panel.filter.status, panel.statuses.statuses, name);
-      const { next, search } = refilter(panel, { ...panel.filter, status });
-      const step = jiraFollowUps(next, search);
-      return $.evolve({
-        jiraImport: step.panel,
-        jiraFilter: search
-          ? rememberJiraFilter(next.filter, $.model.jiraFilter)
-          : $.model.jiraFilter,
-      }).run(...step.commands);
-    },
-    LoadedJiraStatuses: ($, { jiraProject, statuses }) => {
-      const panel = $.model.jiraImport;
-      if (
-        panel._tag !== "Open" ||
-        panel.statuses._tag === "None" ||
-        panel.statuses.jiraProject !== jiraProject
-      ) {
-        return $.model;
-      }
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({
-          ...panel,
-          statuses: JiraStatusesLoaded.make({ jiraProject, statuses }),
-        }),
-      });
-    },
-    JiraStatusesLoadFailed: ($, { jiraProject, message }) => {
-      const panel = $.model.jiraImport;
-      if (
-        panel._tag !== "Open" ||
-        panel.statuses._tag === "None" ||
-        panel.statuses.jiraProject !== jiraProject
-      ) {
-        return $.model;
-      }
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({
-          ...panel,
-          statuses: JiraStatusesFailed.make({ jiraProject, message }),
-        }),
-      });
-    },
-    ChangedJiraText: ($, { text }) => {
+    SearchedJira: ($, { filter }) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
       return $.evolve({
-        jiraImport: JiraImportOpen.make({
-          ...panel,
-          filter: { ...panel.filter, text },
-        }),
+        jiraFilter: filter,
+        jiraImport: JiraImportOpen.make({ ...panel, note: null }),
       });
     },
-    SearchedJira: ($) => {
-      const panel = $.model.jiraImport;
-      // Nothing synced (or not known yet): nothing to search.
-      if (panel._tag !== "Open" || panel.results._tag === "Idle") return $.model;
-      return Option.match(jiraSearchFilter(panel.filter), {
-        onNone: () => $.model,
-        onSome: (filter) =>
-          $.evolve({
-            jiraImport: JiraImportOpen.make({
-              ...panel,
-              results: JiraResultsSearching.make({}),
-              note: null,
-            }),
-            jiraFilter: filter,
-          }).run(SearchJira.make({ filter })),
-      });
-    },
-    LoadedJiraIssues: ($, { result, filter }) => {
-      const panel = $.model.jiraImport;
-      // The dialog may have closed meanwhile. A listing may be refreshed quietly after a
-      // sync; searches replace each other, so whatever lands is the latest.
-      if (panel._tag !== "Open" || panel.results._tag === "Idle") return $.model;
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({
-          ...panel,
-          results: JiraResultsListed.make({ result, filter }),
-        }),
-      });
-    },
-    JiraSearchFailed: ($, { message }) => {
-      const panel = $.model.jiraImport;
-      // A quiet refresh that failed keeps what's listed.
-      if (panel._tag !== "Open" || panel.results._tag !== "Searching") return $.model;
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, results: JiraResultsFailed.make({ message }) }),
-      });
-    },
-    PreviewedJiraIssue: ($, { key }) => {
+    PickedJiraIssues: ($, { keys }) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
-      const shown = panel.preview;
-      if (shown._tag === "Showing" && shown.issue.key === key) return $.model;
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, preview: JiraPreviewLoading.make({ key }) }),
-      }).run(PreviewJiraIssue.make({ key }));
-    },
-    LoadedJiraPreview: ($, { issue }) => {
-      const panel = $.model.jiraImport;
-      if (
-        panel._tag !== "Open" ||
-        panel.preview._tag !== "Loading" ||
-        panel.preview.key !== issue.key
-      ) {
-        return $.model;
-      }
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, preview: JiraPreviewShowing.make({ issue }) }),
-      });
-    },
-    JiraPreviewLoadFailed: ($, { key, message }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.preview._tag !== "Loading" || panel.preview.key !== key) {
-        return $.model;
-      }
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({
-          ...panel,
-          preview: JiraPreviewFailed.make({ key, message }),
-        }),
-      });
-    },
-    ToggledJiraIssue: ($, { key }) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || importedJiraKeys($.model.workTasks, panel.projectId).has(key)) {
-        return $.model;
-      }
-      const selected = panel.selected.includes(key)
-        ? panel.selected.filter((k) => k !== key)
-        : [...panel.selected, key];
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, selected, note: null }),
-      });
-    },
-    ToggledAllJiraIssues: ($) => {
-      const panel = $.model.jiraImport;
-      if (panel._tag !== "Open" || panel.results._tag !== "Listed") return $.model;
-      const fresh = freshJiraKeys(panel, $.model.workTasks);
-      const allPicked = fresh.length > 0 && fresh.every((key) => panel.selected.includes(key));
-      // Picks from earlier searches stay; this only adds or removes the ones listed now.
-      const selected = allPicked
-        ? panel.selected.filter((key) => !fresh.includes(key))
-        : [...panel.selected, ...fresh.filter((key) => !panel.selected.includes(key))];
-      return $.evolve({ jiraImport: JiraImportOpen.make({ ...panel, selected, note: null }) });
+      return $.evolve({ jiraImport: JiraImportOpen.make({ ...panel, picked: keys, note: null }) });
     },
     SubmittedJiraImport: ($) => {
       const panel = $.model.jiraImport;
       if (panel._tag !== "Open") return $.model;
-      const [first, ...rest] = panel.selected;
+      const [first, ...rest] = panel.picked;
       if (Predicate.isUndefined(first)) return $.model;
-      return $.evolve({
-        jiraImport: JiraImportOpen.make({ ...panel, note: null }),
-      }).run(
-        ImportJiraIssues.make({
-          input: { projectId: panel.projectId, keys: [first, ...rest] },
-        }),
+      return $.evolve({ jiraImport: JiraImportOpen.make({ ...panel, note: null }) }).run(
+        ImportJiraIssues.make({ input: { projectId: panel.projectId, keys: [first, ...rest] } }),
       );
     },
     JiraIssuesImported: ($, { projectId, result }) => {
@@ -3583,7 +2433,7 @@ export const ControlPlaneLogic = Component.define({
           workTasks,
           jiraImport: JiraImportOpen.make({
             ...panel,
-            selected: [],
+            picked: [],
             note: JiraImportSkippedNote.make({ keys: result.alreadyImported }),
           }),
         });
@@ -3740,90 +2590,13 @@ export const ControlPlaneLogic = Component.define({
           : [...expanded, key],
       });
     },
-    ChangedPrompt: ($, { prompt }) => {
-      const base = $.evolve({ prompt, slashMenuIndex: 0, slashMenuDismissed: false });
-      const queryOpt = slashQueryOf(prompt);
-      if (Option.isNone(queryOpt)) return base;
-      const ctxOpt = activeComposerContext($.model);
-      if (Option.isNone(ctxOpt)) return base;
-      const key = slashCommandsKey(ctxOpt.value.harness, ctxOpt.value.cwd);
-      const existing = $.model.slashCommandsByKey[key];
-      const shouldRetryUnavailable =
-        Predicate.isNotUndefined(existing) &&
-        existing._tag === "Loaded" &&
-        existing.list._tag === "Unavailable" &&
-        prompt === "/";
-      if (Predicate.isNotUndefined(existing) && !shouldRetryUnavailable) return base;
-      return $.evolve({
-        prompt,
-        slashMenuIndex: 0,
-        slashMenuDismissed: false,
-        slashCommandsByKey: {
-          ...$.model.slashCommandsByKey,
-          [key]: SlashCommandsLoading.make({}),
-        },
-      }).run(
-        LoadSlashCommands.make({
-          harness: ctxOpt.value.harness,
-          cwd: ctxOpt.value.cwd,
-          refresh: shouldRetryUnavailable,
-        }),
-      );
-    },
-    MovedSlashSelection: ($, { delta }) => {
-      const menu = activeSlashMenu($.model);
-      if (!menu.open || menu.matches.length === 0) return $.model;
-      const next =
-        (((menu.activeIndex + delta) % menu.matches.length) + menu.matches.length) %
-        menu.matches.length;
-      return $.evolve({ slashMenuIndex: next });
-    },
-    AcceptedSlashCommand: ($) => {
-      const menu = activeSlashMenu($.model);
-      const chosen = menu.matches[menu.activeIndex];
-      if (!menu.open || Predicate.isUndefined(chosen)) return $.model;
-      return $.evolve({
-        prompt: `/${chosen.name} `,
-        slashMenuIndex: 0,
-        slashMenuDismissed: false,
-      });
-    },
-    PickedSlashCommand: ($, { name }) =>
-      $.evolve({
-        prompt: `/${name} `,
-        slashMenuIndex: 0,
-        slashMenuDismissed: false,
-      }),
-    DismissedSlashMenu: ($) => $.evolve({ slashMenuDismissed: true }),
+    ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
     RequestedRefreshModels: ($) => $.run(LoadHarnessModels.make({ refresh: true })),
     LoadedHarnessModels: ($, { catalog }) => $.evolve({ harnessCatalog: catalog }),
-    LoadedSlashCommands: ($, { harness, cwd, list }) => {
-      const key = slashCommandsKey(harness, cwd);
-      return $.evolve({
-        slashCommandsByKey: {
-          ...$.model.slashCommandsByKey,
-          [key]: SlashCommandsLoaded.make({ list }),
-        },
-      });
-    },
-    SlashCommandsLoadFailed: ($, { harness, cwd, message }) => {
-      const key = slashCommandsKey(harness, cwd);
-      const reason = Option.getOrElse(trimmedText(message), () =>
-        NonBlankString.make("Failed to load slash commands."),
-      );
-      return $.evolve({
-        slashCommandsByKey: {
-          ...$.model.slashCommandsByKey,
-          [key]: SlashCommandsLoaded.make({
-            list: HarnessCommandsUnavailable.make({ reason, fetchedAt: 0 }),
-          }),
-        },
-      });
-    },
     SelectedUsageView: ($) =>
       $.evolve({
         workspaceArea: "usage",
-        newProjectForm: closedNewProjectForm(),
+        addingProject: false,
         error: null,
       }).run(LoadHarnessUsage.make({ refresh: true })),
     RequestedRefreshUsage: ($) => $.run(LoadHarnessUsage.make({ refresh: true })),
@@ -3852,15 +2625,11 @@ export const ControlPlaneLogic = Component.define({
           Bot: ({ botId }) =>
             $.evolve({
               prompt: "",
-              slashMenuIndex: 0,
-              slashMenuDismissed: false,
               error: null,
             }).run(DelegateTask.make({ botId, prompt: promptOpt.value })),
           ChatSession: ({ chatSessionId }) =>
             $.evolve({
               prompt: "",
-              slashMenuIndex: 0,
-              slashMenuDismissed: false,
               error: null,
             }).run(SendToChatSession.make({ chatSessionId, prompt: promptOpt.value })),
         }),
@@ -4123,88 +2892,11 @@ export const ControlPlaneLogic = Component.define({
     SelectedRoutinesView: ($) =>
       $.evolve({
         workspaceArea: "routines",
-        newProjectForm: closedNewProjectForm(),
+        addingProject: false,
         error: null,
-      }).run(
-        LoadRoutines.make({}),
-        ...(Predicate.isNotNull($.model.selectedRoutineId)
-          ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
-          : []),
-      ),
-    SelectedRoutine: ($, { routineId }) =>
-      $.evolve({
-        selectedRoutineId: routineId,
-        selectedRoutineRunId: null,
-        routineOutputTab: "output",
-        copiedRoutineRunId: null,
-        error: null,
-      }).run(LoadRoutineRuns.make({ routineId })),
-    SelectedRoutineRun: ($, { runId }) =>
-      $.evolve({
-        selectedRoutineRunId: runId,
-        routineOutputTab: "output",
-        copiedRoutineRunId: null,
       }),
-    SelectedRoutineOutputTab: ($, { tab }) =>
-      $.evolve({ routineOutputTab: tab, copiedRoutineRunId: null }),
-    RequestedRefreshRoutines: ($) =>
-      $.evolve({ error: null }).run(
-        LoadRoutines.make({}),
-        ...(Predicate.isNotNull($.model.selectedRoutineId)
-          ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
-          : []),
-      ),
-    RequestedRunRoutine: ($, { routineId }) =>
-      $.evolve({ error: null, copiedRoutineRunId: null }).run(RunRoutine.make({ routineId })),
-    RequestedToggleRoutinePaused: ($, { routineId, paused }) =>
-      $.evolve({ error: null }).run(SetRoutinePaused.make({ routineId, paused })),
-    RequestedCopyRoutineOutput: ($, { runId, text }) =>
-      $.evolve({ error: null }).run(CopyRoutineOutput.make({ runId, text })),
-    RoutineOutputCopied: ($, { runId }) => $.evolve({ copiedRoutineRunId: runId, error: null }),
-    LoadedRoutines: ($, { result }) => {
-      const stillExists =
-        Predicate.isNotNull($.model.selectedRoutineId) &&
-        result.routines.some((r) => r.id === $.model.selectedRoutineId);
-      const nextSelectedId = stillExists
-        ? $.model.selectedRoutineId
-        : (result.routines[0]?.id ?? null);
-      const changedSelection = nextSelectedId !== $.model.selectedRoutineId;
-      const next = $.evolve({
-        routinesDir: result.routinesDir,
-        routines: [...result.routines],
-        routineLoadErrors: [...result.loadErrors],
-        selectedRoutineId: nextSelectedId,
-        routineRuns: changedSelection ? [] : $.model.routineRuns,
-        selectedRoutineRunId: changedSelection ? null : $.model.selectedRoutineRunId,
-      });
-      return Predicate.isNotNull(nextSelectedId) && changedSelection
-        ? next.run(LoadRoutineRuns.make({ routineId: nextSelectedId }))
-        : next;
-    },
-    LoadedRoutineRuns: ($, { routineId, runs }) => {
-      if ($.model.selectedRoutineId !== routineId) return $.model;
-      const stillExists =
-        Predicate.isNotNull($.model.selectedRoutineRunId) &&
-        runs.some((r) => r.id === $.model.selectedRoutineRunId);
-      return $.evolve({
-        routineRuns: [...runs],
-        selectedRoutineRunId: stillExists ? $.model.selectedRoutineRunId : (runs[0]?.id ?? null),
-      });
-    },
-    RoutineRan: ($, { run }) =>
-      $.evolve({
-        selectedRoutineRunId: run.id,
-        error: null,
-      }).run(LoadRoutines.make({}), LoadRoutineRuns.make({ routineId: run.routineId })),
-    RoutinesChanged: ($) =>
-      $.model.workspaceArea === "routines"
-        ? $.run(
-            LoadRoutines.make({}),
-            ...(Predicate.isNotNull($.model.selectedRoutineId)
-              ? [LoadRoutineRuns.make({ routineId: $.model.selectedRoutineId })]
-              : []),
-          )
-        : $.model,
+    SelectedRoutine: ($, { routineId }) => $.evolve({ selectedRoutineId: routineId, error: null }),
+
     CommandSucceeded: ($) => $.evolve({ error: null }),
     CommandFailed: ($, { message }) => $.evolve({ error: message }),
   },

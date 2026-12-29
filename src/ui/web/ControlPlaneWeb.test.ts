@@ -4,14 +4,12 @@ import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import { Locator } from "effect/ui/testing";
 import {
   HarnessCatalog,
-  HarnessCommandsReady,
   HarnessModelsFallback,
   HarnessModelsReady,
   HarnessUsageAvailable,
   HarnessUsageSnapshot,
   HarnessUsageUnavailable,
   ModelOption,
-  SlashCommandOption,
 } from "../../harness/controlsSchema.ts";
 import {
   ClaudeModel,
@@ -35,22 +33,13 @@ import {
   QuestionItem,
   QuestionOption,
 } from "../../harness/userRequests.ts";
-import {
-  RoutineId,
-  RoutineListResult,
-  RoutineRun,
-  RoutineRunDone,
-  RoutineRunId,
-  RoutineSummary,
-} from "../../routines/schema.ts";
-import { JiraKey, JiraProjectKey } from "../../rpc/jira.ts";
+import { JiraKey } from "../../rpc/jira.ts";
 import { STARTER_ROLES } from "../../orchestrator/roles.ts";
 import {
   ApprovalId,
   BotConfig,
   ChatSession,
   ChatSessionId,
-  ExternalTaskSource,
   LocalTaskSource,
   PendingApprovalRequest,
   PendingPlanRequest,
@@ -70,7 +59,6 @@ import {
 import {
   ArchiveChatSession,
   ControlPlaneMessage,
-  CopyRoutineOutput,
   CreateChatSession,
   DelegateTask,
   DeleteChatSession,
@@ -80,29 +68,21 @@ import {
   UpdateChatSession,
   UpdateWorkTask,
   ImportJiraIssues,
-  LinkJiraProject,
   LoadHarnessModels,
   LoadHarnessUsage,
-  LoadJiraLinks,
-  LoadJiraProjects,
-  LoadJiraStatuses,
-  LoadRoutineRuns,
-  LoadRoutines,
-  LoadSlashCommands,
   LoadSnapshot,
   LoadTaskTrace,
-  PreviewJiraIssue,
   RegisterBot,
   ResetBotSession,
   ResolveApproval,
-  RunRoutine,
-  SearchJira,
   SendToChatSession,
-  SetRoutinePaused,
-  UnlinkJiraProject,
   UpdateRole,
 } from "../ControlPlaneLogic.ts";
+import { Tabs, TabsEvents } from "effect/ui/kit";
+import { Composer, ComposerEvents } from "./Composer.ts";
 import { ControlPlaneWeb } from "./ControlPlaneWeb.ts";
+import { JiraPanel, JiraPanelEvents } from "./JiraPanel.ts";
+import { RoutinesPage, RoutinesPageEvents } from "./RoutinesPage.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
 const decodeBot = Schema.decodeUnknownSync(BotConfig);
@@ -142,6 +122,8 @@ const classesWithin = (node: Locator.Node): ReadonlyArray<string> => [
   ...(node.children ?? []).flatMap(classesWithin),
 ];
 
+const pickTab = (value: string) => TabsEvents.Selected({ value, activationDirection: "none" });
+
 /** All text under a rendered node. */
 const textWithin = (node: Locator.Node): string =>
   (node.text ?? "") + (node.children ?? []).map(textWithin).join("");
@@ -164,13 +146,11 @@ describe("ControlPlaneWeb", () => {
           }),
         );
 
-        const promptInput = HtmlLocator.role("textbox", { name: "Prompt" });
-        const sendButton = HtmlLocator.role("button", { name: "Send" });
         const geminiBtn = HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" });
 
         s.click(geminiBtn)
-          .type(promptInput, "Audit module")
-          .click(sendButton)
+          .childEmit(Composer, geminiBot.id, ComposerEvents.Changed({ prompt: "Audit module" }))
+          .childEmit(Composer, geminiBot.id, ComposerEvents.Submitted())
           .expectExact(DelegateTask);
 
         expect(s.pending[0]?.command.args).toEqual({
@@ -286,10 +266,10 @@ describe("ControlPlaneWeb", () => {
         s.expect(HtmlLocator.role("button", { name: "View details →" })).toBeAbsent();
         s.expect(HtmlLocator.role("complementary", { name: "Task Details" })).toBeAbsent();
 
-        s.click(HtmlLocator.role("button", { name: "Tasks (0)" }));
+        s.childEmit(Tabs, "sidebar", pickTab("tasks"));
         s.expect(HtmlLocator.role("textbox", { name: "Prompt" })).toBeAbsent();
 
-        s.click(HtmlLocator.role("button", { name: "Bots (1)" }))
+        s.childEmit(Tabs, "sidebar", pickTab("sessions"))
           .click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
           .click(HtmlLocator.role("button", { name: /ongoing conversation/ }))
           .click(HtmlLocator.role("button", { name: "← Back" }))
@@ -346,24 +326,11 @@ describe("ControlPlaneWeb", () => {
     );
   });
 
-  it("finds Jira work in a dialog, previews it, and imports picks", async () => {
+  it("opens the Jira panel for a project, and keeps it open while there's more to say", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        const key = Schema.decodeUnknownSync(JiraKey);
-        const text = Schema.decodeUnknownSync(NonBlankString);
-        const projectKey = Schema.decodeUnknownSync(JiraProjectKey);
-        const imported = WorkTask.make({
-          id: decodeWorkTaskId("wt-1"),
-          projectId: mainProject.id,
-          title: "Already here",
-          description: "",
-          status: "todo",
-          source: ExternalTaskSource.make({ provider: "jira", externalKey: key("ABC-1") }),
-          details: "",
-          activity: [],
-          updatedAt: 1,
-        });
+        const picked = Schema.decodeUnknownSync(JiraKey)("ABC-2");
         s.resolve(
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
@@ -371,207 +338,30 @@ describe("ControlPlaneWeb", () => {
             projects: [mainProject],
             bots: [],
             chatSessions: [],
-            workTasks: [imported],
+            workTasks: [],
             tasks: [],
           }),
         );
-        s.click(HtmlLocator.role("button", { name: "Tasks (1)" })).click(
-          HtmlLocator.role("button", { name: "Find Jira work for clankerscode" }),
-        );
-        s.expect(HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" })).toExist();
-        // Without the links nothing is known to be synced: no search, just a retry
-        s.resolve(
-          LoadJiraLinks,
-          ControlPlaneMessage.JiraLinksLoadFailed({ projectId: mainProject.id, message: "db" }),
-        ).keepPending(LoadJiraProjects);
-        expect(textWithin(s.get(HtmlLocator.role("alert")))).toContain("db");
-        s.click(HtmlLocator.role("button", { name: "Retry" })).expectExact(
-          LoadJiraProjects,
-          LoadJiraLinks,
-        );
-        s.resolve(
-          LoadJiraLinks,
-          ControlPlaneMessage.LoadedJiraLinks({
-            overview: {
+        const dialog = HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" });
+        const open = HtmlLocator.role("button", { name: "Find Jira work for clankerscode" });
+        s.childEmit(Tabs, "sidebar", pickTab("tasks")).click(open);
+        s.expect(dialog).toExist();
+        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Cancelled());
+        s.expect(dialog).toBeAbsent();
+
+        s.click(open)
+          .childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Picked({ keys: [picked] }))
+          .childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Submitted())
+          .resolve(
+            ImportJiraIssues,
+            ControlPlaneMessage.JiraIssuesImported({
               projectId: mainProject.id,
-              links: [
-                {
-                  jiraProject: projectKey("ABC"),
-                  copy: {
-                    _tag: "Ready",
-                    syncedAt: 0,
-                    issueCount: 12,
-                    refreshing: false,
-                    lastError: null,
-                  },
-                },
-              ],
-              suggestions: [{ jiraProject: projectKey("XYZ"), mentions: 4 }],
-            },
-          }),
-        );
-        s.resolve(
-          LoadJiraProjects,
-          ControlPlaneMessage.LoadedJiraProjects({
-            list: {
-              recent: [{ key: projectKey("ABC"), name: "Alphabet" }],
-              all: [
-                { key: projectKey("ABC"), name: "Alphabet" },
-                { key: projectKey("XYZ"), name: "Last letters" },
-              ],
-            },
-          }),
-        );
-        expect(
-          HtmlLocator.value(s.get(HtmlLocator.role("combobox", { name: "Jira project" }))),
-        ).toBe("ABC");
-        expect(HtmlLocator.checked(s.get(HtmlLocator.role("radio", { name: "Nobody" })))).toBe(
-          true,
-        );
-        // The synced copy and what else the repository mentions
-        const sync = textWithin(s.get(HtmlLocator.role("paragraph", { name: "Sync" })));
-        expect(sync).toMatch(/ABC synced .* · 12 items/);
-        s.expect(HtmlLocator.role("button", { name: "Refresh" })).toExist();
-        // Only synced projects are searched; the rest wait in "Sync another project",
-        // what the repository mentions first
-        const picker = HtmlLocator.role("combobox", { name: "Jira project" });
-        expect(textWithin(s.get(picker))).toBe("Alphabet (ABC)");
-        expect(
-          textWithin(s.get(HtmlLocator.role("combobox", { name: "Sync another project" }))),
-        ).toContain("Last letters (XYZ) · 4×");
-        // The project's own statuses, unfinished ones ticked
-        s.resolve(
-          LoadJiraStatuses,
-          ControlPlaneMessage.LoadedJiraStatuses({
-            jiraProject: projectKey("ABC"),
-            statuses: [
-              { name: "To Do", category: "new" },
-              { name: "In Review", category: "indeterminate" },
-              { name: "Done", category: "done" },
-            ],
-          }),
-        );
-        expect(HtmlLocator.checked(s.get(HtmlLocator.role("checkbox", { name: "To Do" })))).toBe(
-          true,
-        );
-        expect(HtmlLocator.checked(s.get(HtmlLocator.role("checkbox", { name: "Done" })))).toBe(
-          false,
-        );
-        s.resolve(
-          SearchJira,
-          ControlPlaneMessage.LoadedJiraIssues({
-            result: {
-              jql: "x",
-              issues: [
-                {
-                  key: key("ABC-1"),
-                  summary: "Already here",
-                  status: "To Do",
-                  statusCategory: "new",
-                  issueType: "Task",
-                  assignee: null,
-                  url: null,
-                },
-                {
-                  key: key("ABC-2"),
-                  summary: "Fresh work",
-                  status: "To Do",
-                  statusCategory: "new",
-                  issueType: "Bug",
-                  assignee: null,
-                  url: null,
-                },
-              ],
-              truncated: false,
-              source: { _tag: "Local", syncedAt: 0 },
-            },
-            filter: {
-              project: projectKey("ABC"),
-              assignee: "unassigned",
-              status: { _tag: "NotDone" },
-              text: "",
-            },
-          }),
-        );
-        expect(textWithin(s.get(HtmlLocator.role("region", { name: "Results" })))).toContain(
-          "From your copy, synced",
-        );
-        s.click(HtmlLocator.role("button", { name: "Unlink" })).expectExact(UnlinkJiraProject);
-        s.resolve(UnlinkJiraProject, ControlPlaneMessage.JiraLinkChangeFailed({ message: "x" }));
-        s.change(HtmlLocator.role("combobox", { name: "Sync another project" }), "XYZ").expectExact(
-          LinkJiraProject.make({
-            input: { projectId: mainProject.id, jiraProject: projectKey("XYZ") },
-          }),
-        );
-        s.resolve(LinkJiraProject, ControlPlaneMessage.JiraLinkChangeFailed({ message: "x" }));
-
-        // Already a task here: listed, but nothing to pick
-        s.expect(HtmlLocator.role("checkbox", { name: "Pick ABC-1" })).toBeAbsent();
-        s.expect(HtmlLocator.role("checkbox", { name: "Pick ABC-2" })).toExist();
-
-        // Read it in the preview pane, then pick it from there
-        s.click(HtmlLocator.role("button", { name: /Fresh work/ })).expectExact(PreviewJiraIssue);
-        s.resolve(
-          PreviewJiraIssue,
-          ControlPlaneMessage.LoadedJiraPreview({
-            issue: {
-              key: key("ABC-2"),
-              summary: "Fresh work",
-              status: "To Do",
-              statusCategory: "new",
-              issueType: "Bug",
-              assignee: null,
-              url: text("https://acme.atlassian.net/browse/ABC-2"),
-              description: "## Problem\n\nIt leaks.",
-            },
-          }),
-        );
-        const preview = textWithin(s.get(HtmlLocator.role("region", { name: "Preview" })));
-        expect(preview).toContain("It leaks.");
-        s.expect(HtmlLocator.role("link", { name: "Open in Jira ↗" })).toExist();
-        s.click(HtmlLocator.role("button", { name: "Pick this one" }));
-        expect(
-          HtmlLocator.checked(s.get(HtmlLocator.role("checkbox", { name: "Pick ABC-2" }))),
-        ).toBe(true);
-
-        // Picks show in the footer and can be dropped from there
-        s.click(HtmlLocator.role("button", { name: "Unpick ABC-2" }));
-        s.expect(HtmlLocator.role("button", { name: "Unpick ABC-2" })).toBeAbsent();
-        s.click(HtmlLocator.role("checkbox", { name: "Pick ABC-2" }));
-        s.expect(HtmlLocator.role("button", { name: "Unpick ABC-2" })).toExist();
-
-        // A filter click searches again, statuses too
-        s.click(HtmlLocator.role("checkbox", { name: "Done" })).expectExact(SearchJira);
-        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "offline" }));
-        s.click(HtmlLocator.role("radio", { name: "Me" })).expectExact(SearchJira);
-        s.resolve(SearchJira, ControlPlaneMessage.JiraSearchFailed({ message: "offline" }));
-
-        s.click(HtmlLocator.role("button", { name: "Import 1 as task" })).expectExact(
-          ImportJiraIssues,
-        );
-        expect(s.pending[0]?.command.args).toEqual({
-          input: { projectId: mainProject.id, keys: ["ABC-2"] },
-        });
-        s.resolve(
-          ImportJiraIssues,
-          ControlPlaneMessage.JiraIssuesImported({
-            projectId: mainProject.id,
-            result: {
-              imported: [
-                WorkTask.make({
-                  ...imported,
-                  id: decodeWorkTaskId("wt-2"),
-                  title: "Fresh work",
-                  source: ExternalTaskSource.make({ provider: "jira", externalKey: key("ABC-2") }),
-                }),
-              ],
-              alreadyImported: [],
-            },
-          }),
-        );
-        s.expect(
-          HtmlLocator.role("dialog", { name: "Find Jira work for clankerscode" }),
-        ).toBeAbsent();
+              result: { imported: [], alreadyImported: [picked] },
+            }),
+          );
+        s.expect(dialog).toExist();
+        s.childEmit(JiraPanel, mainProject.id, JiraPanelEvents.Failed({ message: "no links" }));
+        s.expect(Locator.text("no links")).toExist();
       }).pipe(Effect.scoped),
     );
   });
@@ -810,8 +600,12 @@ describe("ControlPlaneWeb", () => {
         s.expect(HtmlLocator.role("region", { name: "One-off" })).toExist();
 
         // Sending a prompt dispatches SendToChatSession instead of DelegateTask
-        s.type(HtmlLocator.role("textbox", { name: "Prompt" }), "Explain this stack trace")
-          .click(HtmlLocator.role("button", { name: "Send" }))
+        s.childEmit(
+          Composer,
+          created.id,
+          ComposerEvents.Changed({ prompt: "Explain this stack trace" }),
+        )
+          .childEmit(Composer, created.id, ComposerEvents.Submitted())
           .expectExact(SendToChatSession);
         expect(s.pending[0]?.command.args).toEqual({
           chatSessionId: created.id,
@@ -925,7 +719,7 @@ describe("ControlPlaneWeb", () => {
     );
   });
 
-  it("opens the Routines view from the rail, displays run output, and triggers Run now / Pause", async () => {
+  it("opens the Routines page from the rail, and shows its errors in the shared banner", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const s = yield* HtmlScene.make(ControlPlaneWeb, {});
@@ -933,96 +727,24 @@ describe("ControlPlaneWeb", () => {
           LoadSnapshot,
           ControlPlaneMessage.LoadedSnapshot({
             projects: [mainProject],
-            roles: STARTER_ROLES,
-            bots: [claudeBot],
+            roles: [],
+            bots: [],
             chatSessions: [],
             workTasks: [],
             tasks: [],
           }),
         );
-
-        const routineId = RoutineId.make("friday-recap");
-        const run = RoutineRun.make({
-          id: RoutineRunId.make("run-1"),
-          routineId,
-          trigger: "cron",
-          state: RoutineRunDone.make({
-            startedAt: 1_700_000_000_000,
-            finishedAt: 1_700_000_001_200,
-            output: "## Shipped\n- PROJ-1",
-            rawInput: "raw jira json",
-          }),
-        });
-        const summary = RoutineSummary.make({
-          id: routineId,
-          name: NonBlankString.make("Friday weekly recap"),
-          cron: NonBlankString.make("0 17 * * 5"),
-          filePath: "/tmp/local/routines/friday-recap.ts",
-          paused: false,
-          nextRunAt: 1_700_100_000_000,
-          latestRun: run,
-        });
-
-        s.click(HtmlLocator.role("button", { name: "Routines" }))
-          .expectExact(LoadRoutines)
-          .resolve(
-            LoadRoutines,
-            ControlPlaneMessage.LoadedRoutines({
-              result: RoutineListResult.make({
-                routinesDir: "/tmp/local/routines",
-                routines: [summary],
-                loadErrors: [],
-              }),
-            }),
-          )
-          .expectExact(LoadRoutineRuns)
-          .resolve(
-            LoadRoutineRuns,
-            ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs: [run] }),
-          );
-
-        const routinesRegion = HtmlLocator.role("region", { name: "Routines" });
-        expect(textWithin(s.get(routinesRegion))).toContain("Friday weekly recap");
-        expect(textWithin(s.get(routinesRegion))).toContain("Every Friday at 17:00");
-        expect(textWithin(s.get(routinesRegion))).toContain("Next: ");
-        expect(textWithin(s.get(routinesRegion))).toContain("## Shipped");
-
-        // Copy output to clipboard
-        s.click(HtmlLocator.role("button", { name: "Copy" })).expectExact(CopyRoutineOutput);
-        expect(s.pending[0]?.command.args).toEqual({
-          runId: run.id,
-          text: "## Shipped\n- PROJ-1",
-        });
-        s.resolve(CopyRoutineOutput, ControlPlaneMessage.RoutineOutputCopied({ runId: run.id }));
-        s.expect(HtmlLocator.role("button", { name: "Copied ✓" })).toExist();
-
-        // Switch to Raw input tab
-        s.click(HtmlLocator.role("button", { name: "Raw input" }));
-        expect(textWithin(s.get(routinesRegion))).toContain("raw jira json");
-
-        // Trigger Run now
-        s.click(HtmlLocator.role("button", { name: "Run now" })).expectExact(RunRoutine);
-        expect(s.pending[0]?.command.args).toEqual({ routineId });
-        s.resolve(RunRoutine, ControlPlaneMessage.RoutineRan({ run }))
-          .resolve(
-            LoadRoutines,
-            ControlPlaneMessage.LoadedRoutines({
-              result: RoutineListResult.make({
-                routinesDir: "/tmp/local/routines",
-                routines: [summary],
-                loadErrors: [],
-              }),
-            }),
-          )
-          .resolve(
-            LoadRoutineRuns,
-            ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs: [run] }),
-          );
-
-        // Toggle Pause
-        s.click(HtmlLocator.role("button", { name: "Pause" })).expectExact(SetRoutinePaused);
-        expect(s.pending[0]?.command.args).toEqual({ routineId, paused: true });
-        s.resolve(SetRoutinePaused, ControlPlaneMessage.CommandSucceeded());
+        const openRoutines = HtmlLocator.role("button", { name: "Routines" });
+        const alert = HtmlLocator.role("alert");
+        s.click(openRoutines).childEmit(
+          RoutinesPage,
+          RoutinesPageEvents.Reported({ error: "exit 1" }),
+        );
+        s.click(HtmlLocator.role("button", { name: /clankerscode/ }));
+        s.expect(alert).toHaveText("exit 1");
+        s.click(openRoutines).childEmit(RoutinesPage, RoutinesPageEvents.Reported({ error: null }));
+        s.click(HtmlLocator.role("button", { name: /clankerscode/ }));
+        s.expect(alert).toBeAbsent();
       }).pipe(Effect.scoped),
     );
   });
@@ -1103,7 +825,7 @@ describe("ControlPlaneWeb", () => {
         );
 
         // Open the in_review task
-        s.click(HtmlLocator.role("button", { name: "Tasks (2)" })).click(
+        s.childEmit(Tabs, "sidebar", pickTab("tasks")).click(
           HtmlLocator.role("button", { name: /Add trace drawer/ }),
         );
 
@@ -1389,91 +1111,6 @@ describe("ControlPlaneWeb", () => {
         const thinkingSelect = s.get(HtmlLocator.role("combobox", { name: "Thinking" }));
         const thinkingValues = (thinkingSelect.children ?? []).map((opt) => opt.attrs?.["value"]);
         expect(thinkingValues).toEqual(["low", "medium", "high", "max"]);
-      }).pipe(Effect.scoped),
-    );
-  });
-
-  it("opens filterable slash command menu with ARIA + keyboard/mouse and never steals Enter once complete", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
-        s.resolve(
-          LoadSnapshot,
-          ControlPlaneMessage.LoadedSnapshot({
-            roles: STARTER_ROLES,
-            projects: [mainProject],
-            bots: [claudeBot],
-            chatSessions: [],
-            workTasks: [],
-            tasks: [],
-          }),
-        );
-
-        // Ordinary text keeps native textbox role and Enter is ignored by the slash handler (submits normally).
-        const textbox = HtmlLocator.role("textbox", { name: "Prompt" });
-        s.type(textbox, "hello world").keydown(textbox, "Enter").expectIgnored();
-        expect(HtmlLocator.value(s.get(textbox))).toBe("hello world");
-
-        // Typing '/' opens combobox + listbox and triggers LoadSlashCommands.
-        s.type(textbox, "/").expectExact(LoadSlashCommands);
-        s.resolve(
-          LoadSlashCommands,
-          ControlPlaneMessage.LoadedSlashCommands({
-            harness: "claude",
-            cwd: mainProject.cwd,
-            list: HarnessCommandsReady.make({
-              commands: [
-                SlashCommandOption.make({
-                  name: NonBlankString.make("compact"),
-                  description: "Summarize context",
-                }),
-                SlashCommandOption.make({
-                  name: NonBlankString.make("code-review"),
-                  description: "Review current diff",
-                  argumentHint: "[target]",
-                }),
-              ],
-              fetchedAt: 100,
-            }),
-          }),
-        );
-
-        const combo = HtmlLocator.role("combobox", { name: "Prompt" });
-        s.expect(combo).toHaveAttribute("aria-expanded", "true");
-        s.expect(combo).toHaveAttribute("aria-activedescendant", "slash-command-opt-compact");
-        s.expect(HtmlLocator.role("listbox", { name: "Slash commands" })).toExist();
-        s.expect(HtmlLocator.role("option", { name: /\/compact/ })).toHaveAttribute(
-          "aria-selected",
-          "true",
-        );
-
-        // ArrowDown moves highlight; Enter inserts '/code-review ' without submitting.
-        s.keydown(combo, "ArrowDown").expectDefaultPrevented();
-        s.expect(combo).toHaveAttribute("aria-activedescendant", "slash-command-opt-code-review");
-        s.keydown(combo, "Enter").expectDefaultPrevented();
-        expect(s.pending).toHaveLength(0);
-        expect(HtmlLocator.value(s.get(textbox))).toBe("/code-review ");
-        s.expect(HtmlLocator.role("listbox", { name: "Slash commands" })).toBeAbsent();
-        // Once the command is complete ('/code-review '), Enter is NOT stolen.
-        s.keydown(textbox, "Enter").expectIgnored();
-
-        // Shift+Tab is not stolen (allows reverse focus navigation).
-        s.type(textbox, "/com").keydown(combo, "Tab", { shift: true }).expectIgnored();
-        // Tab inserts too; Escape closes the menu; clicking an option inserts it.
-        s.keydown(combo, "Tab").expectDefaultPrevented();
-        expect(HtmlLocator.value(s.get(textbox))).toBe("/compact ");
-        s.type(textbox, "/c").keydown(combo, "Escape").expectDefaultPrevented();
-        s.expect(HtmlLocator.role("listbox", { name: "Slash commands" })).toBeAbsent();
-        s.type(textbox, "/co").click(HtmlLocator.role("option", { name: /\/code-review/ }));
-        expect(HtmlLocator.value(s.get(textbox))).toBe("/code-review ");
-
-        // Submitting completed slash command dispatches DelegateTask cleanly.
-        s.click(HtmlLocator.role("button", { name: "Send" })).expectExact(DelegateTask);
-        expect(s.pending[0]?.command.args).toEqual({
-          botId: claudeBot.id,
-          prompt: "/code-review",
-        });
-        s.resolve(DelegateTask, ControlPlaneMessage.CommandSucceeded());
       }).pipe(Effect.scoped),
     );
   });
