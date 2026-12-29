@@ -1,5 +1,5 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
-import { Config, Console, Effect, Layer, Match, Path, Predicate, Schema } from "effect";
+import { Config, Console, Effect, Layer, Match, Path, Predicate, Runtime, Schema } from "effect";
 import { RoutingAdapterLayer } from "../harness/RoutingAdapter.ts";
 import { sqliteDatabase } from "../orchestrator/Store.ts";
 import { Routines } from "./Routines.ts";
@@ -7,7 +7,13 @@ import { RoutineId, type RoutineError, type RoutineRunState } from "./schema.ts"
 
 class RoutineCliError extends Schema.TaggedError<RoutineCliError>()("RoutineCliError", {
   message: Schema.String,
-}) {}
+}) {
+  // Already printed to stderr, so `runMain` only needs to set the exit code.
+  readonly [Runtime.errorReported] = false;
+}
+
+const failCli = (message: string) =>
+  Console.error(message).pipe(Effect.andThen(Effect.fail(new RoutineCliError({ message }))));
 
 const formatError = (err: RoutineError): string =>
   Match.type<RoutineError["reason"]>().pipe(
@@ -35,20 +41,17 @@ const AppLayer = Layer.unwrap(
 const program = Effect.gen(function* () {
   const rawId = process.argv[2];
   if (Predicate.isUndefined(rawId) || rawId.length === 0) {
-    yield* Console.error("Usage: node src/routines/run.ts <routine-id>");
-    return yield* new RoutineCliError({
-      message: "Usage: node src/routines/run.ts <routine-id>",
-    });
+    return yield* failCli("Usage: node src/routines/run.ts <routine-id>");
   }
   const routineId = yield* Schema.decodeUnknownEffect(RoutineId)(rawId).pipe(
-    Effect.mapError(() => new RoutineCliError({ message: `Invalid routine id "${rawId}"` })),
+    Effect.catchTag("SchemaError", () => failCli(`Invalid routine id "${rawId}"`)),
   );
 
   const runResult = yield* Effect.gen(function* () {
     const routines = yield* Routines;
     return yield* routines
       .runNow(routineId, "cli")
-      .pipe(Effect.tapError((err) => Console.error(formatError(err))));
+      .pipe(Effect.catchTag("RoutineError", (err) => failCli(formatError(err))));
   }).pipe(Effect.provide(AppLayer));
 
   yield* Match.type<RoutineRunState>().pipe(

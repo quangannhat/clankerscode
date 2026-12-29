@@ -251,6 +251,8 @@ export const spawnAcpCommand = (
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        // Signal only the agent, so background processes it started outlive the turn.
+        detached: false,
         // Without this, closing waits forever on an agent that ignores SIGTERM.
         forceKillAfter: "3 seconds",
       }),
