@@ -87,14 +87,16 @@ describe("OrchestratorRpcs", () => {
         const taskId = yield* client.DelegateTask({ botId: bot.id, prompt: "hello rpc" });
         yield* orch.waitTask(taskId);
         const task = yield* client.GetTask({ taskId });
+        const tasks = yield* client.ListTasks();
         const events = yield* Fiber.join(eventsFiber);
 
-        return { projects, bots, task, events };
+        return { projects, bots, task, tasks, events };
       }).pipe(Effect.scoped, Effect.provide(serverLayer)),
     );
 
     expect(result.projects.map((p) => p.id)).toEqual([project.id]);
     expect(result.bots.map((b) => b.id)).toEqual([bot.id]);
+    expect(result.tasks.map((t) => t.id)).toEqual([result.task.id]);
     expect(result.task.state._tag).toBe("Done");
     if (result.task.state._tag === "Done") {
       expect(result.task.state.output).toBe("rpc:hello rpc");

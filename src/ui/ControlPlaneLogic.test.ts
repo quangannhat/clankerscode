@@ -1,6 +1,5 @@
-import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "vitest";
-import { Effect, Layer, Record, Schema, Stream } from "effect";
+import { Effect, Record, Schema } from "effect";
 import { Story } from "effect/ui/testing";
 import {
   HarnessCommandsReady,
@@ -10,30 +9,23 @@ import {
   SlashCommandOption,
   usageWarningsOf,
 } from "../harness/controlsSchema.ts";
-import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
-import { HarnessInfo } from "../harness/HarnessInfo.ts";
 import { STARTER_ROLES } from "../orchestrator/roles.ts";
-import {
-  NonBlankString,
-  SessionId,
-  SessionReady,
-  TextDelta,
-  ToolCallId,
-  TurnCompleted,
-  UsageWindow,
-} from "../harness/schema.ts";
+import { NonBlankString, SessionId, ToolCallId, UsageWindow } from "../harness/schema.ts";
 import { ApprovalAllow, QuestionItem } from "../harness/userRequests.ts";
-import { Orchestrator } from "../orchestrator/Orchestrator.ts";
-import { OrchestratorStore } from "../orchestrator/Store.ts";
-import { JiraKey, type JiraLinkOverview, JiraProjectKey } from "../rpc/jira.ts";
+import {
+  RoutineError,
+  RoutineExecutionFailed,
+  RoutineId,
+  RoutineNotFound,
+} from "../routines/schema.ts";
+import { JiraKey, type JiraLinkOverview, JiraProjectKey, JiraUnavailable } from "../rpc/jira.ts";
 import { defaultJiraFilter, type JiraFilter } from "../rpc/jiraFilter.ts";
-import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
-import { fakeRoutines } from "../testing/fakeRoutines.ts";
-import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
 import {
   ApprovalId,
+  AutoTurnLimitReached,
   BotConfig,
   ChatSession,
+  OrchestratorError,
   ProjectConfig,
   RateLimitObserved,
   RoleId,
@@ -96,7 +88,7 @@ import {
   activeSlashMenu,
   isQuestionDraftReady,
 } from "./ControlPlaneLogic.ts";
-import { OrchestratorClient } from "./OrchestratorClient.ts";
+import { describeClientFailure } from "./OrchestratorClient.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
 const decodeKey = Schema.decodeUnknownSync(JiraKey);
@@ -846,52 +838,31 @@ describe("ControlPlaneLogic", () => {
   });
 });
 
-describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
-  it("delegates and lists projects/bots/tasks over EffectRPC without HTTP", async () => {
-    const fakeAdapter = Layer.succeed(HarnessAdapter, {
-      runTurn: (request) => {
-        const sessionId = decodeSessionId("direct-sess");
-        return Stream.fromIterable([
-          SessionReady.make({ sessionId }),
-          TextDelta.make({ text: `ok:${request.prompt}` }),
-          TurnCompleted.make({ sessionId }),
-        ]);
-      },
-    });
-
-    const rpcServerLayer = OrchestratorRpcHandlersLayer.pipe(
-      Layer.provide(fakeRoutines()),
-      Layer.provide(fakeJiraMirror(makeFakeJiraState())),
-      Layer.provide(HarnessInfo.layerTest()),
-      Layer.provideMerge(Orchestrator.layer),
-      Layer.provide(OrchestratorStore.layerMemory),
-      Layer.provide(fakeAdapter),
-      Layer.provide(NodeServices.layer),
+describe("describeClientFailure", () => {
+  it("puts domain, routine and Jira failures into words", () => {
+    const routineId = RoutineId.make("nightly");
+    expect(
+      describeClientFailure(
+        new OrchestratorError({
+          reason: AutoTurnLimitReached.make({ botId: claudeBot.id, limit: 5 }),
+        }),
+      ),
+    ).toContain("5 automatic turns");
+    expect(
+      describeClientFailure(
+        new RoutineError({ reason: RoutineExecutionFailed.make({ routineId, message: "exit 1" }) }),
+      ),
+    ).toBe("exit 1");
+    expect(
+      describeClientFailure(new RoutineError({ reason: RoutineNotFound.make({ routineId }) })),
+    ).toBe("RoutineNotFound");
+    expect(describeClientFailure(new JiraUnavailable({ message: "acli missing" }))).toBe(
+      "acli missing",
     );
-
-    const appLayer = OrchestratorClient.layerTest.pipe(Layer.provideMerge(rpcServerLayer));
-
-    const { projects, bots, tasks } = await Effect.runPromise(
-      Effect.gen(function* () {
-        const orch = yield* Orchestrator;
-        const client = yield* OrchestratorClient;
-        yield* client.registerProject(mainProject);
-        yield* client.registerBot(claudeBot);
-        const taskId = yield* client.delegateTask({ botId: claudeBot.id, prompt: "Ping" });
-        yield* orch.waitTask(taskId);
-        const projects = yield* client.listProjects();
-        const bots = yield* client.listBots();
-        const tasks = yield* client.listTasks();
-        return { projects, bots, tasks };
-      }).pipe(Effect.provide(appLayer)),
-    );
-
-    expect(projects.map((p) => p.id)).toEqual([mainProject.id]);
-    expect(bots.map((b) => b.id)).toEqual([claudeBot.id]);
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0]?.state._tag).toBe("Done");
   });
+});
 
+describe("ControlPlaneLogic project scope", () => {
   it("scopes the selection to one project and follows bots across projects", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {

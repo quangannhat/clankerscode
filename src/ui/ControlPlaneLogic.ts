@@ -6,6 +6,7 @@ import {
   Match,
   Option,
   Predicate,
+  Schedule,
   Schema,
   Stream,
   Struct,
@@ -116,7 +117,11 @@ import {
   JiraStatusFilter,
   toggleStatus,
 } from "../rpc/jiraFilter.ts";
-import { type ClientError, OrchestratorClient } from "./OrchestratorClient.ts";
+import {
+  type ClientFailure,
+  describeClientFailure,
+  OrchestratorClient,
+} from "./OrchestratorClient.ts";
 
 export const SidebarTab = Schema.Literals(["sessions", "tasks"]);
 export type SidebarTab = typeof SidebarTab.Type;
@@ -1240,50 +1245,40 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
 });
 export type ControlPlaneMessage = typeof ControlPlaneMessage.Type;
 
-const mapCommand = <A>(
-  effect: Effect.Effect<A, { readonly message: string }>,
+/** Runs a call and turns its outcome into a message; failures go to the error banner unless placed elsewhere. */
+const reply = <A>(
+  call: Effect.Effect<A, ClientFailure>,
   onSuccess: (value: A) => ControlPlaneMessage,
+  onFailure: (message: string) => ControlPlaneMessage = (message) =>
+    ControlPlaneMessage.CommandFailed({ message }),
 ): Effect.Effect<ControlPlaneMessage> =>
-  effect.pipe(
-    Effect.match({
-      onSuccess,
-      onFailure: (err) => ControlPlaneMessage.CommandFailed({ message: err.message }),
-    }),
-  );
+  Effect.match(call, { onSuccess, onFailure: (error) => onFailure(describeClientFailure(error)) });
 
-const mapUnitCommand = (
-  effect: Effect.Effect<unknown, { readonly message: string }>,
-): Effect.Effect<ControlPlaneMessage> =>
-  mapCommand(effect, () => ControlPlaneMessage.CommandSucceeded());
+const commandSucceeded = () => ControlPlaneMessage.CommandSucceeded();
+
+/** A Command body that talks to the server. */
+const viaServer = <Args>(
+  run: (client: OrchestratorClient["Service"], args: Args) => Effect.Effect<ControlPlaneMessage>,
+) => Effect.map(OrchestratorClient, (client) => (args: Args) => run(client, args));
 
 export class LoadSnapshot extends Command.Service<LoadSnapshot>()("clankerscode/ui/LoadSnapshot", {
   args: {},
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return () =>
-        mapCommand(
-          Effect.all([
-            client.listProjects(),
-            client.listRoles(),
-            client.listBots(),
-            client.listChatSessions(),
-            client.listWorkTasks(),
-            client.listTasks(),
-          ]),
-          ([projects, roles, bots, chatSessions, workTasks, tasks]) =>
-            ControlPlaneMessage.LoadedSnapshot({
-              projects,
-              roles,
-              bots,
-              chatSessions,
-              workTasks,
-              tasks,
-            }),
-        );
-    }),
+    viaServer((client) =>
+      reply(
+        Effect.all({
+          projects: client.ListProjects(),
+          roles: client.ListRoles(),
+          bots: client.ListBots(),
+          chatSessions: client.ListChatSessions(),
+          workTasks: client.ListWorkTasks(),
+          tasks: client.ListTasks(),
+        }),
+        ControlPlaneMessage.LoadedSnapshot,
+      ),
+    ),
   );
 }
 
@@ -1297,18 +1292,14 @@ export class BrowseDirectory extends Command.Service<BrowseDirectory>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      // Failures stay inside the browser panel rather than the global error banner.
-      return ({ path }) =>
-        client.browseDirectory(path).pipe(
-          Effect.match({
-            onSuccess: (listing) => ControlPlaneMessage.LoadedFolder({ listing }),
-            onFailure: (err) =>
-              ControlPlaneMessage.FolderBrowseFailed({ path: path ?? "~", message: err.message }),
-          }),
-        );
-    }),
+    // Failures stay inside the browser panel rather than the global error banner.
+    viaServer((client, { path }) =>
+      reply(
+        client.BrowseDirectory({ path }),
+        (listing) => ControlPlaneMessage.LoadedFolder({ listing }),
+        (message) => ControlPlaneMessage.FolderBrowseFailed({ path: path ?? "~", message }),
+      ),
+    ),
   );
 }
 
@@ -1320,13 +1311,11 @@ export class RegisterProject extends Command.Service<RegisterProject>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ project }) =>
-        mapCommand(client.registerProject(project), () =>
-          ControlPlaneMessage.ProjectRegistered({ project }),
-        );
-    }),
+    viaServer((client, { project }) =>
+      reply(client.RegisterProject(project), () =>
+        ControlPlaneMessage.ProjectRegistered({ project }),
+      ),
+    ),
   );
 }
 
@@ -1335,11 +1324,9 @@ export class RegisterBot extends Command.Service<RegisterBot>()("clankerscode/ui
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ bot }) =>
-        mapCommand(client.registerBot(bot), () => ControlPlaneMessage.BotRegistered({ bot }));
-    }),
+    viaServer((client, { bot }) =>
+      reply(client.RegisterBot(bot), () => ControlPlaneMessage.BotRegistered({ bot })),
+    ),
   );
 }
 
@@ -1348,11 +1335,11 @@ export class CreateRole extends Command.Service<CreateRole>()("clankerscode/ui/C
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.createRole(input), (role) => ControlPlaneMessage.RoleCreated({ role }));
-    }),
+    viaServer((client, { input }) =>
+      reply(client.CreateRole({ role: input }), (role) =>
+        ControlPlaneMessage.RoleCreated({ role }),
+      ),
+    ),
   );
 }
 
@@ -1361,11 +1348,9 @@ export class UpdateRole extends Command.Service<UpdateRole>()("clankerscode/ui/U
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ role }) =>
-        mapCommand(client.updateRole(role), () => ControlPlaneMessage.RoleUpdated({ role }));
-    }),
+    viaServer((client, { role }) =>
+      reply(client.UpdateRole({ role }), () => ControlPlaneMessage.RoleUpdated({ role })),
+    ),
   );
 }
 
@@ -1374,11 +1359,9 @@ export class RemoveRole extends Command.Service<RemoveRole>()("clankerscode/ui/R
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ roleId }) =>
-        mapCommand(client.removeRole(roleId), () => ControlPlaneMessage.RoleDeleted({ roleId }));
-    }),
+    viaServer((client, { roleId }) =>
+      reply(client.RemoveRole({ roleId }), () => ControlPlaneMessage.RoleDeleted({ roleId })),
+    ),
   );
 }
 
@@ -1390,13 +1373,11 @@ export class CreateChatSession extends Command.Service<CreateChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.createChatSession(input), (session) =>
-          ControlPlaneMessage.ChatSessionCreated({ session }),
-        );
-    }),
+    viaServer((client, { input }) =>
+      reply(client.CreateChatSession(input), (session) =>
+        ControlPlaneMessage.ChatSessionCreated({ session }),
+      ),
+    ),
   );
 }
 
@@ -1408,13 +1389,11 @@ export class ForkChatSession extends Command.Service<ForkChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ chatSessionId }) =>
-        mapCommand(client.forkChatSession({ chatSessionId }), ({ session, copiedTasks }) =>
-          ControlPlaneMessage.ChatSessionForked({ session, copiedTasks }),
-        );
-    }),
+    viaServer((client, { chatSessionId }) =>
+      reply(client.ForkChatSession({ chatSessionId }), ({ session, copiedTasks }) =>
+        ControlPlaneMessage.ChatSessionForked({ session, copiedTasks }),
+      ),
+    ),
   );
 }
 
@@ -1426,11 +1405,9 @@ export class SendToChatSession extends Command.Service<SendToChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ chatSessionId, prompt }) =>
-        mapUnitCommand(client.sendToChatSession({ chatSessionId, prompt }));
-    }),
+    viaServer((client, { chatSessionId, prompt }) =>
+      reply(client.SendToChatSession({ chatSessionId, prompt }), commandSucceeded),
+    ),
   );
 }
 
@@ -1442,13 +1419,11 @@ export class ArchiveChatSession extends Command.Service<ArchiveChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ chatSessionId }) =>
-        mapCommand(client.archiveChatSession(chatSessionId), (session) =>
-          ControlPlaneMessage.ChatSessionArchived({ session }),
-        );
-    }),
+    viaServer((client, { chatSessionId }) =>
+      reply(client.ArchiveChatSession({ chatSessionId }), (session) =>
+        ControlPlaneMessage.ChatSessionArchived({ session }),
+      ),
+    ),
   );
 }
 
@@ -1460,10 +1435,7 @@ export class ResetBotSession extends Command.Service<ResetBotSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ botId }) => mapUnitCommand(client.resetBotSession(botId));
-    }),
+    viaServer((client, { botId }) => reply(client.ResetBotSession({ botId }), commandSucceeded)),
   );
 }
 
@@ -1472,11 +1444,9 @@ export class UpdateBot extends Command.Service<UpdateBot>()("clankerscode/ui/Upd
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.updateBot(input), (bot) => ControlPlaneMessage.BotUpdated({ bot }));
-    }),
+    viaServer((client, { input }) =>
+      reply(client.UpdateBot(input), (bot) => ControlPlaneMessage.BotUpdated({ bot })),
+    ),
   );
 }
 
@@ -1485,11 +1455,9 @@ export class RemoveBot extends Command.Service<RemoveBot>()("clankerscode/ui/Rem
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ botId }) =>
-        mapCommand(client.removeBot(botId), () => ControlPlaneMessage.BotRemoved({ botId }));
-    }),
+    viaServer((client, { botId }) =>
+      reply(client.RemoveBot({ botId }), () => ControlPlaneMessage.BotRemoved({ botId })),
+    ),
   );
 }
 
@@ -1501,13 +1469,11 @@ export class UpdateChatSession extends Command.Service<UpdateChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.updateChatSession(input), (session) =>
-          ControlPlaneMessage.ChatSessionEdited({ session }),
-        );
-    }),
+    viaServer((client, { input }) =>
+      reply(client.UpdateChatSession(input), (session) =>
+        ControlPlaneMessage.ChatSessionEdited({ session }),
+      ),
+    ),
   );
 }
 
@@ -1519,13 +1485,11 @@ export class DeleteChatSession extends Command.Service<DeleteChatSession>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ chatSessionId }) =>
-        mapCommand(client.deleteChatSession(chatSessionId), () =>
-          ControlPlaneMessage.ChatSessionDeleted({ chatSessionId }),
-        );
-    }),
+    viaServer((client, { chatSessionId }) =>
+      reply(client.DeleteChatSession({ chatSessionId }), () =>
+        ControlPlaneMessage.ChatSessionDeleted({ chatSessionId }),
+      ),
+    ),
   );
 }
 
@@ -1536,17 +1500,14 @@ export class SearchJira extends Command.Service<SearchJira>()("clankerscode/ui/S
   mode: "switch",
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      // Failures stay in the Jira panel rather than the global error banner.
-      return ({ filter }) =>
-        client.searchJira(filter).pipe(
-          Effect.match({
-            onSuccess: (result) => ControlPlaneMessage.LoadedJiraIssues({ result, filter }),
-            onFailure: (err) => ControlPlaneMessage.JiraSearchFailed({ message: err.message }),
-          }),
-        );
-    }),
+    // Failures stay in the Jira panel rather than the global error banner.
+    viaServer((client, { filter }) =>
+      reply(
+        client.SearchJira({ filter }),
+        (result) => ControlPlaneMessage.LoadedJiraIssues({ result, filter }),
+        (message) => ControlPlaneMessage.JiraSearchFailed({ message }),
+      ),
+    ),
   );
 }
 
@@ -1555,17 +1516,13 @@ export class LoadJiraProjects extends Command.Service<LoadJiraProjects>()(
   { args: {}, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return () =>
-        client.listJiraProjects().pipe(
-          Effect.match({
-            onSuccess: (list) => ControlPlaneMessage.LoadedJiraProjects({ list }),
-            onFailure: (err) =>
-              ControlPlaneMessage.JiraProjectsLoadFailed({ message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client) =>
+      reply(
+        client.ListJiraProjects(),
+        (list) => ControlPlaneMessage.LoadedJiraProjects({ list }),
+        (message) => ControlPlaneMessage.JiraProjectsLoadFailed({ message }),
+      ),
+    ),
   );
 }
 
@@ -1574,37 +1531,34 @@ export class LoadJiraStatuses extends Command.Service<LoadJiraStatuses>()(
   { args: { jiraProject: JiraProjectKey }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ jiraProject }) =>
-        client.jiraStatuses(jiraProject).pipe(
-          Effect.match({
-            onSuccess: (statuses) =>
-              ControlPlaneMessage.LoadedJiraStatuses({ jiraProject, statuses }),
-            onFailure: (err) =>
-              ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject, message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { jiraProject }) =>
+      reply(
+        client.JiraStatuses({ jiraProject }),
+        (statuses) => ControlPlaneMessage.LoadedJiraStatuses({ jiraProject, statuses }),
+        (message) => ControlPlaneMessage.JiraStatusesLoadFailed({ jiraProject, message }),
+      ),
+    ),
   );
 }
 
-const jiraLinksReply = (projectId: ProjectId) =>
-  Effect.match({
-    onSuccess: (overview: JiraLinkOverview) => ControlPlaneMessage.LoadedJiraLinks({ overview }),
-    onFailure: (err: ClientError) =>
-      ControlPlaneMessage.JiraLinksLoadFailed({ projectId, message: err.message }),
-  });
+const replyJiraLinks = (
+  projectId: ProjectId,
+  call: Effect.Effect<JiraLinkOverview, ClientFailure>,
+): Effect.Effect<ControlPlaneMessage> =>
+  reply(
+    call,
+    (overview) => ControlPlaneMessage.LoadedJiraLinks({ overview }),
+    (message) => ControlPlaneMessage.JiraLinksLoadFailed({ projectId, message }),
+  );
 
 export class LoadJiraLinks extends Command.Service<LoadJiraLinks>()(
   "clankerscode/ui/LoadJiraLinks",
   { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ projectId }) => client.jiraLinks(projectId).pipe(jiraLinksReply(projectId));
-    }),
+    viaServer((client, { projectId }) =>
+      replyJiraLinks(projectId, client.JiraLinks({ projectId })),
+    ),
   );
 }
 
@@ -1613,18 +1567,15 @@ export class LinkJiraProject extends Command.Service<LinkJiraProject>()(
   { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      // Replies name the project linked, so the dialog can switch to it.
-      return ({ input }) =>
-        client.linkJiraProject(input).pipe(
-          Effect.match({
-            onSuccess: (overview) =>
-              ControlPlaneMessage.JiraProjectLinked({ overview, jiraProject: input.jiraProject }),
-            onFailure: (err) => ControlPlaneMessage.JiraLinkChangeFailed({ message: err.message }),
-          }),
-        );
-    }),
+    // Replies name the project linked, so the dialog can switch to it.
+    viaServer((client, { input }) =>
+      reply(
+        client.LinkJiraProject(input),
+        (overview) =>
+          ControlPlaneMessage.JiraProjectLinked({ overview, jiraProject: input.jiraProject }),
+        (message) => ControlPlaneMessage.JiraLinkChangeFailed({ message }),
+      ),
+    ),
   );
 }
 
@@ -1633,16 +1584,13 @@ export class UnlinkJiraProject extends Command.Service<UnlinkJiraProject>()(
   { args: { input: JiraLinkInput }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        client.unlinkJiraProject(input).pipe(
-          Effect.match({
-            onSuccess: (overview) => ControlPlaneMessage.JiraProjectUnlinked({ overview }),
-            onFailure: (err) => ControlPlaneMessage.JiraLinkChangeFailed({ message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { input }) =>
+      reply(
+        client.UnlinkJiraProject(input),
+        (overview) => ControlPlaneMessage.JiraProjectUnlinked({ overview }),
+        (message) => ControlPlaneMessage.JiraLinkChangeFailed({ message }),
+      ),
+    ),
   );
 }
 
@@ -1652,10 +1600,7 @@ export class SyncJiraCopies extends Command.Service<SyncJiraCopies>()(
   { args: { projectId: ProjectId }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ projectId }) => client.syncJira(projectId).pipe(jiraLinksReply(projectId));
-    }),
+    viaServer((client, { projectId }) => replyJiraLinks(projectId, client.SyncJira({ projectId }))),
   );
 }
 
@@ -1665,17 +1610,13 @@ export class PreviewJiraIssue extends Command.Service<PreviewJiraIssue>()(
   { args: { key: JiraKey }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ key }) =>
-        client.getJiraIssue(key).pipe(
-          Effect.match({
-            onSuccess: (issue) => ControlPlaneMessage.LoadedJiraPreview({ issue }),
-            onFailure: (err) =>
-              ControlPlaneMessage.JiraPreviewLoadFailed({ key, message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { key }) =>
+      reply(
+        client.GetJiraIssue({ key }),
+        (issue) => ControlPlaneMessage.LoadedJiraPreview({ issue }),
+        (message) => ControlPlaneMessage.JiraPreviewLoadFailed({ key, message }),
+      ),
+    ),
   );
 }
 
@@ -1687,22 +1628,18 @@ export class ImportJiraIssues extends Command.Service<ImportJiraIssues>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      // Replies name their project: the panel may be showing another one by then.
-      return ({ input }) =>
-        client.importJiraIssues(input).pipe(
-          Effect.match({
-            onSuccess: (result) =>
-              ControlPlaneMessage.JiraIssuesImported({ projectId: input.projectId, result }),
-            onFailure: (err) =>
-              ControlPlaneMessage.JiraImportFailed({
-                projectId: input.projectId,
-                message: err.message,
-              }),
+    // Replies name their project: the panel may be showing another one by then.
+    viaServer((client, { input }) =>
+      reply(
+        client.ImportJiraIssues(input),
+        (result) => ControlPlaneMessage.JiraIssuesImported({ projectId: input.projectId, result }),
+        (message) =>
+          ControlPlaneMessage.JiraImportFailed({
+            projectId: input.projectId,
+            message,
           }),
-        );
-    }),
+      ),
+    ),
   );
 }
 
@@ -1719,13 +1656,11 @@ export class CreateWorkTask extends Command.Service<CreateWorkTask>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input, delegateTo }) =>
-        mapCommand(client.createWorkTask(input), (workTask) =>
-          ControlPlaneMessage.WorkTaskCreated({ workTask, delegateTo }),
-        );
-    }),
+    viaServer((client, { input, delegateTo }) =>
+      reply(client.CreateWorkTask(input), (workTask) =>
+        ControlPlaneMessage.WorkTaskCreated({ workTask, delegateTo }),
+      ),
+    ),
   );
 }
 
@@ -1737,13 +1672,11 @@ export class DispatchWorkTask extends Command.Service<DispatchWorkTask>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.dispatchWorkTask(input), ({ workTask, taskId }) =>
-          ControlPlaneMessage.WorkTaskDispatched({ workTask, taskId }),
-        );
-    }),
+    viaServer((client, { input }) =>
+      reply(client.DispatchWorkTask(input), ({ workTask, taskId }) =>
+        ControlPlaneMessage.WorkTaskDispatched({ workTask, taskId }),
+      ),
+    ),
   );
 }
 
@@ -1755,13 +1688,11 @@ export class UpdateWorkTask extends Command.Service<UpdateWorkTask>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ input }) =>
-        mapCommand(client.updateWorkTask(input), (workTask) =>
-          ControlPlaneMessage.WorkTaskSaved({ workTask }),
-        );
-    }),
+    viaServer((client, { input }) =>
+      reply(client.UpdateWorkTask(input), (workTask) =>
+        ControlPlaneMessage.WorkTaskSaved({ workTask }),
+      ),
+    ),
   );
 }
 
@@ -1773,17 +1704,13 @@ export class LoadTaskTrace extends Command.Service<LoadTaskTrace>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ taskId }) =>
-        client.getTaskTrace(taskId).pipe(
-          Effect.match({
-            onSuccess: (traces) => ControlPlaneMessage.LoadedTaskTrace({ taskId, traces }),
-            onFailure: (err) =>
-              ControlPlaneMessage.TaskTraceLoadFailed({ taskId, message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { taskId }) =>
+      reply(
+        client.GetTaskTrace({ taskId }),
+        (traces) => ControlPlaneMessage.LoadedTaskTrace({ taskId, traces }),
+        (message) => ControlPlaneMessage.TaskTraceLoadFailed({ taskId, message }),
+      ),
+    ),
   );
 }
 
@@ -1792,10 +1719,9 @@ export class DelegateTask extends Command.Service<DelegateTask>()("clankerscode/
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ botId, prompt }) => mapUnitCommand(client.delegateTask({ botId, prompt }));
-    }),
+    viaServer((client, { botId, prompt }) =>
+      reply(client.DelegateTask({ botId, prompt }), commandSucceeded),
+    ),
   );
 }
 
@@ -1804,10 +1730,7 @@ export class CancelTask extends Command.Service<CancelTask>()("clankerscode/ui/C
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ taskId }) => mapUnitCommand(client.cancelTask(taskId));
-    }),
+    viaServer((client, { taskId }) => reply(client.CancelTask({ taskId }), commandSucceeded)),
   );
 }
 
@@ -1816,11 +1739,9 @@ export class ResolveApproval extends Command.Service<ResolveApproval>()(
   { args: { approvalId: ApprovalId, response: UserResponse }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ approvalId, response }) =>
-        mapUnitCommand(client.resolveApproval(approvalId, response));
-    }),
+    viaServer((client, { approvalId, response }) =>
+      reply(client.ResolveApproval({ approvalId, response }), commandSucceeded),
+    ),
   );
 }
 
@@ -1830,13 +1751,9 @@ export class LoadRoutines extends Command.Service<LoadRoutines>()("clankerscode/
   mode: "switch",
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return () =>
-        mapCommand(client.listRoutines(), (result) =>
-          ControlPlaneMessage.LoadedRoutines({ result }),
-        );
-    }),
+    viaServer((client) =>
+      reply(client.ListRoutines(), (result) => ControlPlaneMessage.LoadedRoutines({ result })),
+    ),
   );
 }
 
@@ -1845,13 +1762,11 @@ export class LoadRoutineRuns extends Command.Service<LoadRoutineRuns>()(
   { args: { routineId: RoutineId }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ routineId }) =>
-        mapCommand(client.listRoutineRuns(routineId), (runs) =>
-          ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs }),
-        );
-    }),
+    viaServer((client, { routineId }) =>
+      reply(client.ListRoutineRuns({ routineId }), (runs) =>
+        ControlPlaneMessage.LoadedRoutineRuns({ routineId, runs }),
+      ),
+    ),
   );
 }
 
@@ -1860,11 +1775,9 @@ export class RunRoutine extends Command.Service<RunRoutine>()("clankerscode/ui/R
   success: ControlPlaneMessage,
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ routineId }) =>
-        mapCommand(client.runRoutine(routineId), (run) => ControlPlaneMessage.RoutineRan({ run }));
-    }),
+    viaServer((client, { routineId }) =>
+      reply(client.RunRoutine({ routineId }), (run) => ControlPlaneMessage.RoutineRan({ run })),
+    ),
   );
 }
 
@@ -1873,10 +1786,9 @@ export class SetRoutinePaused extends Command.Service<SetRoutinePaused>()(
   { args: { routineId: RoutineId, paused: Schema.Boolean }, success: ControlPlaneMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ routineId, paused }) => mapUnitCommand(client.setRoutinePaused(routineId, paused));
-    }),
+    viaServer((client, { routineId, paused }) =>
+      reply(client.SetRoutinePaused({ routineId, paused }), commandSucceeded),
+    ),
   );
 }
 
@@ -1913,13 +1825,11 @@ export class LoadHarnessModels extends Command.Service<LoadHarnessModels>()(
   { args: { refresh: Schema.Boolean }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ refresh }) =>
-        mapCommand(client.getHarnessModels({ refresh }), (catalog) =>
-          ControlPlaneMessage.LoadedHarnessModels({ catalog }),
-        );
-    }),
+    viaServer((client, { refresh }) =>
+      reply(client.GetHarnessModels({ refresh }), (catalog) =>
+        ControlPlaneMessage.LoadedHarnessModels({ catalog }),
+      ),
+    ),
   );
 }
 
@@ -1931,17 +1841,13 @@ export class LoadSlashCommands extends Command.Service<LoadSlashCommands>()(
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ harness, cwd, refresh }) =>
-        client.getSlashCommands({ harness, cwd, refresh }).pipe(
-          Effect.match({
-            onSuccess: (list) => ControlPlaneMessage.LoadedSlashCommands({ harness, cwd, list }),
-            onFailure: (err) =>
-              ControlPlaneMessage.SlashCommandsLoadFailed({ harness, cwd, message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { harness, cwd, refresh }) =>
+      reply(
+        client.GetSlashCommands({ harness, cwd, refresh }),
+        (list) => ControlPlaneMessage.LoadedSlashCommands({ harness, cwd, list }),
+        (message) => ControlPlaneMessage.SlashCommandsLoadFailed({ harness, cwd, message }),
+      ),
+    ),
   );
 }
 
@@ -1950,17 +1856,13 @@ export class LoadHarnessUsage extends Command.Service<LoadHarnessUsage>()(
   { args: { refresh: Schema.Boolean }, success: ControlPlaneMessage, mode: "switch" },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return ({ refresh }) =>
-        client.getHarnessUsage({ refresh }).pipe(
-          Effect.match({
-            onSuccess: (usage) => ControlPlaneMessage.LoadedHarnessUsage({ usage }),
-            onFailure: (err) =>
-              ControlPlaneMessage.HarnessUsageLoadFailed({ message: err.message }),
-          }),
-        );
-    }),
+    viaServer((client, { refresh }) =>
+      reply(
+        client.GetHarnessUsage({ refresh }),
+        (usage) => ControlPlaneMessage.LoadedHarnessUsage({ usage }),
+        (message) => ControlPlaneMessage.HarnessUsageLoadFailed({ message }),
+      ),
+    ),
   );
 }
 
@@ -2275,58 +2177,54 @@ const keepByTaskIds = <V>(
   return next;
 };
 
-const eventSub = Subscription.make(
-  "orchestrator-events",
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return client.events.pipe(
-        Stream.map((event) => ControlPlaneMessage.ReceivedEvent({ event })),
-        Stream.catch((err) =>
-          Stream.succeed(ControlPlaneMessage.CommandFailed({ message: err.message })),
+/** Follows a server feed for as long as the UI is mounted, reconnecting whenever it drops. */
+const liveFeed = <A, E>(
+  key: string,
+  open: (client: OrchestratorClient["Service"]) => Stream.Stream<A, E>,
+  toMessage: (value: A) => ControlPlaneMessage,
+) =>
+  Subscription.make(
+    key,
+    Stream.unwrap(
+      Effect.map(OrchestratorClient, (client) =>
+        open(client).pipe(
+          Stream.repeat(Schedule.spaced("2 seconds")),
+          Stream.retry(Schedule.spaced("2 seconds")),
+          Stream.map(toMessage),
+          // The retry never gives up, so this only discharges the error type.
+          Stream.catch(() => Stream.empty),
         ),
-      );
-    }),
-  ),
+      ),
+    ),
+  );
+
+const eventSub = liveFeed(
+  "orchestrator-events",
+  (client) => client.Events(),
+  (event) => ControlPlaneMessage.ReceivedEvent({ event }),
 );
 
-const jiraCopiesSub = Subscription.make(
+const jiraCopiesSub = liveFeed(
   "jira-copies",
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return client.jiraCopyChanged.pipe(
-        Stream.map(({ jiraProject }) => ControlPlaneMessage.ChangedJiraCopy({ jiraProject })),
-        // Copies still work without the live feed; it only saves a click on Refresh.
-        Stream.catch(() => Stream.empty),
-      );
-    }),
-  ),
+  (client) => client.JiraCopyChanged(),
+  ({ jiraProject }) => ControlPlaneMessage.ChangedJiraCopy({ jiraProject }),
 );
 
-const routinesSub = Subscription.make(
+const routinesSub = liveFeed(
   "routines-changed",
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return client.routinesChanged.pipe(
-        Stream.map(() => ControlPlaneMessage.RoutinesChanged()),
-        Stream.catch(() => Stream.empty),
-      );
-    }),
-  ),
+  (client) => client.RoutinesChanged(),
+  () => ControlPlaneMessage.RoutinesChanged(),
 );
 
 const harnessModelsSub = Subscription.make(
   "harness-models-init",
   Stream.unwrap(
-    Effect.gen(function* () {
-      const client = yield* OrchestratorClient;
-      return Stream.fromEffect(client.getHarnessModels({ refresh: false })).pipe(
+    Effect.map(OrchestratorClient, (client) =>
+      Stream.fromEffect(client.GetHarnessModels({ refresh: false })).pipe(
         Stream.map((catalog) => ControlPlaneMessage.LoadedHarnessModels({ catalog })),
         Stream.catch(() => Stream.empty),
-      );
-    }),
+      ),
+    ),
   ),
 );
 
