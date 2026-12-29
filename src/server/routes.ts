@@ -4,6 +4,7 @@ import { RpcSerialization, RpcServer } from "effect/rpc";
 import { OrchestratorMcpRoute } from "../mcp/OrchestratorMcp.ts";
 import { OrchestratorRpcs } from "../rpc/OrchestratorRpc.ts";
 import { OrchestratorRpcHandlersLayer } from "../rpc/OrchestratorRpcHandlers.ts";
+import { LocalOnly } from "./localOnly.ts";
 
 const HealthRoute = HttpRouter.add(
   "GET",
@@ -19,4 +20,9 @@ export const OrchestratorRpcRoute = RpcServer.layer(OrchestratorRpcs).pipe(
 );
 
 /** Every API surface: `/health`, EffectRPC (`/rpc`) and the bots' MCP endpoint (`/mcp`). */
-export const ApiRoutes = Layer.mergeAll(HealthRoute, OrchestratorRpcRoute, OrchestratorMcpRoute);
+export const ApiRoutes = Layer.mergeAll(
+  LocalOnly,
+  HealthRoute,
+  OrchestratorRpcRoute,
+  OrchestratorMcpRoute,
+);

@@ -4,6 +4,7 @@ import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { makeWebHandler } from "../testing/webHandler.ts";
+import { isForeignRequest } from "./localOnly.ts";
 
 const makeTestApp = () =>
   makeWebHandler(
@@ -52,6 +53,7 @@ describe("HTTP routes", () => {
       const health = await handler(new Request("http://localhost/health"));
       expect(health.status).toBe(200);
       expect(await health.json()).toEqual({ ok: true });
+      expect(health.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
 
       const project = { id: "proj-1", name: "clankerscode", cwd: "/tmp/project" };
       expect((await rpc(handler, "1", "RegisterProject", project)).exit._tag).toBe("Success");
@@ -67,5 +69,36 @@ describe("HTTP routes", () => {
     } finally {
       await dispose();
     }
+  });
+
+  it("refuses requests from other websites on every route", async () => {
+    const { handler, dispose } = makeTestApp();
+    try {
+      const status = async (path: string, headers: Record<string, string>) =>
+        (await handler(new Request(`http://localhost${path}`, { method: "POST", headers }))).status;
+      const foreign = { host: "localhost:3000", origin: "http://evil.example" };
+      expect(await status("/rpc", foreign)).toBe(403);
+      expect(await status("/mcp", foreign)).toBe(403);
+      expect(await status("/rpc", { host: "evil.example", origin: "http://evil.example" })).toBe(
+        403,
+      );
+      expect(
+        await status("/rpc", { host: "localhost:3000", origin: "http://localhost:3000" }),
+      ).toBe(200);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it.each([
+    ["localhost:3000", "http://localhost:3000", undefined, false],
+    ["127.0.0.1:3000", undefined, undefined, false],
+    ["[::1]:3000", "http://[::1]:3000", undefined, false],
+    ["mybox:3000", "http://mybox:3000", "mybox", false],
+    ["mybox:3000", "http://mybox:3000", undefined, true],
+    ["localhost:3000", "http://localhost:5173", undefined, true],
+    ["localhost:3000", "null", undefined, true],
+  ])("host %s, origin %s, HOST=%s: refused %s", (host, origin, configured, refused) => {
+    expect(isForeignRequest(host, origin, configured)).toBe(refused);
   });
 });
