@@ -1012,10 +1012,13 @@ export const makeAcpAdapter = (
         );
 
         // OpenCode never takes a system prompt, so it gets the role every turn: that is how an
-        // edited role reaches a conversation already under way. An old `agy` gets it once.
+        // edited role reaches a conversation already under way. Its slash commands only work at
+        // the start of the prompt, so those go without. An old `agy` gets the role once.
         const roleInPrompt =
           !appendsSystemPrompt &&
-          (target._tag === "OpenCode" || Predicate.isUndefined(target.sessionId));
+          (target._tag === "OpenCode"
+            ? !request.prompt.startsWith("/")
+            : Predicate.isUndefined(target.sessionId));
         const promptText = roleInPrompt ? promptWithRole(request) : request.prompt;
 
         const promptRequestId = yield* nextId;

@@ -155,11 +155,16 @@ describe("OpenCodeAdapter", () => {
 
   it("sends the role on every turn, so an edited role reaches a resumed conversation", async () => {
     const sessionId = SessionId.make("ses_example");
-    const targets: ReadonlyArray<TurnRequest["target"]> = [
-      request.target,
-      { _tag: "OpenCode", model: "default", sessionId },
+    const resumed: TurnRequest["target"] = { _tag: "OpenCode", model: "default", sessionId };
+    const withRole = "[Role & Instructions]\nBe brief\n\n[User Request]\nHello OpenCode";
+
+    const turns: ReadonlyArray<Pick<TurnRequest, "target" | "prompt"> & { text: string }> = [
+      { target: request.target, prompt: request.prompt, text: withRole },
+      { target: resumed, prompt: request.prompt, text: withRole },
+      // A slash command only works at the start of the prompt.
+      { target: resumed, prompt: "/compact", text: "/compact" },
     ];
-    for (const target of targets) {
+    for (const { target, prompt, text } of turns) {
       const sent: Array<Record<string, unknown>> = [];
       const adapter = makeOpenCodeAdapter(() =>
         fakeAcp({
@@ -172,16 +177,11 @@ describe("OpenCodeAdapter", () => {
         }),
       );
       await Effect.runPromise(
-        Stream.runDrain(adapter.runTurn({ ...request, target, systemPrompt: "Be brief" })),
+        Stream.runDrain(adapter.runTurn({ ...request, target, prompt, systemPrompt: "Be brief" })),
       );
       expect(sent[2]?.params).toEqual({
         sessionId,
-        prompt: [
-          {
-            type: "text",
-            text: "[Role & Instructions]\nBe brief\n\n[User Request]\nHello OpenCode",
-          },
-        ],
+        prompt: [{ type: "text", text }],
       });
     }
   });
