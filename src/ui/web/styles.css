@@ -300,6 +300,12 @@ body {
   flex: 1 1 180px;
   min-width: 0;
 }
+.item-edit-notes {
+  flex: 1 0 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .item-edit-note {
   font-size: 11.5px;
   color: var(--warn);

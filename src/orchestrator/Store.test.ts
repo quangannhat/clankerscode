@@ -45,7 +45,7 @@ const bot = decodeBot({
   projectId: project.id,
   name: "@lead",
   target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
 /** A database path inside a scratch folder that is removed when the scope closes. */
@@ -481,7 +481,7 @@ describe("OrchestratorStore (SQLite)", () => {
     // Bots kept their settings: the preset one shares the role, the other has its own.
     expect(snapshot.roles.map((r) => r.id)).toEqual(STARTER_ROLES.map((r) => r.id));
     expect(snapshot.bots.map((b) => b.role)).toEqual([
-      { _tag: "Own", mode: "default", sessionScope: "per_task" },
+      { _tag: "Own", mode: "default", workerSetup: "slim" },
       { _tag: "Shared", roleId: "reviewer" },
     ]);
     expect(snapshot.tasks).toHaveLength(2);
@@ -598,6 +598,20 @@ describe("OrchestratorStore (SQLite)", () => {
               data: JSON.stringify(project),
               created_at: 1,
             })}`;
+            yield* sql`INSERT INTO roles ${sql.insert({
+              id: "lead",
+              data: JSON.stringify({
+                id: "lead",
+                name: "Lead",
+                shortName: "Lead",
+                botName: "@lead",
+                mode: "default",
+                sessionScope: "persistent",
+                systemPrompt: "Lead.",
+                gear: { hat: "crown", face: "none", prop: "none", back: "none" },
+              }),
+              created_at: 1,
+            })}`;
             yield* sql`INSERT INTO bots ${sql.insert({
               id: "bot-opus",
               project_id: project.id,
@@ -650,6 +664,13 @@ describe("OrchestratorStore (SQLite)", () => {
     expect(snapshot.bots.map((b) => [b.id, b.target])).toEqual([
       ["bot-opus", { _tag: "Claude", model: "claude-opus-5-6", sessionId: "sess-opus" }],
       ["bot-carbon", { _tag: "Gemini", model: "gemini-helium", sessionId: "sess-carbon" }],
+    ]);
+    // Rows saved with the retired session scope still load, with lean workers.
+    expect(snapshot.roles.map((r) => r.workerSetup)).toEqual(["slim"]);
+    expect(snapshot.chatSessions.map((s) => s.setup)).toEqual(["full"]);
+    expect(snapshot.bots.map((b) => b.role)).toEqual([
+      { _tag: "Own", mode: "default", workerSetup: "slim" },
+      { _tag: "Own", mode: "plan", workerSetup: "slim" },
     ]);
     expect(snapshot.chatSessions.map((s) => [s.id, s.target])).toEqual([
       ["cs-legacy", { _tag: "Claude", model: "claude-sonnet-5-6", sessionId: "sess-sonnet" }],

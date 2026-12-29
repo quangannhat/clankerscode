@@ -32,6 +32,7 @@ describe("RoutingAdapter", () => {
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "default",
+      setup: "full",
       mcpServers: [],
     };
 
@@ -40,6 +41,7 @@ describe("RoutingAdapter", () => {
       prompt: "hi",
       cwd: "/tmp/p",
       mode: "plan",
+      setup: "full",
       mcpServers: [],
     };
 

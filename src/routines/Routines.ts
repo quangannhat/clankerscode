@@ -166,6 +166,7 @@ const makeRoutineLlm = (adapter: HarnessAdapter["Service"], defaultCwd: string) 
           prompt,
           mode: "plan",
           systemPrompt: ROUTINE_LLM_SYSTEM_PROMPT,
+          setup: "full",
           mcpServers: [],
         };
 
@@ -182,7 +183,9 @@ const makeRoutineLlm = (adapter: HarnessAdapter["Service"], defaultCwd: string) 
                     ToolStarted: () => acc,
                     ToolSucceeded: () => acc,
                     ToolFailed: () => acc,
+                    SubagentUpdated: () => acc,
                     ContextUsageUpdated: () => acc,
+                    ContextCompacted: () => acc,
                     TurnCompleted: () => acc,
                   }),
                 )(event),

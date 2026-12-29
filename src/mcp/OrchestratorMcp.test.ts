@@ -5,6 +5,7 @@ import {
   NonBlankString,
   SessionId,
   SessionReady,
+  TextDelta,
   TurnCompleted,
   type TurnRequest,
 } from "../harness/schema.ts";
@@ -29,14 +30,14 @@ const lead = Schema.decodeUnknownSync(BotConfig)({
   projectId: "proj",
   name: "@lead",
   target: { _tag: "Claude", model: "claude-opus-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 const reviewer = Schema.decodeUnknownSync(BotConfig)({
   id: "reviewer",
   projectId: "proj",
   name: "@reviewer",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 const mcpUrl = Schema.decodeUnknownSync(NonBlankString)("http://localhost/mcp");
 
@@ -231,6 +232,11 @@ describe("Orchestrator MCP endpoint", () => {
           }),
         ]);
 
+        // Its notes came with the first message, and it can replace them
+        expect(leadRequest?.prompt).toContain("[Your Notes]");
+        yield* Effect.promise(() => client.callTool("update_notes", { notes: "Tabs, not spaces" }));
+        expect((yield* orch.getBot(lead.id)).notes).toBe("Tabs, not spaces");
+
         const foreignRead = toolText(
           (yield* Effect.promise(() => client.callTool("get_work_task", { id: foreign.id })))
             .result,
@@ -250,6 +256,8 @@ describe("Orchestrator MCP endpoint", () => {
               workTaskId: task.id,
               botId: reviewer.id,
               note: "Review the endpoint",
+              session: "new",
+              wait: false,
             }),
           )).result,
         );
@@ -265,6 +273,11 @@ describe("Orchestrator MCP endpoint", () => {
         expect(reviewerRequest?.prompt).toContain("Review the endpoint");
         const reviewerRun = dispatched?._tag === "Dispatched" ? dispatched.runId : undefined;
         expect(reviewerRun).toBeDefined();
+        // `session: "new"` reached the orchestrator: a worker, not the bot's own conversation
+        const reviewerSessions = (yield* orch.listChatSessions()).filter(
+          (cs) => cs.owner._tag !== "OneOff" && cs.owner.botId === reviewer.id,
+        );
+        expect(reviewerSessions.map((cs) => cs.owner._tag)).toEqual(["WorkTask"]);
 
         // While @reviewer works on it, the user cannot pile another bot onto the task
         const userRedispatch = yield* orch
@@ -304,20 +317,64 @@ describe("Orchestrator MCP endpoint", () => {
         const stale = yield* Effect.promise(() => client.callTool("list_bots", {}));
         expect(stale.error?.message).toContain("no longer active");
 
-        // @reviewer's run ended without reporting, so the task asks for a human look
+        // @reviewer's run ended without saying anything, so the task asks for a human look
         if (Predicate.isNotUndefined(reviewerRun)) yield* orch.waitTask(reviewerRun);
         const settled = yield* orch.getWorkTask(task.id);
         expect(settled.status).toBe("in_review");
         expect(settled.activity.at(-1)).toMatchObject({
           _tag: "Note",
           actor: { _tag: "System" },
-          text: `Run ${reviewerRun} finished without a status report; review its output.`,
+          text: `Run ${reviewerRun} finished without an answer.`,
         });
       } finally {
         yield* Effect.promise(() => dispose());
       }
     });
 
+    await Effect.runPromise(Effect.scoped(program));
+  });
+
+  it("returns the other bot's answer from delegate_work_task by default", async () => {
+    const adapter = HarnessAdapter.of({
+      runTurn: (request) =>
+        request.target._tag === "Claude"
+          ? Stream.never
+          : Stream.make(
+              TextDelta.make({ text: "Looks good, ship it." }),
+              TurnCompleted.make({ sessionId: decodeSessionId("s") }),
+            ).pipe(Stream.onStart(Effect.sleep("20 millis"))),
+    });
+    const program = Effect.gen(function* () {
+      const ctx = yield* Layer.build(
+        Orchestrator.layer.pipe(
+          Layer.provide(OrchestratorStore.layerMemory),
+          Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
+          Layer.provide(Layer.succeed(OrchestratorMcpUrl, mcpUrl)),
+        ),
+      );
+      const orch = Context.get(ctx, Orchestrator);
+      yield* orch.registerProject(project);
+      yield* orch.registerBot(lead);
+      yield* orch.registerBot(reviewer);
+      const task = yield* orch.createWorkTask(
+        { projectId: project.id, title: "Review it" },
+        UserActor.make({}),
+      );
+      const leadRun = yield* orch.delegateTask({
+        botId: lead.id,
+        prompt: Schema.decodeUnknownSync(NonBlankString)("Go"),
+      });
+      const { handler, dispose } = makeWebHandler(Layer.succeedContext(ctx));
+      yield* Effect.addFinalizer(() => Effect.promise(() => dispose()));
+      const client = yield* Effect.promise(() => connect(handler, leadRun));
+      const answer = yield* Effect.promise(() =>
+        client.callTool("delegate_work_task", { workTaskId: task.id, botId: reviewer.id }),
+      );
+      expect(toolText(answer.result)).toEqual({
+        isError: false,
+        text: `reviewer on ${task.id}: Done\n[in_review] Looks good, ship it.`,
+      });
+    });
     await Effect.runPromise(Effect.scoped(program));
   });
 });

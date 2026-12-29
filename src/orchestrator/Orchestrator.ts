@@ -4,6 +4,7 @@ import {
   Clock,
   Context,
   Deferred,
+  Duration,
   Effect,
   Exit,
   FiberMap,
@@ -20,7 +21,7 @@ import {
   Struct,
 } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "../harness/HarnessAdapter.ts";
-import { botSettings, settingsOfRole } from "./roles.ts";
+import { settingsOfRole } from "./roles.ts";
 import {
   ORCHESTRATOR_MCP_SERVER_NAME,
   ORCHESTRATOR_MCP_TOOLS,
@@ -37,6 +38,7 @@ import {
   type HarnessTarget,
   type McpServerSpec,
   type SessionId,
+  type SessionSetup,
   type TurnRequest,
 } from "../harness/schema.ts";
 import {
@@ -47,6 +49,9 @@ import {
   ApprovalResolved,
   AutoTurnLimitReached,
   BotBusy,
+  BotNotesChanged,
+  BotSaved,
+  MAX_BOT_NOTES,
   BotMessageDelivered,
   BotMessageQueued,
   BotNotFound,
@@ -83,6 +88,7 @@ import {
   TaskRecord,
   TaskRunning,
   TaskTextDelta,
+  TaskSubagentUpdated,
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
@@ -98,6 +104,7 @@ import {
   WorkTaskSessionOwner,
   WorkTaskStatusChangedActivity,
   WorkTaskUpdated,
+  BotActor,
   type BotMessageDelivery,
   type BotSettings,
   type ChatSessionOwner,
@@ -108,6 +115,7 @@ import {
   type CreateWorkTaskInput,
   type DelegateTaskInput,
   type DispatchWorkTaskInput,
+  type SessionChoice,
   type OrchestratorEvent,
   type ProjectConfig,
   type ProjectId,
@@ -115,6 +123,7 @@ import {
   type SendToChatSessionInput,
   type TaskOwner,
   type TaskState,
+  type BotNotesEdit,
   type UpdateBotInput,
   type UpdateChatSessionInput,
   type UpdateWorkTaskInput,
@@ -143,13 +152,25 @@ const buildWorkTaskPrompt = (workTask: WorkTask, note: string | undefined): stri
   sections.push(
     [
       `Instructions:`,
-      `- Report progress on "${workTask.id}" with the \`update_work_task\` tool (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"): add short \`note\`s at milestones and keep \`details\` as your current full report.`,
-      `- When finished, set status "in_review" if a human should look at the result, otherwise "done". If you are stuck, set "blocked" with a note explaining why.`,
-      `- Your chat reply must be one or two lines, e.g. "Finished <what> — see ${workTask.id} for details." Put everything else in the task, not the chat.`,
+      `- Your final reply is saved as the report on "${workTask.id}" and returned to whoever assigned it, so make it complete and self-contained. If you hand this task to another bot, its answer becomes the report instead; to replace that, write \`details\` with \`update_work_task\`.`,
+      `- The task moves to "in_review" when you finish. Only if another status fits better ("done", or "blocked" with a note saying why), set it with \`update_work_task\` (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"). That tool never changes the project, so it is fine in plan (read-only) mode.`,
     ].join("\n"),
   );
   return sections.join("\n\n");
 };
+
+/**
+ * What a turn starts with if its conversation hasn't seen the bot's notes as they
+ * are now. Sent with the message, as changing the system prompt mid-conversation
+ * would make the harness reprocess all of it.
+ */
+const withNotes = (prompt: string, notes: string, seen: string | undefined): string =>
+  [
+    Predicate.isUndefined(seen) ? "[Your Notes]" : "[Your Notes, changed since you last saw them]",
+    `These outlive this conversation; you and the user both edit them. When you learn something worth knowing next time (a preference, a convention, a decision, work left open), save it with \`update_notes\` (MCP server "${ORCHESTRATOR_MCP_SERVER_NAME}"). That replaces the whole text, up to ${MAX_BOT_NOTES} characters, never changes the project, and is fine in plan (read-only) mode.`,
+    notes.trim().length > 0 ? notes.trim() : "(empty)",
+    `[Message]\n${prompt}`,
+  ].join("\n\n");
 
 /**
  * Pure application of a progress report to a work task, appending activity
@@ -218,38 +239,53 @@ const latestDispatch = (workTask: WorkTask) =>
   );
 
 /**
- * When a dispatched run ends but the task still says `in_progress`, the bot
- * never reported a result. Say so on the task instead of leaving it stuck.
+ * Closes out a task whose current run just ended: the final answer becomes the
+ * report unless the bot wrote one itself, and a task still `in_progress` moves on.
  */
 const settleAfterRun = (
   workTask: WorkTask,
   runId: TaskId,
   outcome: TaskState,
+  botWroteReport: boolean,
   now: number,
 ): Option.Option<WorkTask> => {
   const latest = latestDispatch(workTask);
-  if (workTask.status !== "in_progress" || Option.isNone(latest) || latest.value.runId !== runId) {
-    return Option.none();
-  }
-  const settled = Match.type<TaskState>().pipe(
+  if (Option.isNone(latest) || latest.value.runId !== runId) return Option.none();
+  const system = SystemActor.make({});
+  const inProgress = workTask.status === "in_progress";
+  const blocked = (note: string) =>
+    inProgress
+      ? Option.some(
+          applyWorkTaskUpdate(workTask, { id: workTask.id, status: "blocked", note }, system, now),
+        )
+      : Option.none<WorkTask>();
+  return Match.type<TaskState>().pipe(
     Match.tags({
-      Done: () => ({
-        to: "in_review" as const,
-        text: `Run ${runId} finished without a status report; review its output.`,
-      }),
-      Failed: (s) => ({ to: "blocked" as const, text: `Run ${runId} failed: ${s.error}` }),
-      Cancelled: () => ({ to: "blocked" as const, text: `Run ${runId} was cancelled.` }),
+      Done: (s) => {
+        const answer = finalAnswer(s);
+        const details = botWroteReport || answer.length === 0 ? workTask.details : answer;
+        if (!inProgress) {
+          return details === workTask.details
+            ? Option.none<WorkTask>()
+            : Option.some(applyWorkTaskUpdate(workTask, { id: workTask.id, details }, system, now));
+        }
+        const update = { id: workTask.id, status: "in_review" as const, details };
+        return Option.some(
+          applyWorkTaskUpdate(
+            workTask,
+            botWroteReport || answer.length > 0
+              ? update
+              : { ...update, note: `Run ${runId} finished without an answer.` },
+            system,
+            now,
+          ),
+        );
+      },
+      Failed: (s) => blocked(`Run ${runId} failed: ${s.error}`),
+      Cancelled: () => blocked(`Run ${runId} was cancelled.`),
     }),
-    Match.option,
+    Match.orElse(() => Option.none<WorkTask>()),
   )(outcome);
-  return Option.map(settled, ({ to, text }) =>
-    applyWorkTaskUpdate(
-      workTask,
-      { id: workTask.id, status: to, note: text },
-      SystemActor.make({}),
-      now,
-    ),
-  );
 };
 
 const withSessionId = (target: HarnessTarget, sessionId: SessionId): HarnessTarget =>
@@ -297,6 +333,10 @@ const orchestratorMcpServer = (url: NonBlankString, runId: TaskId): McpServerSpe
   trustedTools: [...ORCHESTRATOR_MCP_TOOLS],
 });
 
+/** A worker loads what its role says; a conversation you hold gets your whole setup. */
+const setupFor = (owner: ChatSessionOwner, settings: BotSettings): SessionSetup =>
+  owner._tag === "WorkTask" ? settings.workerSetup : "full";
+
 const buildTurnRequest = (
   session: ChatSession,
   prompt: NonBlankString,
@@ -308,6 +348,7 @@ const buildTurnRequest = (
         prompt,
         cwd: session.cwd,
         mode: session.mode,
+        setup: session.setup,
         mcpServers,
         systemPrompt: session.systemPrompt,
       }
@@ -316,6 +357,7 @@ const buildTurnRequest = (
         prompt,
         cwd: session.cwd,
         mode: session.mode,
+        setup: session.setup,
         mcpServers,
       };
 
@@ -335,10 +377,32 @@ export const MaxAutoBotTurns = Context.Reference<number>(
   { defaultValue: () => 10 },
 );
 
+/**
+ * How long a bot's `delegateAndWait` holds its turn open before the result goes
+ * to its inbox instead. Must stay below what every harness allows a tool call:
+ * Antigravity gives up after 3 minutes, and offers no setting for it.
+ */
+export const MaxDelegationWait = Context.Reference<Duration.Duration>(
+  "clankerscode/orchestrator/MaxDelegationWait",
+  { defaultValue: () => Duration.seconds(150) },
+);
+
+interface DelegationResult {
+  readonly outcome: "Done" | "Failed" | "Cancelled";
+  readonly summary: string;
+}
+
+/** What a waiting bot gets back. `StillRunning` results arrive in its inbox later. */
+export type DelegationReply =
+  | ({ readonly _tag: "Finished"; readonly workTask: WorkTask } & DelegationResult)
+  | { readonly _tag: "StillRunning"; readonly workTask: WorkTask };
+
 interface DelegationCallback {
   readonly callerBotId: BotId;
   readonly callerChatSessionId: ChatSessionId | undefined;
   readonly workTaskId: WorkTaskId;
+  /** Set while the caller's turn is still waiting; without it the result goes to the inbox. */
+  readonly waiter: Deferred.Deferred<DelegationResult> | undefined;
 }
 
 type BotInboxItem =
@@ -375,7 +439,7 @@ const formatInboxPrompt = (
     Match.type<BotInboxItem>().pipe(
       Match.tagsExhaustive({
         DelegationCompleted: (d) =>
-          `- [Delegation ${d.outcome}] ${botLabel(d.fromBotId)} finished ${d.workTaskId} (run ${d.runId}): ${d.summary} Call get_work_task("${d.workTaskId}") if you need full details.`,
+          `- [Delegation ${d.outcome}] ${botLabel(d.fromBotId)} finished ${d.workTaskId} (run ${d.runId}): ${clip(d.summary, MAX_INBOX_SUMMARY)} Call get_work_task("${d.workTaskId}") if you need full details.`,
         PeerMessage: (m) =>
           Predicate.isNotUndefined(m.workTaskId)
             ? `- [Message from ${botLabel(m.fromBotId)} on ${m.workTaskId}] ${m.text}`
@@ -390,7 +454,7 @@ const summarizeDelegationOutcome = (
   state: TerminalTaskState,
   runId: TaskId,
   workTask: WorkTask | undefined,
-): { readonly outcome: "Done" | "Failed" | "Cancelled"; readonly summary: string } => {
+): DelegationResult => {
   const statusTag = Predicate.isNotUndefined(workTask) ? `[${workTask.status}] ` : "";
   // Only consider notes posted after this run's Dispatched entry so stale notes never leak.
   const latestNote = Predicate.isNotUndefined(workTask)
@@ -401,21 +465,20 @@ const summarizeDelegationOutcome = (
         );
         const sinceDispatch = Option.isSome(dispatchIdx)
           ? workTask.activity.slice(dispatchIdx.value + 1)
-          : workTask.activity;
+          : [];
         return Arr.findLast(
           sinceDispatch,
-          (e): e is typeof WorkTaskNoteActivity.Type => e._tag === "Note",
+          (e): e is typeof WorkTaskNoteActivity.Type =>
+            e._tag === "Note" && e.actor._tag !== "System",
         );
       })()
     : Option.none<typeof WorkTaskNoteActivity.Type>();
   const noteText = Option.isSome(latestNote) ? latestNote.value.text : undefined;
   return Match.type<TerminalTaskState>().pipe(
     Match.tagsExhaustive({
-      Done: () => ({
+      Done: (s) => ({
         outcome: "Done" as const,
-        summary: Predicate.isNotUndefined(noteText)
-          ? `${statusTag}${noteText}`
-          : `${statusTag}Completed.`,
+        summary: `${statusTag}${finalAnswer(s) || (noteText ?? "Completed.")}`,
       }),
       Failed: (s) => ({
         outcome: "Failed" as const,
@@ -477,15 +540,39 @@ const makeCancelledState = (
     ? TaskCancelled.make({ prompt, output, sessionId: session.value })
     : TaskCancelled.make({ prompt, output });
 
+const MAX_INBOX_SUMMARY = 4000;
+
+const clip = (text: string, max: number): string =>
+  text.length > max ? `${text.slice(0, max)}… (cut short)` : text;
+
+/** A run's text so far, and where the text after its last tool call starts. */
+interface Reply {
+  readonly output: string;
+  readonly answerStart: number;
+  readonly toolSinceText: boolean;
+}
+
+const appendText = (reply: Reply, text: string): Reply => {
+  const startsAnswer = reply.toolSinceText && text.trim().length > 0;
+  return {
+    output: `${reply.output}${text}`,
+    answerStart: startsAnswer ? reply.output.length : reply.answerStart,
+    toolSinceText: reply.toolSinceText && !startsAnswer,
+  };
+};
+
+const finalAnswer = (state: typeof TaskDone.Type): string =>
+  state.output.slice(state.answerStart).trim();
+
 const makeDoneState = (
   prompt: NonBlankString,
-  output: string,
+  { output, answerStart }: Reply,
   sessionId: SessionId,
   costUsd: number | undefined,
 ) =>
   Predicate.isNotUndefined(costUsd)
-    ? TaskDone.make({ prompt, output, sessionId, costUsd })
-    : TaskDone.make({ prompt, output, sessionId });
+    ? TaskDone.make({ prompt, output, answerStart, sessionId, costUsd })
+    : TaskDone.make({ prompt, output, answerStart, sessionId });
 
 const taskOwnerForSession = (session: ChatSession): TaskOwner =>
   Match.type<ChatSessionOwner>().pipe(
@@ -526,6 +613,11 @@ export class Orchestrator extends Context.Service<
     readonly resetBotSession: (botId: BotId) => Effect.Effect<void, OrchestratorError>;
     /** Its sessions take the new model from their next turn. */
     readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotConfig, OrchestratorError>;
+    /**
+     * Replaces the notes of the bot running `runId`. If they changed since its
+     * conversation saw them, fails with the current text, which then counts as seen.
+     */
+    readonly updateNotes: (runId: TaskId, notes: string) => Effect.Effect<void, OrchestratorError>;
     /** Removes the bot with its sessions and runs, and unassigns its tasks. Refused mid-turn. */
     readonly removeBot: (botId: BotId) => Effect.Effect<void, OrchestratorError>;
     /** One-off chats only. */
@@ -555,6 +647,15 @@ export class Orchestrator extends Context.Service<
       input: DispatchWorkTaskInput,
       actor: WorkTaskActor,
     ) => Effect.Effect<{ readonly workTask: WorkTask; readonly taskId: TaskId }, OrchestratorError>;
+    /**
+     * `dispatchWorkTask` on behalf of a bot that keeps its turn open for the
+     * result. After `MaxDelegationWait`, or if the wait is interrupted, the
+     * result goes to the bot's inbox instead; the run itself carries on.
+     */
+    readonly delegateAndWait: (
+      input: DispatchWorkTaskInput,
+      callerBotId: BotId,
+    ) => Effect.Effect<DelegationReply, OrchestratorError>;
     readonly getBot: (botId: BotId) => Effect.Effect<BotConfig, OrchestratorError>;
     readonly delegateTask: (input: DelegateTaskInput) => Effect.Effect<TaskId, OrchestratorError>;
     readonly sendBotMessage: (
@@ -584,21 +685,6 @@ export class Orchestrator extends Context.Service<
         );
         const botsById = new Map<BotId, BotConfig>(snapshot.bots.map((b) => [b.id, b]));
         const initialRoles = new Map<RoleId, Role>(snapshot.roles.map((r) => [r.id, r]));
-        /** Fresh sessions every run: the work isn't carried over, so its session can go. */
-        const runsFresh = (bot: BotConfig | undefined, roles: ReadonlyMap<RoleId, Role>) =>
-          Predicate.isNotUndefined(bot) &&
-          Option.exists(botSettings(bot, roles), (s) => s.sessionScope === "per_run");
-        /**
-         * A fresh-every-run session only ever hosts the one run. One with more runs
-         * was kept on purpose before its role turned per_run, so it isn't archived.
-         */
-        const singleRunSession = (sessionId: ChatSessionId, tasks: Iterable<TaskRecord>) => {
-          let runs = 0;
-          for (const t of tasks) {
-            if (t.owner.chatSessionId === sessionId) runs++;
-          }
-          return runs <= 1;
-        };
         const initialTasks = new Map<TaskId, TaskRecord>();
         const interruptedRunIds: Array<TaskId> = [];
         for (const task of snapshot.tasks) {
@@ -616,23 +702,6 @@ export class Orchestrator extends Context.Service<
             yield* store.saveTask(interrupted);
             initialTasks.set(task.id, interrupted);
             interruptedRunIds.push(task.id);
-            if (
-              task.owner._tag === "Bot" &&
-              Predicate.isNotUndefined(task.owner.chatSessionId) &&
-              runsFresh(botsById.get(task.owner.botId), initialRoles) &&
-              singleRunSession(task.owner.chatSessionId, snapshot.tasks)
-            ) {
-              const orphaned = initialSessions.get(task.owner.chatSessionId);
-              if (Predicate.isNotUndefined(orphaned) && !orphaned.archived) {
-                const archived = ChatSession.make({
-                  ...orphaned,
-                  archived: true,
-                  updatedAt: yield* Clock.currentTimeMillis,
-                });
-                yield* store.saveChatSession(archived);
-                initialSessions.set(archived.id, archived);
-              }
-            }
           } else {
             initialTasks.set(task.id, task);
           }
@@ -660,6 +729,14 @@ export class Orchestrator extends Context.Service<
           new Map(),
         );
         const delegatedByRef = yield* Ref.make<ReadonlyMap<TaskId, DelegationCallback>>(new Map());
+        /** Runs this bot handed out no longer report back to it. */
+        const dropCallbacksTo = (botId: BotId) =>
+          Ref.update(
+            delegatedByRef,
+            (m) => new Map(Array.from(m).filter(([, cb]) => cb.callerBotId !== botId)),
+          );
+        /** Runs whose bot wrote its own task report, so the final answer must not replace it. */
+        const reportedRunsRef = yield* Ref.make<ReadonlySet<TaskId>>(new Set());
         const projectAutoTurnsRef = yield* Ref.make<ReadonlyMap<ProjectId, number>>(new Map());
         const finalizedTasksRef = yield* Ref.make<ReadonlySet<TaskId>>(new Set());
         /**
@@ -682,6 +759,7 @@ export class Orchestrator extends Context.Service<
           PubSub.unbounded<OrchestratorEvent>(),
           PubSub.shutdown,
         );
+        const maxDelegationWait = yield* MaxDelegationWait;
         const fibers = yield* FiberMap.make<TaskId>();
         const backgroundFibers = yield* FiberSet.make<void, never>();
 
@@ -892,6 +970,7 @@ export class Orchestrator extends Context.Service<
           readonly target: HarnessTarget;
           readonly cwd: NonBlankString;
           readonly mode: BotSettings["mode"];
+          readonly setup: SessionSetup;
           readonly systemPrompt: NonBlankString | undefined;
         }) {
           const seq = yield* nextChatSessionCounter;
@@ -905,6 +984,7 @@ export class Orchestrator extends Context.Service<
                 target: params.target,
                 cwd: params.cwd,
                 mode: params.mode,
+                setup: params.setup,
                 systemPrompt: params.systemPrompt,
                 archived: false,
                 createdAt: now,
@@ -917,6 +997,7 @@ export class Orchestrator extends Context.Service<
                 target: params.target,
                 cwd: params.cwd,
                 mode: params.mode,
+                setup: params.setup,
                 archived: false,
                 createdAt: now,
                 updatedAt: now,
@@ -946,6 +1027,7 @@ export class Orchestrator extends Context.Service<
             target: withoutSessionId(input.target),
             cwd: project.cwd,
             mode: input.mode,
+            setup: "full",
             systemPrompt: input.systemPrompt,
           });
         });
@@ -1004,6 +1086,30 @@ export class Orchestrator extends Context.Service<
           );
         }, sessionLock.withPermits(1));
 
+        /** Saves `f(session)`, from its latest copy; nothing if the session is gone. */
+        const modifyChatSession = Effect.fnUntraced(function* (
+          id: ChatSessionId,
+          f: (current: ChatSession) => ChatSession,
+        ) {
+          const now = yield* Clock.currentTimeMillis;
+          const updated = yield* Ref.modify(chatSessionsRef, (m) => {
+            const current = m.get(id);
+            if (Predicate.isUndefined(current)) return [Option.none<ChatSession>(), m] as const;
+            const session = ChatSession.make({ ...f(current), updatedAt: now });
+            return [Option.some(session), new Map(m).set(id, session)] as const;
+          });
+          if (Option.isSome(updated)) yield* commitChatSession(updated.value);
+        });
+
+        const markNotesSeen = (id: ChatSessionId | undefined, notesSeen: string) =>
+          Predicate.isUndefined(id)
+            ? Effect.void
+            : modifyChatSession(id, (current) => ({ ...current, notesSeen }));
+
+        /** Has the conversation's next turn send the notes again. */
+        const forgetNotesSeen = (id: ChatSessionId) =>
+          modifyChatSession(id, Struct.omit(["notesSeen"]));
+
         /** How a bot runs right now: its own settings, or its shared role's as they are now. */
         const settingsFor = Effect.fnUntraced(function* (bot: BotConfig) {
           const roles = yield* Ref.get(rolesRef);
@@ -1031,8 +1137,10 @@ export class Orchestrator extends Context.Service<
           settings: BotSettings,
         ) {
           const target = retarget(session.target, bot.target);
+          const setup = setupFor(session.owner, settings);
           if (
             session.mode === settings.mode &&
+            session.setup === setup &&
             session.systemPrompt === settings.systemPrompt &&
             target === session.target
           ) {
@@ -1041,8 +1149,15 @@ export class Orchestrator extends Context.Service<
           // A turn in flight still reports its harness session for the target it began with.
           if ((yield* Ref.get(activeSessionTasksRef)).has(session.id)) return session;
           const base = {
-            ...Struct.omit(session, ["systemPrompt"]),
+            // Without its harness session it starts afresh, so it has yet to see the notes.
+            ...Struct.omit(
+              session,
+              Predicate.isUndefined(target.sessionId)
+                ? ["systemPrompt", "notesSeen"]
+                : ["systemPrompt"],
+            ),
             mode: settings.mode,
+            setup,
             target,
             updatedAt: yield* Clock.currentTimeMillis,
           };
@@ -1062,51 +1177,45 @@ export class Orchestrator extends Context.Service<
           return yield* withSettings(session, bot, yield* settingsFor(bot));
         });
 
+        /** The bot's session for a turn: see `SessionChoice`. Without a work task, its own conversation. */
         const resolveSessionForBot = Effect.fnUntraced(function* (
           bot: BotConfig,
           cwd: NonBlankString,
           workTaskId?: WorkTaskId,
+          choice: SessionChoice = "resume",
         ) {
-          const sessions = Array.from((yield* Ref.get(chatSessionsRef)).values());
-          const findReusable = (predicate: (s: ChatSession) => boolean) =>
-            Arr.findLast(sessions, (s) => !s.archived && predicate(s));
-
           const settings = yield* settingsFor(bot);
-          const reusable = Match.value(settings.sessionScope).pipe(
-            Match.when("per_run", () => Option.none<ChatSession>()),
-            Match.when("persistent", () =>
-              findReusable((s) => s.owner._tag === "Bot" && s.owner.botId === bot.id),
-            ),
-            Match.when("per_task", () =>
-              Predicate.isNotUndefined(workTaskId)
-                ? findReusable(
-                    (s) =>
-                      s.owner._tag === "WorkTask" &&
-                      s.owner.botId === bot.id &&
-                      s.owner.workTaskId === workTaskId,
-                  )
-                : findReusable((s) => s.owner._tag === "Bot" && s.owner.botId === bot.id),
-            ),
-            Match.exhaustive,
-          );
+          const allocate = (owner: ChatSessionOwner) =>
+            allocateChatSession({
+              projectId: bot.projectId,
+              owner,
+              target: withoutSessionId(bot.target),
+              cwd,
+              mode: settings.mode,
+              setup: setupFor(owner, settings),
+              systemPrompt: settings.systemPrompt,
+            });
 
-          if (Option.isSome(reusable)) {
-            return yield* withSettings(reusable.value, bot, settings);
+          if (choice === "new" && Predicate.isNotUndefined(workTaskId)) {
+            return yield* allocate(WorkTaskSessionOwner.make({ botId: bot.id, workTaskId }));
           }
 
-          const owner: ChatSessionOwner =
-            Predicate.isNotUndefined(workTaskId) && settings.sessionScope !== "persistent"
-              ? WorkTaskSessionOwner.make({ botId: bot.id, workTaskId })
-              : BotSessionOwner.make({ botId: bot.id });
-
-          return yield* allocateChatSession({
-            projectId: bot.projectId,
-            owner,
-            target: withoutSessionId(bot.target),
-            cwd,
-            mode: settings.mode,
-            systemPrompt: settings.systemPrompt,
-          });
+          const open = Array.from((yield* Ref.get(chatSessionsRef)).values()).filter(
+            (s) => !s.archived,
+          );
+          const worker = Arr.findLast(
+            open,
+            (s) =>
+              s.owner._tag === "WorkTask" &&
+              s.owner.botId === bot.id &&
+              s.owner.workTaskId === workTaskId,
+          );
+          const reusable = Option.orElse(worker, () =>
+            Arr.findLast(open, (s) => s.owner._tag === "Bot" && s.owner.botId === bot.id),
+          );
+          return Option.isSome(reusable)
+            ? yield* withSettings(reusable.value, bot, settings)
+            : yield* allocate(BotSessionOwner.make({ botId: bot.id }));
         });
 
         const commitWorkTask = Effect.fnUntraced(function* (workTask: WorkTask) {
@@ -1131,14 +1240,17 @@ export class Orchestrator extends Context.Service<
             },
           );
 
-        /** Moves on any task whose current run just ended without the bot reporting a result. */
+        /** Settles any task whose current run just ended. */
         const settleWorkTasksForRun = Effect.fnUntraced(function* (runId: TaskId) {
           const run = (yield* Ref.get(tasksRef)).get(runId);
           if (Predicate.isUndefined(run) || !isTerminalTaskState(run.state)) return;
           const workTaskIds = Array.from((yield* Ref.get(workTasksRef)).keys());
+          const botWroteReport = (yield* Ref.get(reportedRunsRef)).has(runId);
           const now = yield* Clock.currentTimeMillis;
           yield* Effect.forEach(workTaskIds, (id) =>
-            modifyWorkTask(id, (latest) => settleAfterRun(latest, runId, run.state, now)).pipe(
+            modifyWorkTask(id, (latest) =>
+              settleAfterRun(latest, runId, run.state, botWroteReport, now),
+            ).pipe(
               Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: commitWorkTask })),
             ),
           );
@@ -1187,6 +1299,14 @@ export class Orchestrator extends Context.Service<
               reason: new WorkTaskNotFound({ workTaskId: input.id }),
             });
           }
+          if (actor._tag === "Bot" && Predicate.isNotUndefined(input.details)) {
+            const runId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
+            const current = latestDispatch(updated.value);
+            // Only its own task: a report on another one doesn't replace this run's answer.
+            if (Option.isSome(current) && current.value.runId === runId) {
+              yield* Ref.update(reportedRunsRef, (runs) => new Set(runs).add(current.value.runId));
+            }
+          }
           yield* commitWorkTask(updated.value);
           return updated.value;
         });
@@ -1202,16 +1322,56 @@ export class Orchestrator extends Context.Service<
           return found;
         });
 
+        const commitBot = Effect.fnUntraced(function* (bot: BotConfig) {
+          yield* store.saveBot(bot);
+          yield* mapSet(botsRef, bot.id, bot);
+          yield* PubSub.publish(pubsub, BotSaved.make({ bot }));
+        }, Effect.uninterruptible);
+
+        const editedNotes = Effect.fnUntraced(function* (bot: BotConfig, edit: BotNotesEdit) {
+          if (bot.notes !== edit.before) {
+            return yield* new OrchestratorError({
+              reason: new BotNotesChanged({ botId: bot.id, current: bot.notes }),
+            });
+          }
+          return edit.after;
+        });
+
         const updateBot = Effect.fn("Orchestrator.updateBot")(function* (input: UpdateBotInput) {
           const bot = yield* getBot(input.botId);
+          const notes = Predicate.isUndefined(input.notes)
+            ? bot.notes
+            : yield* editedNotes(bot, input.notes);
           const updated = BotConfig.make({
             ...bot,
             name: input.name,
             target: withoutSessionId(input.target),
+            notes,
           });
-          yield* store.saveBot(updated);
-          yield* mapSet(botsRef, bot.id, updated);
+          yield* commitBot(updated);
           return updated;
+        }, sessionLock.withPermits(1));
+
+        const updateNotes = Effect.fn("Orchestrator.updateNotes")(function* (
+          runId: TaskId,
+          notes: string,
+        ) {
+          const { owner } = yield* getTask(runId);
+          if (owner._tag !== "Bot") {
+            return yield* new OrchestratorError({ reason: new TaskNotFound({ taskId: runId }) });
+          }
+          const bot = yield* getBot(owner.botId);
+          const session = Predicate.isUndefined(owner.chatSessionId)
+            ? undefined
+            : (yield* Ref.get(chatSessionsRef)).get(owner.chatSessionId);
+          const edit = { before: session?.notesSeen ?? "", after: notes };
+          yield* editedNotes(bot, edit).pipe(
+            Effect.tapError(() => markNotesSeen(owner.chatSessionId, bot.notes)),
+          );
+          yield* commitBot(BotConfig.make({ ...bot, notes })).pipe(
+            Effect.andThen(markNotesSeen(owner.chatSessionId, notes)),
+            Effect.uninterruptible,
+          );
         }, sessionLock.withPermits(1));
 
         /** A run matching `ranHere` that hasn't fully finished yet. */
@@ -1265,10 +1425,7 @@ export class Orchestrator extends Context.Service<
               yield* mapDelete(botsRef, botId);
               yield* mapDelete(botInboxRef, botId);
               // Runs it handed out no longer report back to it.
-              yield* Ref.update(
-                delegatedByRef,
-                (m) => new Map(Array.from(m).filter(([, cb]) => cb.callerBotId !== botId)),
-              );
+              yield* dropCallbacksTo(botId);
               yield* Ref.update(
                 chatSessionsRef,
                 (m) => new Map(Array.from(m).filter(([id]) => !sessionIds.has(id))),
@@ -1427,7 +1584,30 @@ export class Orchestrator extends Context.Service<
           assignedBotId: BotId | undefined,
           prompt: NonBlankString,
         ) {
-          const outputRef = yield* Ref.make("");
+          const bot = Predicate.isUndefined(assignedBotId)
+            ? undefined
+            : (yield* Ref.get(botsRef)).get(assignedBotId);
+          const mcpServers =
+            Predicate.isNotUndefined(mcpUrl) && Predicate.isNotUndefined(assignedBotId)
+              ? [orchestratorMcpServer(mcpUrl, taskId)]
+              : [];
+          /**
+           * The bot's notes, if this turn should carry them: they're news to the conversation,
+           * and either say something or can be filled in. A slash command must come first in
+           * its message, so there they wait for the next turn.
+           */
+          const sentNotes =
+            Predicate.isNotUndefined(bot) &&
+            bot.notes !== chatSession.notesSeen &&
+            (bot.notes.length > 0 || mcpServers.length > 0) &&
+            !prompt.startsWith("/")
+              ? bot.notes
+              : undefined;
+          const replyRef = yield* Ref.make<Reply>({
+            output: "",
+            answerStart: 0,
+            toolSinceText: false,
+          });
           const sessionRef = yield* Ref.make(Option.fromUndefinedOr(chatSession.target.sessionId));
           const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingApproval>>(
             new Map(),
@@ -1487,34 +1667,26 @@ export class Orchestrator extends Context.Service<
               SessionReady: (e) =>
                 Effect.gen(function* () {
                   yield* Ref.set(sessionRef, Option.some(e.sessionId));
-                  const now = yield* Clock.currentTimeMillis;
-                  const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
-                    const current = m.get(chatSession.id);
-                    if (Predicate.isUndefined(current)) {
-                      return [Option.none<ChatSession>(), m] as const;
-                    }
-                    const nextSession = ChatSession.make({
-                      ...current,
-                      target: withSessionId(current.target, e.sessionId),
-                      updatedAt: now,
-                    });
-                    const next = new Map(m);
-                    next.set(chatSession.id, nextSession);
-                    return [Option.some(nextSession), next] as const;
+                  yield* modifyChatSession(chatSession.id, (current) => {
+                    const target = withSessionId(current.target, e.sessionId);
+                    return Predicate.isUndefined(sentNotes)
+                      ? { ...current, target }
+                      : { ...current, target, notesSeen: sentNotes };
                   });
-                  if (Option.isSome(updatedSession)) {
-                    yield* commitChatSession(updatedSession.value);
-                  }
                 }),
               TextDelta: (e) =>
                 Effect.gen(function* () {
-                  yield* Ref.update(outputRef, (s) => `${s}${e.text}`);
+                  yield* Ref.update(replyRef, (reply) => appendText(reply, e.text));
                   yield* PubSub.publish(pubsub, TaskTextDelta.make({ taskId, text: e.text }));
                 }),
               ToolStarted: (e) =>
-                PubSub.publish(
-                  pubsub,
-                  TaskToolStarted.make({ taskId, toolCallId: e.toolCallId, name: e.name }),
+                Ref.update(replyRef, (reply) => ({ ...reply, toolSinceText: true })).pipe(
+                  Effect.andThen(
+                    PubSub.publish(
+                      pubsub,
+                      TaskToolStarted.make({ taskId, toolCallId: e.toolCallId, name: e.name }),
+                    ),
+                  ),
                 ),
               ToolSucceeded: (e) =>
                 PubSub.publish(
@@ -1526,49 +1698,37 @@ export class Orchestrator extends Context.Service<
                   pubsub,
                   TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: false }),
                 ),
+              SubagentUpdated: (e) =>
+                PubSub.publish(pubsub, TaskSubagentUpdated.make({ taskId, subagent: e.subagent })),
               ContextUsageUpdated: (e) =>
-                Effect.gen(function* () {
-                  const now = yield* Clock.currentTimeMillis;
-                  const updatedSession = yield* Ref.modify(chatSessionsRef, (m) => {
-                    const current = m.get(chatSession.id);
-                    if (Predicate.isUndefined(current)) {
-                      return [Option.none<ChatSession>(), m] as const;
-                    }
-                    const nextSession = ChatSession.make({
-                      ...current,
-                      contextUsage: e.usage,
-                      updatedAt: now,
-                    });
-                    const next = new Map(m);
-                    next.set(chatSession.id, nextSession);
-                    return [Option.some(nextSession), next] as const;
-                  });
-                  if (Option.isSome(updatedSession)) {
-                    yield* commitChatSession(updatedSession.value);
-                  }
-                }),
+                modifyChatSession(chatSession.id, (current) => ({
+                  ...current,
+                  contextUsage: e.usage,
+                })),
+              ContextCompacted: () => forgetNotesSeen(chatSession.id),
               TurnCompleted: (e) =>
                 Effect.gen(function* () {
-                  const output = yield* Ref.get(outputRef);
+                  const reply = yield* Ref.get(replyRef);
                   yield* transitionTask(
                     taskId,
-                    makeDoneState(prompt, output, e.sessionId, e.costUsd),
+                    makeDoneState(prompt, reply, e.sessionId, e.costUsd),
                   );
                 }),
             }),
           );
 
-          const mcpServers =
-            Predicate.isNotUndefined(mcpUrl) && Predicate.isNotUndefined(assignedBotId)
-              ? [orchestratorMcpServer(mcpUrl, taskId)]
-              : [];
+          const sentPrompt = Predicate.isUndefined(sentNotes)
+            ? prompt
+            : yield* decodeNonBlank(withNotes(prompt, sentNotes, chatSession.notesSeen)).pipe(
+                Effect.orDie,
+              );
           yield* adapter
-            .runTurn(buildTurnRequest(chatSession, prompt, mcpServers), onApproval)
+            .runTurn(buildTurnRequest(chatSession, sentPrompt, mcpServers), onApproval)
             .pipe(
               Stream.runForEach(handleEvent),
               Effect.onExit((exit) =>
                 Effect.gen(function* () {
-                  const output = yield* Ref.get(outputRef);
+                  const { output } = yield* Ref.get(replyRef);
                   const session = yield* Ref.get(sessionRef);
                   if (Exit.isSuccess(exit)) {
                     yield* transitionTask(
@@ -1588,6 +1748,10 @@ export class Orchestrator extends Context.Service<
                       makeFailedState(prompt, formatFailureCause(exit.cause), output, session),
                     );
                   }
+                  // The harness may not have kept a message whose turn failed.
+                  if (Exit.isFailure(exit) && Predicate.isNotUndefined(sentNotes)) {
+                    yield* forgetNotesSeen(chatSession.id);
+                  }
                   yield* finalizeTaskRun(taskId, chatSession.id, assignedBotId);
                 }),
               ),
@@ -1597,7 +1761,7 @@ export class Orchestrator extends Context.Service<
 
         /**
          * Runs once per run after its adapter stream scope has closed (or in cancelTask fallback):
-         * releases busy locks, archives `per_run` sessions, wakes `waitTask` waiters, and drains inboxes.
+         * releases busy locks, wakes `waitTask` waiters, and drains inboxes.
          */
         const finalizeTaskRun = Effect.fnUntraced(function* (
           taskId: TaskId,
@@ -1633,23 +1797,6 @@ export class Orchestrator extends Context.Service<
           }
           if (Predicate.isNotUndefined(assignedBotId)) {
             yield* releaseBotTurn(assignedBotId, taskId);
-            const bot = (yield* Ref.get(botsRef)).get(assignedBotId);
-            if (
-              runsFresh(bot, yield* Ref.get(rolesRef)) &&
-              Predicate.isNotUndefined(chatSessionId) &&
-              singleRunSession(chatSessionId, (yield* Ref.get(tasksRef)).values())
-            ) {
-              const currentSession = (yield* Ref.get(chatSessionsRef)).get(chatSessionId);
-              if (Predicate.isNotUndefined(currentSession) && !currentSession.archived) {
-                const archived = ChatSession.make({
-                  ...currentSession,
-                  archived: true,
-                  updatedAt: yield* Clock.currentTimeMillis,
-                });
-                yield* commitChatSession(archived);
-                yield* mapSet(chatSessionsRef, chatSessionId, archived);
-              }
-            }
           }
 
           const record = (yield* Ref.get(tasksRef)).get(taskId);
@@ -1889,31 +2036,32 @@ export class Orchestrator extends Context.Service<
           record: TaskRecord,
           terminalState: TerminalTaskState,
         ) {
-          const callback = yield* Ref.modify(delegatedByRef, (m) => {
-            const found = m.get(record.id);
-            if (Predicate.isUndefined(found)) return [undefined, m] as const;
-            const next = new Map(m);
-            next.delete(record.id);
-            return [found, next] as const;
-          });
-
-          if (Predicate.isNotUndefined(callback) && record.owner._tag === "Bot") {
-            const workTask = (yield* Ref.get(workTasksRef)).get(callback.workTaskId);
-            const { outcome, summary } = summarizeDelegationOutcome(
-              terminalState,
-              record.id,
-              workTask,
-            );
-            yield* enqueueBotInbox(callback.callerBotId, {
-              _tag: "DelegationCompleted",
-              fromBotId: record.owner.botId,
-              workTaskId: callback.workTaskId,
-              runId: record.id,
-              targetSessionId: callback.callerChatSessionId,
-              outcome,
-              summary,
+          const pendingCallback = (yield* Ref.get(delegatedByRef)).get(record.id);
+          if (Predicate.isNotUndefined(pendingCallback) && record.owner._tag === "Bot") {
+            const workTask = (yield* Ref.get(workTasksRef)).get(pendingCallback.workTaskId);
+            const result = summarizeDelegationOutcome(terminalState, record.id, workTask);
+            // Answer the waiter before removing the callback: `stopWaiting` relies on it.
+            if (Predicate.isNotUndefined(pendingCallback.waiter)) {
+              yield* Deferred.succeed(pendingCallback.waiter, result);
+            }
+            const callback = yield* Ref.modify(delegatedByRef, (m) => {
+              const next = new Map(m);
+              next.delete(record.id);
+              return [m.get(record.id), next] as const;
             });
-            yield* scheduleDrainBotInbox(callback.callerBotId);
+            // Read again: the caller may have stopped waiting just now, or been cancelled.
+            if (Predicate.isNotUndefined(callback) && Predicate.isUndefined(callback.waiter)) {
+              yield* enqueueBotInbox(callback.callerBotId, {
+                _tag: "DelegationCompleted",
+                fromBotId: record.owner.botId,
+                workTaskId: callback.workTaskId,
+                runId: record.id,
+                targetSessionId: callback.callerChatSessionId,
+                outcome: result.outcome,
+                summary: result.summary,
+              });
+              yield* scheduleDrainBotInbox(callback.callerBotId);
+            }
           }
 
           if (record.owner._tag === "Bot" && terminalState._tag !== "Cancelled") {
@@ -1939,6 +2087,7 @@ export class Orchestrator extends Context.Service<
           prompt: NonBlankString,
           workTaskId?: WorkTaskId,
           delegatedBy?: DelegationCallback,
+          choice?: SessionChoice,
         ) {
           const bots = yield* Ref.get(botsRef);
           const bot = bots.get(botId);
@@ -1971,7 +2120,7 @@ export class Orchestrator extends Context.Service<
               });
             }
             const effectiveCwd = bot.cwd ?? project.cwd;
-            const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId);
+            const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId, choice);
             const taskId = yield* startSessionRun(chatSession, prompt, delegatedBy);
             yield* mapSet(projectAutoTurnsRef, bot.projectId, currentAutoTurns + 1);
             return taskId;
@@ -1979,7 +2128,7 @@ export class Orchestrator extends Context.Service<
 
           yield* mapSet(projectAutoTurnsRef, bot.projectId, 0);
           const effectiveCwd = bot.cwd ?? project.cwd;
-          const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId);
+          const chatSession = yield* resolveSessionForBot(bot, effectiveCwd, workTaskId, choice);
           return yield* startSessionRun(chatSession, prompt);
         }, sessionLock.withPermits(1));
 
@@ -2036,18 +2185,8 @@ export class Orchestrator extends Context.Service<
           }
           if (existing.owner._tag === "Bot") {
             const cancelledBotId = existing.owner.botId;
-            // Drop any pending child callbacks targeting this cancelled bot so it stays stopped.
-            yield* Ref.update(delegatedByRef, (m) => {
-              let changed = false;
-              const next = new Map(m);
-              for (const [childTaskId, cb] of m.entries()) {
-                if (cb.callerBotId === cancelledBotId) {
-                  next.delete(childTaskId);
-                  changed = true;
-                }
-              }
-              return changed ? next : m;
-            });
+            // Drop pending child callbacks targeting this cancelled bot so it stays stopped.
+            yield* dropCallbacksTo(cancelledBotId);
           }
           yield* FiberMap.remove(fibers, taskId);
           // Fallback if the fiber was interrupted before entering `onExit`.
@@ -2059,6 +2198,8 @@ export class Orchestrator extends Context.Service<
             existing.owner._tag === "Bot" ? existing.owner.botId : undefined,
           );
           if (existing.owner._tag === "Bot") {
+            // Again, for a handoff it was starting while being cancelled.
+            yield* dropCallbacksTo(existing.owner.botId);
             yield* mapDelete(botInboxRef, existing.owner.botId);
           }
         });
@@ -2066,9 +2207,10 @@ export class Orchestrator extends Context.Service<
         /** Serializes dispatches so the busy check, run start and assignment cannot interleave. */
         const dispatchLock = yield* Semaphore.make(1);
 
-        const dispatchWorkTask = Effect.fn("Orchestrator.dispatchWorkTask")(function* (
+        const dispatchWith = Effect.fnUntraced(function* (
           input: DispatchWorkTaskInput,
           actor: WorkTaskActor,
+          waiter: Deferred.Deferred<DelegationResult> | undefined,
         ) {
           const current = yield* getWorkTask(input.workTaskId);
           const bot = yield* getBot(input.botId);
@@ -2104,9 +2246,16 @@ export class Orchestrator extends Context.Service<
               callerBotId: actor.botId,
               callerChatSessionId,
               workTaskId: current.id,
+              waiter,
             };
           }
-          const taskId = yield* delegateBotTurn(input.botId, prompt, current.id, delegatedBy);
+          const taskId = yield* delegateBotTurn(
+            input.botId,
+            prompt,
+            current.id,
+            delegatedBy,
+            input.session,
+          );
           const now = yield* Clock.currentTimeMillis;
           const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
             Option.some(applyDispatch(latest, input.botId, taskId, actor, now)),
@@ -2122,8 +2271,60 @@ export class Orchestrator extends Context.Service<
           return { workTask: settled, taskId };
         }, dispatchLock.withPermits(1));
 
+        const dispatchWorkTask = Effect.fn("Orchestrator.dispatchWorkTask")(function* (
+          input: DispatchWorkTaskInput,
+          actor: WorkTaskActor,
+        ) {
+          return yield* dispatchWith(input, actor, undefined);
+        });
+
+        /**
+         * Sends the run's result to the caller's inbox instead of a waiter. False if the
+         * callback is gone: the waiter was already answered, or the caller was cancelled.
+         */
+        const stopWaiting = (runId: TaskId): Effect.Effect<boolean> =>
+          Ref.modify(delegatedByRef, (m) => {
+            const callback = m.get(runId);
+            if (Predicate.isUndefined(callback)) return [false, m] as const;
+            const next = new Map(m);
+            next.set(runId, { ...callback, waiter: undefined });
+            return [true, next] as const;
+          });
+
+        const delegateAndWait = Effect.fn("Orchestrator.delegateAndWait")(function* (
+          input: DispatchWorkTaskInput,
+          callerBotId: BotId,
+        ) {
+          const waiter = yield* Deferred.make<DelegationResult>();
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const { taskId } = yield* dispatchWith(
+                input,
+                BotActor.make({ botId: callerBotId }),
+                waiter,
+              );
+              const inTime = yield* restore(
+                Deferred.await(waiter).pipe(Effect.timeoutOption(maxDelegationWait)),
+              ).pipe(Effect.onInterrupt(() => stopWaiting(taskId)));
+              if (Option.isNone(inTime)) {
+                const handedToInbox = yield* stopWaiting(taskId);
+                if (handedToInbox || !(yield* Deferred.isDone(waiter))) {
+                  return {
+                    _tag: "StillRunning" as const,
+                    workTask: yield* getWorkTask(input.workTaskId),
+                  };
+                }
+              }
+              const result = yield* Deferred.await(waiter);
+              const workTask = yield* getWorkTask(input.workTaskId);
+              return { _tag: "Finished" as const, workTask, ...result };
+            }),
+          );
+        });
+
         return Orchestrator.of({
           updateBot,
+          updateNotes,
           removeBot,
           updateChatSession,
           deleteChatSession,
@@ -2146,6 +2347,7 @@ export class Orchestrator extends Context.Service<
           getWorkTask,
           listWorkTasks,
           dispatchWorkTask,
+          delegateAndWait,
           getBot,
           delegateTask,
           sendBotMessage,

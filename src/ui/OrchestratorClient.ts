@@ -59,7 +59,12 @@ const isRoutineError = Schema.is(RoutineError);
 
 const toClientError = (cause: unknown): ClientError => {
   if (isOrchestratorError(cause)) {
-    return new ClientError({ message: cause.reason._tag });
+    return new ClientError({
+      message:
+        cause.reason._tag === "BotNotesChanged"
+          ? "The bot changed its notes while you were editing. Copy your text, then cancel and edit again."
+          : cause.reason._tag,
+    });
   }
   if (isRoutineError(cause)) {
     return new ClientError({

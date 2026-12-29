@@ -9,6 +9,7 @@ const request: TurnRequest = {
   prompt: "Hello OpenCode",
   cwd: "/tmp/project",
   mode: "default",
+  setup: "full",
   mcpServers: [],
 };
 
@@ -150,5 +151,38 @@ describe("OpenCodeAdapter", () => {
       { id: 101, result: { outcome: { outcome: "selected", optionId: "once" } } },
       { id: 102, result: { outcome: { outcome: "selected", optionId: "reject" } } },
     ]);
+  });
+
+  it("sends the role on every turn, so an edited role reaches a resumed conversation", async () => {
+    const sessionId = SessionId.make("ses_example");
+    const resumed: TurnRequest["target"] = { _tag: "OpenCode", model: "default", sessionId };
+    const withRole = "[Role & Instructions]\nBe brief\n\n[User Request]\nHello OpenCode";
+
+    const turns: ReadonlyArray<Pick<TurnRequest, "target" | "prompt"> & { text: string }> = [
+      { target: request.target, prompt: request.prompt, text: withRole },
+      { target: resumed, prompt: request.prompt, text: withRole },
+      // A slash command only works at the start of the prompt.
+      { target: resumed, prompt: "/compact", text: "/compact" },
+    ];
+    for (const { target, prompt, text } of turns) {
+      const sent: Array<Record<string, unknown>> = [];
+      const adapter = makeOpenCodeAdapter(() =>
+        fakeAcp({
+          lines: Stream.fromIterable([
+            JSON.stringify({ id: 1, result: {} }),
+            JSON.stringify({ id: 2, result: { sessionId } }),
+            JSON.stringify({ id: 3, result: { stopReason: "end_turn" } }),
+          ]),
+          send: (message) => Effect.sync(() => void sent.push(message)),
+        }),
+      );
+      await Effect.runPromise(
+        Stream.runDrain(adapter.runTurn({ ...request, target, prompt, systemPrompt: "Be brief" })),
+      );
+      expect(sent[2]?.params).toEqual({
+        sessionId,
+        prompt: [{ type: "text", text }],
+      });
+    }
   });
 });

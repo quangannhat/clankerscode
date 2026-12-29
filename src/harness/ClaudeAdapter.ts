@@ -5,17 +5,20 @@ import {
   type PermissionResult,
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { Deferred, Effect, Layer, Option, Predicate, Ref, Schema, Stream } from "effect";
+import { Deferred, Effect, Layer, Match, Option, Predicate, Ref, Schema, Stream } from "effect";
 import { HarnessAdapter, type ApprovalHandler } from "./HarnessAdapter.ts";
 import {
   ContextUsage,
   ContextUsageUpdated,
+  ContextCompacted,
   HarnessError,
   InvalidConfig,
   NonBlankString,
   SessionId,
   SessionReady,
   StartupFailed,
+  Subagent,
+  SubagentUpdated,
   TextDelta,
   ToolCallId,
   ToolFailed,
@@ -26,6 +29,7 @@ import {
   type HarnessEvent,
   type McpServerSpec,
   type PermissionMode,
+  type SessionSetup,
   type TurnRequest,
 } from "./schema.ts";
 
@@ -41,6 +45,7 @@ export type ClaudeQueryFn = (params: {
 }) => ClaudeQueryHandle;
 
 const decodeSessionId = Schema.decodeUnknownEffect(SessionId);
+const decodeSubagent = Schema.decodeUnknownEffect(Subagent);
 const decodeToolCallId = Schema.decodeUnknownEffect(ToolCallId);
 const decodeNonEmptyString = Schema.decodeUnknownEffect(Schema.NonEmptyString);
 const decodeNonBlank = Schema.decodeUnknownEffect(NonBlankString);
@@ -62,6 +67,12 @@ const waitForSignalAbort = (signal: AbortSignal): Effect.Effect<void> =>
       signal.removeEventListener("abort", onAbort);
     });
   });
+
+/**
+ * Claude Code drops an MCP call after 60s by default, but a delegation may hold
+ * one open for minutes. The orchestrator limits its own waits, so this is only a backstop.
+ */
+const MCP_TOOL_TIMEOUT_MS = 60 * 60 * 1000;
 
 /** Claude Code names MCP tools `mcp__<server>__<tool>`. */
 export const claudeMcpToolName = (server: string, tool: string): string =>
@@ -126,6 +137,16 @@ const makeCanUseTool =
     );
   };
 
+const READ_TOOLS = ["Read", "Grep", "Glob", "Bash", "Agent", "Skill"];
+const WRITE_TOOLS = ["Edit", "Write"];
+
+const applySetup = (options: ClaudeOptions, setup: SessionSetup, mode: PermissionMode): void => {
+  if (setup === "full") return;
+  options.tools = mode === "plan" ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS];
+  // Setting sources stay at their default: the user's deny rules must bind workers too.
+  options.strictMcpConfig = true;
+};
+
 const buildClaudeOptions = (
   request: TurnRequest & { target: { _tag: "Claude" } },
   turnClosed: Deferred.Deferred<void>,
@@ -138,6 +159,7 @@ const buildClaudeOptions = (
     permissionMode: request.mode,
     includePartialMessages: true,
   };
+  applySetup(options, request.setup, request.mode);
   if (Predicate.isNotUndefined(request.systemPrompt)) {
     options.systemPrompt = {
       type: "preset",
@@ -154,7 +176,12 @@ const buildClaudeOptions = (
     options.mcpServers = Object.fromEntries(
       mcpServers.map((server) => [
         server.name,
-        { type: "http" as const, url: server.url, headers: { ...server.headers } },
+        {
+          type: "http" as const,
+          url: server.url,
+          headers: { ...server.headers },
+          timeout: MCP_TOOL_TIMEOUT_MS,
+        },
       ]),
     );
     options.allowedTools = Array.from(trustedTools);
@@ -225,17 +252,97 @@ const extractClaudeContextWindow = (modelUsage: unknown): number => {
   return DEFAULT_CLAUDE_CONTEXT_WINDOW;
 };
 
+interface TurnRefs {
+  readonly session: Ref.Ref<Option.Option<SessionId>>;
+  readonly lastUsedTokens: Ref.Ref<Option.Option<number>>;
+  readonly subagents: Ref.Ref<ReadonlyMap<string, Subagent>>;
+  /** Latest result; background subagents make Claude report more than one per turn. */
+  readonly completed: Ref.Ref<Option.Option<TurnCompleted>>;
+}
+
+/** Drops an earlier result once the reply goes on, so only a result that ends the turn counts. */
+const continueReply = Effect.fnUntraced(function* (completedRef: TurnRefs["completed"]) {
+  const superseded = yield* Ref.getAndSet(completedRef, Option.none());
+  return Option.isSome(superseded) ? [TextDelta.make({ text: "\n\n" })] : [];
+});
+
+const terminalSubagentStatus = Match.type<string | undefined>().pipe(
+  Match.when("completed", () => "completed" as const),
+  Match.when("failed", () => "failed" as const),
+  Match.when("killed", () => "stopped" as const),
+  Match.option,
+);
+
+const mapSubagentMessage = Effect.fnUntraced(function* (
+  msg: Extract<SDKMessage, { type: "system" }>,
+  subagentsRef: TurnRefs["subagents"],
+): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
+  const publish = Effect.fnUntraced(function* (subagent: Subagent) {
+    yield* Ref.update(subagentsRef, (m) => new Map(m).set(subagent.id, subagent));
+    return [SubagentUpdated.make({ subagent })];
+  });
+
+  if (msg.subtype === "task_started") {
+    // Background shells and monitors are tasks too.
+    if (msg.task_type !== "local_agent") return [];
+    const subagent = yield* decodeSubagent({
+      id: msg.task_id,
+      description: msg.description || msg.subagent_type || "Subagent",
+      status: "running",
+      totalTokens: 0,
+    }).pipe(Effect.mapError((err) => toTurnFailed(`Invalid subagent start: ${String(err)}`)));
+    return yield* publish(subagent);
+  }
+  if (msg.subtype === "task_progress") {
+    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
+    if (Predicate.isUndefined(known)) return [];
+    return yield* publish({ ...known, totalTokens: msg.usage.total_tokens });
+  }
+  if (msg.subtype === "task_updated") {
+    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
+    const status = terminalSubagentStatus(msg.patch.status);
+    if (Predicate.isUndefined(known) || Option.isNone(status)) return [];
+    return yield* publish({ ...known, status: status.value });
+  }
+  if (msg.subtype === "task_notification") {
+    const known = (yield* Ref.get(subagentsRef)).get(msg.task_id);
+    if (Predicate.isUndefined(known)) return [];
+    return yield* publish({
+      ...known,
+      status: msg.status,
+      totalTokens: msg.usage?.total_tokens ?? known.totalTokens,
+    });
+  }
+  return [];
+});
+
 const mapSdkMessage = Effect.fnUntraced(function* (
   msg: SDKMessage,
-  sessionRef: Ref.Ref<Option.Option<SessionId>>,
-  lastUsedTokensRef: Ref.Ref<Option.Option<number>>,
+  refs: TurnRefs,
 ): Effect.fn.Return<ReadonlyArray<HarnessEvent>, HarnessError> {
+  // A subagent's own text and tool calls belong to it, not to this turn's reply.
+  if (
+    (msg.type === "stream_event" || msg.type === "assistant" || msg.type === "user") &&
+    Predicate.isNotNullish(msg.parent_tool_use_id)
+  ) {
+    return [];
+  }
+
   if (msg.type === "system" && msg.subtype === "init") {
     const sessionId = yield* decodeSessionId(msg.session_id).pipe(
       Effect.mapError((err) => toTurnFailed(`Invalid session_id in init message: ${String(err)}`)),
     );
-    yield* Ref.set(sessionRef, Option.some(sessionId));
-    return [SessionReady.make({ sessionId })];
+    // Claude announces the session again each time a background subagent wakes it.
+    const previous = yield* Ref.getAndSet(refs.session, Option.some(sessionId));
+    return Option.contains(previous, sessionId) ? [] : [SessionReady.make({ sessionId })];
+  }
+
+  if (msg.type === "system" && msg.subtype === "compact_boundary") {
+    return [ContextCompacted.make({})];
+  }
+
+  if (msg.type === "system") {
+    return yield* mapSubagentMessage(msg, refs.subagents);
   }
 
   if (
@@ -244,24 +351,23 @@ const mapSdkMessage = Effect.fnUntraced(function* (
     msg.event.delta.type === "text_delta"
   ) {
     const { text } = msg.event.delta;
-    return text.length > 0 ? [TextDelta.make({ text })] : [];
+    if (text.length === 0) return [];
+    return [...(yield* continueReply(refs.completed)), TextDelta.make({ text })];
   }
 
   if (msg.type === "assistant") {
-    const events: Array<HarnessEvent> = [];
-    if (Predicate.isNull(msg.parent_tool_use_id)) {
-      const usedTokens = extractClaudeUsedTokens(msg.message.usage);
-      if (Predicate.isNotUndefined(usedTokens)) {
-        yield* Ref.set(lastUsedTokensRef, Option.some(usedTokens));
-        events.push(
-          ContextUsageUpdated.make({
-            usage: ContextUsage.make({
-              usedTokens,
-              maxTokens: DEFAULT_CLAUDE_CONTEXT_WINDOW,
-            }),
+    const events: Array<HarnessEvent> = [...(yield* continueReply(refs.completed))];
+    const usedTokens = extractClaudeUsedTokens(msg.message.usage);
+    if (Predicate.isNotUndefined(usedTokens)) {
+      yield* Ref.set(refs.lastUsedTokens, Option.some(usedTokens));
+      events.push(
+        ContextUsageUpdated.make({
+          usage: ContextUsage.make({
+            usedTokens,
+            maxTokens: DEFAULT_CLAUDE_CONTEXT_WINDOW,
           }),
-        );
-      }
+        }),
+      );
     }
     for (const block of msg.message.content) {
       if (block.type === "tool_use") {
@@ -318,7 +424,7 @@ const mapSdkMessage = Effect.fnUntraced(function* (
       return yield* toTurnFailed(detail);
     }
 
-    const storedSession = yield* Ref.get(sessionRef);
+    const storedSession = yield* Ref.get(refs.session);
     const sessionId = Option.isSome(storedSession)
       ? storedSession.value
       : yield* decodeSessionId(msg.session_id).pipe(
@@ -328,7 +434,7 @@ const mapSdkMessage = Effect.fnUntraced(function* (
         );
 
     const events: Array<HarnessEvent> = [];
-    const lastUsed = yield* Ref.get(lastUsedTokensRef);
+    const lastUsed = yield* Ref.get(refs.lastUsedTokens);
     const usedTokens = Option.isSome(lastUsed)
       ? lastUsed.value
       : extractClaudeUsedTokens(msg.usage);
@@ -341,10 +447,13 @@ const mapSdkMessage = Effect.fnUntraced(function* (
       );
     }
 
-    events.push(
-      Number.isFinite(msg.total_cost_usd)
-        ? TurnCompleted.make({ sessionId, costUsd: msg.total_cost_usd })
-        : TurnCompleted.make({ sessionId }),
+    yield* Ref.set(
+      refs.completed,
+      Option.some(
+        Number.isFinite(msg.total_cost_usd)
+          ? TurnCompleted.make({ sessionId, costUsd: msg.total_cost_usd })
+          : TurnCompleted.make({ sessionId }),
+      ),
     );
     return events;
   }
@@ -372,8 +481,12 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
       Effect.gen(function* () {
         const ctx = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(ctx);
-        const sessionRef = yield* Ref.make(Option.none<SessionId>());
-        const lastUsedTokensRef = yield* Ref.make(Option.none<number>());
+        const refs: TurnRefs = {
+          session: yield* Ref.make(Option.none<SessionId>()),
+          lastUsedTokens: yield* Ref.make(Option.none<number>()),
+          subagents: yield* Ref.make<ReadonlyMap<string, Subagent>>(new Map()),
+          completed: yield* Ref.make(Option.none<TurnCompleted>()),
+        };
         const turnClosed = yield* Deferred.make<void>();
         const options = buildClaudeOptions(
           { ...request, target: claudeTarget },
@@ -403,8 +516,11 @@ export const makeClaudeAdapter = (queryFn: ClaudeQueryFn = query): HarnessAdapte
         return Stream.fromAsyncIterable(handle, (cause) =>
           toTurnFailed(Predicate.isError(cause) ? cause.message : String(cause)),
         ).pipe(
-          Stream.mapEffect((msg) => mapSdkMessage(msg, sessionRef, lastUsedTokensRef)),
+          Stream.mapEffect((msg) => mapSdkMessage(msg, refs)),
           Stream.flatMap((events) => Stream.fromIterable(events)),
+          Stream.concat(
+            Stream.fromIterableEffect(Ref.get(refs.completed).pipe(Effect.map(Option.toArray))),
+          ),
         );
       }),
     );

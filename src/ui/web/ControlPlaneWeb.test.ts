@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
-import type { Locator } from "effect/ui/testing";
+import { Locator } from "effect/ui/testing";
 import { NonBlankString, SessionId } from "../../harness/schema.ts";
 import {
   RoutineId,
@@ -65,6 +65,7 @@ const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
+const decodeKeyed = Schema.decodeUnknownSync(Schema.Struct({ elementKey: Schema.String }));
 const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
 
 const mainProject = decodeProject({
@@ -78,7 +79,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
 const geminiBot = decodeBot({
@@ -86,7 +87,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Bot",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 
 /** Every class name used anywhere under a rendered node. */
@@ -132,6 +133,33 @@ describe("ControlPlaneWeb", () => {
         });
         s.resolve(DelegateTask, ControlPlaneMessage.CommandFailed({ message: "Offline" }));
         s.expect(HtmlLocator.role("alert")).toHaveText("Offline");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("gives each conversation its own message list, so none inherits another's scroll", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot, geminiBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [],
+          }),
+        );
+        const messageListKey = () =>
+          decodeKeyed(Locator.elements(s.root).find((node) => node.attrs?.["class"] === "messages"))
+            .elementKey;
+
+        s.click(HtmlLocator.role("button", { name: "Claude Bot (Claude)" }));
+        expect(messageListKey()).toBe(claudeBot.id);
+        s.click(HtmlLocator.role("button", { name: "Gemini Bot (Gemini)" }));
+        expect(messageListKey()).toBe(geminiBot.id);
       }).pipe(Effect.scoped),
     );
   });
@@ -192,6 +220,7 @@ describe("ControlPlaneWeb", () => {
             _tag: "Done",
             prompt: "Build MCP server",
             output: "Implemented MCP server successfully.",
+            answerStart: 0,
             sessionId: decodeSessionId("sess-99"),
           },
         });
@@ -216,9 +245,9 @@ describe("ControlPlaneWeb", () => {
 
         s.click(HtmlLocator.role("button", { name: "Bots (1)" }))
           .click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
-          .click(HtmlLocator.role("button", { name: /Task-based bot/ }))
+          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }))
           .click(HtmlLocator.role("button", { name: "← Back" }))
-          .click(HtmlLocator.role("button", { name: /Task-based bot/ }));
+          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }));
         // A shared role: named after it, its settings shown rather than edited here
         s.change(HtmlLocator.role("combobox", { name: "Role" }), "reviewer");
         expect(HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Bot name" })))).toBe(
@@ -226,7 +255,7 @@ describe("ControlPlaneWeb", () => {
         );
         expect(
           textWithin(s.get(HtmlLocator.role("paragraph", { name: "Role summary" }))),
-        ).toContain("read-only");
+        ).toContain("Read-only");
         s.expect(HtmlLocator.role("textbox", { name: "Role instructions" })).toBeAbsent();
 
         // Pick a face, shuffle (which drops the pick from the old batch), pick again
@@ -250,23 +279,23 @@ describe("ControlPlaneWeb", () => {
         expect(createdBot.role).toEqual({ _tag: "Shared", roleId: "reviewer" });
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdBot }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
-        s.expect(HtmlLocator.role("region", { name: "Task-based" })).toExist();
+        s.expect(HtmlLocator.role("region", { name: "Bots" })).toExist();
 
         // Collapsing and re-expanding a sidebar group hides and restores its cards
-        s.click(HtmlLocator.role("button", { name: /Task-based/ }));
+        s.click(HtmlLocator.role("button", { name: /^▾?▸?\s*Bots(?! \()/ }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toBeAbsent();
-        s.click(HtmlLocator.role("button", { name: /Task-based/ }));
+        s.click(HtmlLocator.role("button", { name: /^▾?▸?\s*Bots(?! \()/ }));
         s.expect(HtmlLocator.role("button", { name: "@reviewer (Claude)" })).toExist();
 
-        // Creating a persistent bot places it in the Persistent group
+        // A new bot starts in the first role
         s.click(HtmlLocator.role("button", { name: "+ New in clankerscode" }))
-          .click(HtmlLocator.role("button", { name: /Persistent bot/ }))
+          .click(HtmlLocator.role("button", { name: /ongoing conversation/ }))
           .click(HtmlLocator.role("button", { name: "Create Bot" }))
           .expectExact(RegisterBot);
         const createdLead = (yield* decodeRegisterBotArgs(s.pending[0]?.command.args)).bot;
         expect(createdLead.role).toEqual({ _tag: "Shared", roleId: "lead" });
         s.resolve(RegisterBot, ControlPlaneMessage.BotRegistered({ bot: createdLead }));
-        s.expect(HtmlLocator.role("region", { name: "Persistent" })).toExist();
+        s.expect(HtmlLocator.role("button", { name: "@lead (Claude)" })).toExist();
       }).pipe(Effect.scoped),
     );
   });
@@ -564,7 +593,7 @@ describe("ControlPlaneWeb", () => {
           role: {
             _tag: "Own",
             mode: "default",
-            sessionScope: "per_task",
+            workerSetup: "slim",
             systemPrompt: "You only fix printers.",
           },
         });
@@ -651,8 +680,44 @@ describe("ControlPlaneWeb", () => {
           mode: "default",
           contextUsage: { usedTokens: 42_000, maxTokens: 200_000 },
           archived: false,
+          setup: "full",
           createdAt: 1,
           updatedAt: 1,
+        });
+
+        // A worker of the same bot, used more recently than its own conversation
+        const workTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-1"),
+          projectId: mainProject.id,
+          title: "Side job",
+          description: "",
+          status: "done",
+          source: LocalTaskSource.make({}),
+          details: "",
+          assignedBotId: claudeBot.id,
+          activity: [
+            {
+              _tag: "Dispatched",
+              at: 2,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: decodeTaskId("task-worker"),
+            },
+          ],
+          updatedAt: 2,
+        });
+        const workerSession = ChatSession.make({
+          ...botSession,
+          id: ChatSessionId.make("sess-worker"),
+          owner: { _tag: "WorkTask", botId: claudeBot.id, workTaskId: workTask.id },
+          contextUsage: { usedTokens: 9_000, maxTokens: 200_000 },
+          setup: "slim",
+          updatedAt: 2,
+        });
+        const workerRun = TaskRecord.make({
+          id: decodeTaskId("task-worker"),
+          owner: { _tag: "Bot", botId: claudeBot.id, chatSessionId: workerSession.id },
+          state: { _tag: "Running", prompt: "Side job" },
         });
 
         s.resolve(
@@ -661,14 +726,15 @@ describe("ControlPlaneWeb", () => {
             roles: STARTER_ROLES,
             projects: [mainProject],
             bots: [claudeBot],
-            chatSessions: [botSession],
-            workTasks: [],
-            tasks: [],
+            chatSessions: [botSession, workerSession],
+            workTasks: [workTask],
+            tasks: [workerRun],
           }),
         );
 
-        // Context meter shows current session usage in the chat header
+        // The header meters the bot's own conversation, where a typed message goes, not its worker
         s.expect(HtmlLocator.role("status", { name: "Context 42k / 200k (21%)" })).toExist();
+        s.expect(HtmlLocator.role("article")).toHaveText(/Delegated by .*worker/);
 
         // Reset session button appears for bots with an active bot session
         s.click(HtmlLocator.role("button", { name: "Reset session" }))
@@ -690,6 +756,7 @@ describe("ControlPlaneWeb", () => {
           cwd: mainProject.cwd,
           mode: "default",
           archived: false,
+          setup: "full",
           createdAt: 2,
           updatedAt: 2,
         });
@@ -731,6 +798,7 @@ describe("ControlPlaneWeb", () => {
           cwd: mainProject.cwd,
           mode: "default",
           archived: false,
+          setup: "full",
           createdAt: 1,
           updatedAt: 1,
         });
@@ -756,12 +824,14 @@ describe("ControlPlaneWeb", () => {
           "Gemini/gemini-helium",
         );
         s.expect(form).toHaveText(/Gemini starts a fresh context/);
+        s.type(HtmlLocator.role("textbox", { name: "Notes" }), "Be brief.");
         s.click(HtmlLocator.role("button", { name: "Save" })).expectExact(UpdateBot);
         expect(s.pending[0]?.command.args).toEqual({
           input: {
             botId: claudeBot.id,
             name: "@renamed",
             target: { _tag: "Gemini", model: "gemini-helium" },
+            notes: { before: "", after: "Be brief." },
           },
         });
         const renamed = decodeBot({

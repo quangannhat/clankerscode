@@ -17,4 +17,5 @@ export const ORCHESTRATOR_MCP_TOOLS = [
   "update_work_task",
   "delegate_work_task",
   "message_bot",
+  "update_notes",
 ] as const;

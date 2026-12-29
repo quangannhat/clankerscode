@@ -7,6 +7,8 @@ import {
   NonBlankString,
   PermissionMode,
   SessionId,
+  SessionSetup,
+  Subagent,
   ToolCallId,
 } from "../harness/schema.ts";
 
@@ -32,13 +34,12 @@ export const ApprovalId = Schema.NonEmptyString.pipe(Schema.brand("ApprovalId"))
 export type ApprovalId = typeof ApprovalId.Type;
 
 /**
- * Controls how a bot's harness session context is reused across turns:
- * - `per_task`: reuses one session per work task (fresh on the next task); direct chat uses a bot session.
- * - `per_run`: fresh session on every run (stateless, zero carryover).
- * - `persistent`: reuses one bot-wide session until explicitly reset.
+ * Which conversation a bot works on a task in; the caller picks.
+ * - `resume`: the bot's worker session on this task, else its own conversation.
+ * - `new`: a fresh worker session, with the bot's role and model but no memory.
  */
-export const SessionScope = Schema.Literals(["per_task", "per_run", "persistent"]);
-export type SessionScope = typeof SessionScope.Type;
+export const SessionChoice = Schema.Literals(["resume", "new"]);
+export type SessionChoice = typeof SessionChoice.Type;
 
 export const WorkTaskStatus = Schema.Literals([
   "todo",
@@ -109,7 +110,7 @@ export const WorkTask = Schema.Struct({
   status: WorkTaskStatus,
   source: TaskSource,
   assignedBotId: Schema.optionalKey(BotId),
-  /** Latest report written by the working bot (replaced on each update). */
+  /** Latest report: what the working bot wrote itself, else its run's final answer. */
   details: Schema.String,
   /** Append-only history; rows persisted before it existed decode to `[]`. */
   activity: Schema.Array(WorkTaskActivity).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
@@ -141,6 +142,8 @@ export const DispatchWorkTaskInput = Schema.Struct({
   workTaskId: WorkTaskId,
   botId: BotId,
   note: Schema.optionalKey(NonBlankString),
+  /** `resume` unless said otherwise. */
+  session: Schema.optionalKey(SessionChoice),
 });
 export type DispatchWorkTaskInput = typeof DispatchWorkTaskInput.Type;
 
@@ -197,6 +200,9 @@ export const RoleGear = Schema.Struct({
 });
 export type RoleGear = typeof RoleGear.Type;
 
+/** What a bot's worker sessions load; its own conversation always gets everything. */
+const WorkerSetup = SessionSetup.pipe(Schema.withDecodingDefaultKey(Effect.succeed("slim")));
+
 /** What a role is, apart from its id: you write these, and they serve every project. */
 export const RoleInput = Schema.Struct({
   /** e.g. "Reviewer (Read-Only)". */
@@ -206,7 +212,7 @@ export const RoleInput = Schema.Struct({
   /** What a new bot in this role is called unless you name it, e.g. "@reviewer". */
   botName: NonBlankString,
   mode: PermissionMode,
-  sessionScope: SessionScope,
+  workerSetup: WorkerSetup,
   systemPrompt: NonBlankString,
   gear: RoleGear,
 });
@@ -221,11 +227,15 @@ export const BotSharedRole = Schema.TaggedStruct("Shared", { roleId: RoleId });
 /** The bot has settings of its own, for it alone. */
 export const BotOwnRole = Schema.TaggedStruct("Own", {
   mode: PermissionMode,
-  sessionScope: SessionScope,
+  workerSetup: WorkerSetup,
   systemPrompt: Schema.optionalKey(NonBlankString),
 });
 export const BotRole = Schema.Union([BotSharedRole, BotOwnRole]);
 export type BotRole = typeof BotRole.Type;
+
+/** What a bot remembers when its conversation is reset; kept short since every fresh session reads it. */
+export const MAX_BOT_NOTES = 4000;
+export const BotNotes = Schema.String.check(Schema.isMaxLength(MAX_BOT_NOTES));
 
 export const BotConfig = Schema.Struct({
   id: BotId,
@@ -236,13 +246,15 @@ export const BotConfig = Schema.Struct({
   role: BotRole,
   /** Seed for the bot's clanker face; bots made before faces were pickable use their id. */
   avatarSeed: Schema.optionalKey(NonBlankString),
+  /** Written by the bot (`update_notes`) and the user alike. */
+  notes: BotNotes.pipe(Schema.withDecodingDefaultKey(Effect.succeed(""))),
 });
 export type BotConfig = typeof BotConfig.Type;
 
 /** How a bot runs, once its role is looked up. */
 export interface BotSettings {
   readonly mode: PermissionMode;
-  readonly sessionScope: SessionScope;
+  readonly workerSetup: SessionSetup;
   readonly systemPrompt: NonBlankString | undefined;
 }
 
@@ -271,7 +283,10 @@ export const ChatSession = Schema.Struct({
   target: HarnessTarget,
   cwd: NonBlankString,
   mode: PermissionMode,
+  setup: SessionSetup.pipe(Schema.withDecodingDefaultKey(Effect.succeed("full"))),
   systemPrompt: Schema.optionalKey(NonBlankString),
+  /** The bot's notes as this conversation last saw them; unset until its first turn. */
+  notesSeen: Schema.optionalKey(BotNotes),
   contextUsage: Schema.optionalKey(ContextUsage),
   archived: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   createdAt: Schema.Finite,
@@ -294,11 +309,16 @@ export const SendToChatSessionInput = Schema.Struct({
 });
 export type SendToChatSessionInput = typeof SendToChatSessionInput.Type;
 
+/** An edit of a bot's notes, refused if they no longer read `before`. */
+export const BotNotesEdit = Schema.Struct({ before: Schema.String, after: BotNotes });
+export type BotNotesEdit = typeof BotNotesEdit.Type;
+
 /** Renames a bot and picks its model; its sessions take the model from their next turn. */
 export const UpdateBotInput = Schema.Struct({
   botId: BotId,
   name: NonBlankString,
   target: HarnessTarget,
+  notes: Schema.optionalKey(BotNotesEdit),
 });
 export type UpdateBotInput = typeof UpdateBotInput.Type;
 
@@ -350,6 +370,8 @@ export const TaskWaitingApproval = Schema.TaggedStruct("WaitingApproval", {
 export const TaskDone = Schema.TaggedStruct("Done", {
   prompt: NonBlankString,
   output: Schema.String,
+  /** Where the final answer starts in `output`: the text after the last tool call. */
+  answerStart: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
   sessionId: SessionId,
   costUsd: Schema.optionalKey(Schema.Finite),
 });
@@ -404,6 +426,11 @@ export const TaskToolFinished = Schema.TaggedStruct("TaskToolFinished", {
   ok: Schema.Boolean,
 });
 
+export const TaskSubagentUpdated = Schema.TaggedStruct("TaskSubagentUpdated", {
+  taskId: TaskId,
+  subagent: Subagent,
+});
+
 export const ApprovalRequested = Schema.TaggedStruct("ApprovalRequested", {
   approval: PendingApproval,
 });
@@ -421,11 +448,13 @@ export const ChatSessionUpdated = Schema.TaggedStruct("ChatSessionUpdated", {
   session: ChatSession,
 });
 
+export const BotSaved = Schema.TaggedStruct("BotSaved", { bot: BotConfig });
 export const RoleSaved = Schema.TaggedStruct("RoleSaved", { role: Role });
 export const RoleRemoved = Schema.TaggedStruct("RoleRemoved", { roleId: RoleId });
 
 export const OrchestratorEvent = Schema.Union([
   TaskUpdated,
+  BotSaved,
   RoleSaved,
   RoleRemoved,
   WorkTaskUpdated,
@@ -433,6 +462,7 @@ export const OrchestratorEvent = Schema.Union([
   TaskTextDelta,
   TaskToolStarted,
   TaskToolFinished,
+  TaskSubagentUpdated,
   ApprovalRequested,
   ApprovalResolved,
 ]);
@@ -467,6 +497,12 @@ export class RoleInUse extends Schema.TaggedError<RoleInUse>()("RoleInUse", {
 export class BotBusy extends Schema.TaggedError<BotBusy>()("BotBusy", {
   botId: BotId,
   activeTaskId: TaskId,
+}) {}
+
+/** Someone else changed the bot's notes since the caller last read them. */
+export class BotNotesChanged extends Schema.TaggedError<BotNotesChanged>()("BotNotesChanged", {
+  botId: BotId,
+  current: BotNotes,
 }) {}
 
 export class TaskNotFound extends Schema.TaggedError<TaskNotFound>()("TaskNotFound", {
@@ -524,6 +560,7 @@ export class OrchestratorError extends Schema.TaggedError<OrchestratorError>()(
       RoleNotFound,
       RoleInUse,
       BotBusy,
+      BotNotesChanged,
       TaskNotFound,
       WorkTaskNotFound,
       WorkTaskBusy,

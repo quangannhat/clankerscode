@@ -27,6 +27,7 @@ import {
   TaskId,
   TaskRecord,
   TaskTextDelta,
+  TaskSubagentUpdated,
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
@@ -95,7 +96,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Bot",
   target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
 const geminiBot = decodeBot({
@@ -103,7 +104,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Bot",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 
 describe("ControlPlaneLogic", () => {
@@ -179,7 +180,13 @@ describe("ControlPlaneLogic", () => {
         const botRun = TaskRecord.make({
           id: decodeTaskId("task-1"),
           owner: { _tag: "Bot", botId: claudeBot.id },
-          state: { _tag: "Done", prompt: "Go", output: "ok", sessionId: decodeSessionId("h-1") },
+          state: {
+            _tag: "Done",
+            prompt: "Go",
+            output: "ok",
+            answerStart: 0,
+            sessionId: decodeSessionId("h-1"),
+          },
         });
         const chatRun = TaskRecord.make({
           id: decodeTaskId("task-2"),
@@ -188,6 +195,7 @@ describe("ControlPlaneLogic", () => {
             _tag: "Done",
             prompt: "Hi",
             output: "hello",
+            answerStart: 0,
             sessionId: decodeSessionId("harness-1"),
           },
         });
@@ -233,6 +241,7 @@ describe("ControlPlaneLogic", () => {
           item: botItem,
           name: "Claude Bot",
           target: claudeBot.target,
+          notes: { before: "", after: "" },
         });
         s.send(ControlPlaneMessage.ChangedEditName({ value: "  " })).send(
           ControlPlaneMessage.SubmittedEdit(),
@@ -304,7 +313,7 @@ describe("ControlPlaneLogic", () => {
 
         // A new bot doesn't take an id the old work still names
         s.send(ControlPlaneMessage.OpenedCreateDialog({ projectId: mainProject.id }))
-          .send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }))
+          .send(ControlPlaneMessage.PickedCreateKind({ kind: "bot" }))
           .send(ControlPlaneMessage.ChangedNewBotField({ field: "name", value: "old" }))
           .send(ControlPlaneMessage.SubmittedNewBot())
           .expectExact(RegisterBot);
@@ -372,7 +381,7 @@ describe("ControlPlaneLogic", () => {
 
         // A new bot in a role that then goes away keeps what the role said, as its own
         s.send(ControlPlaneMessage.OpenedCreateDialog({ projectId: mainProject.id }))
-          .send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }))
+          .send(ControlPlaneMessage.PickedCreateKind({ kind: "bot" }))
           .send(ControlPlaneMessage.PickedBotRole({ roleId: docs.id }));
         expect(s.model.createDialog).toMatchObject({
           _tag: "Bot",
@@ -501,6 +510,19 @@ describe("ControlPlaneLogic", () => {
           { toolCallId: failedToolCallId, name: "Edit", status: "failed" },
         ]);
 
+        const subagentUpdate = (status: string, totalTokens: number) =>
+          ControlPlaneMessage.ReceivedEvent({
+            event: Schema.decodeUnknownSync(TaskSubagentUpdated)({
+              _tag: "TaskSubagentUpdated",
+              taskId,
+              subagent: { id: "sub-1", description: "Find callers", status, totalTokens },
+            }),
+          });
+        s.send(subagentUpdate("running", 0)).send(subagentUpdate("completed", 1200));
+        expect(s.model.subagents[taskId]).toEqual([
+          { id: "sub-1", description: "Find callers", status: "completed", totalTokens: 1200 },
+        ]);
+
         s.send(ControlPlaneMessage.SelectedTab({ tab: "tasks" })).send(
           ControlPlaneMessage.OpenedTask({ taskId }),
         );
@@ -527,31 +549,19 @@ describe("ControlPlaneLogic", () => {
         expect(s.model.projects).toHaveLength(2);
         expect(s.model.createDialog).toEqual({ _tag: "ChooseType", projectId: newProj.id });
 
-        // Choosing persistent bot starts in the first persistent role (@lead)
-        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "persistent_bot" }));
+        // A new bot starts in the first role, named as that role suggests
+        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "bot" }));
         expect(s.model.createDialog).toMatchObject({
           _tag: "Bot",
-          kind: "persistent_bot",
           form: {
             projectId: newProj.id,
             name: "@lead",
             role: { _tag: "Shared", roleId: "lead" },
           },
         });
-
-        // Stepping back returns to ChooseType; choosing task-based bot starts in @builder
         s.send(ControlPlaneMessage.ReturnedToCreateType());
         expect(s.model.createDialog).toEqual({ _tag: "ChooseType", projectId: newProj.id });
-        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "task_bot" }));
-        expect(s.model.createDialog).toMatchObject({
-          _tag: "Bot",
-          kind: "task_bot",
-          form: {
-            projectId: newProj.id,
-            name: "@builder",
-            role: { _tag: "Shared", roleId: "builder" },
-          },
-        });
+        s.send(ControlPlaneMessage.PickedCreateKind({ kind: "bot" }));
 
         // Invalid bot form shows validation error without issuing command
         s.send(ControlPlaneMessage.ChangedNewBotField({ field: "name", value: " " })).send(
@@ -578,7 +588,7 @@ describe("ControlPlaneLogic", () => {
           _tag: "Bot",
           form: {
             name: "@reviewer",
-            role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+            role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
           },
         });
 
@@ -599,7 +609,7 @@ describe("ControlPlaneLogic", () => {
         expect(registered.role).toEqual({
           _tag: "Own",
           mode: "plan",
-          sessionScope: "per_run",
+          workerSetup: "slim",
           systemPrompt: "Review Effect v4 code strictly.",
         });
         expect(registered.target._tag).toBe("Gemini");
@@ -647,10 +657,16 @@ describe("ControlPlaneLogic", () => {
 
         s.send(ControlPlaneMessage.ChangedDelegateDraft({ field: "botId", value: registered.id }))
           .send(ControlPlaneMessage.ChangedDelegateDraft({ field: "note", value: "  be brief " }))
+          .send(ControlPlaneMessage.ChangedDelegateDraft({ field: "session", value: "new" }))
           .send(ControlPlaneMessage.SubmittedDelegate({ workTaskId: createdWorkTask.id }))
           .expectExact(DispatchWorkTask);
         expect(s.pending[0]?.command.args).toEqual({
-          input: { workTaskId: createdWorkTask.id, botId: registered.id, note: "be brief" },
+          input: {
+            workTaskId: createdWorkTask.id,
+            botId: registered.id,
+            session: "new",
+            note: "be brief",
+          },
         });
 
         const runId = decodeTaskId("task-7");
@@ -677,7 +693,7 @@ describe("ControlPlaneLogic", () => {
         );
         expect(s.model.workTasks[0]?.status).toBe("in_progress");
         expect(s.model.workTasks[0]?.assignedBotId).toBe(registered.id);
-        expect(s.model.delegateDraft).toEqual({ botId: "", note: "" });
+        expect(s.model.delegateDraft).toEqual({ botId: "", note: "", session: "resume" });
 
         // Opening the run from the task's activity jumps to the Sessions tab
         s.send(ControlPlaneMessage.OpenedTask({ taskId: runId }));
@@ -784,7 +800,7 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
           projectId: sideProject.id,
           name: "Side Bot",
           target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
 
         s.resolve(

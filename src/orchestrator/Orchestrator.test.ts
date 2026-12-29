@@ -1,11 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { Deferred, Effect, Exit, Fiber, Layer, Predicate, Queue, Schema, Stream } from "effect";
+import {
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Predicate,
+  Queue,
+  Schema,
+  type Scope,
+  Stream,
+} from "effect";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
 import {
+  ContextCompacted,
   HarnessError,
   NonBlankString,
   SessionId,
   SessionReady,
+  SubagentUpdated,
   StartupFailed,
   TextDelta,
   ToolCallId,
@@ -14,7 +30,7 @@ import {
   TurnCompleted,
   type TurnRequest,
 } from "../harness/schema.ts";
-import { MaxAutoBotTurns, Orchestrator } from "./Orchestrator.ts";
+import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator.ts";
 import { OrchestratorStore } from "./Store.ts";
 import {
   ApprovalId,
@@ -23,6 +39,7 @@ import {
   ProjectConfig,
   TaskId,
   type OrchestratorEvent,
+  type WorkTaskId,
 } from "./schema.ts";
 
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
@@ -45,7 +62,7 @@ const claudeBot = decodeBot({
   projectId: mainProject.id,
   name: "Claude Reviewer",
   target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-  role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "default", workerSetup: "slim" },
 });
 
 const geminiBot = decodeBot({
@@ -53,7 +70,7 @@ const geminiBot = decodeBot({
   projectId: mainProject.id,
   name: "Gemini Builder",
   target: { _tag: "Gemini", model: "gemini-4-neon" },
-  role: { _tag: "Own", mode: "plan", sessionScope: "per_task" },
+  role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
 });
 
 describe("Orchestrator", () => {
@@ -481,6 +498,44 @@ describe("Orchestrator", () => {
     }
   });
 
+  it("publishes a run's native subagents as live activity", async () => {
+    const sessionId = decodeSessionId("sess-subagent");
+    const update = Schema.decodeUnknownSync(SubagentUpdated)({
+      _tag: "SubagentUpdated",
+      subagent: { id: "sub-1", description: "Find callers", status: "running", totalTokens: 0 },
+    });
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: () =>
+        Stream.make(SessionReady.make({ sessionId }), update, TurnCompleted.make({ sessionId })),
+    });
+
+    const { taskId, seen } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const subFiber = yield* orch.events.pipe(
+          Stream.filter((e) => e._tag === "TaskSubagentUpdated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        const taskId = yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Search" });
+        return { taskId, seen: yield* Fiber.join(subFiber) };
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(fakeAdapter),
+          ),
+        ),
+      ),
+    );
+
+    expect(seen).toEqual([{ _tag: "TaskSubagentUpdated", taskId, subagent: update.subagent }]);
+  });
+
   it("tracks multiple concurrent approvals and returns to Running only when all resolve", async () => {
     const sessionId = decodeSessionId("sess-parallel-appr");
     const fakeAdapter = Layer.succeed(HarnessAdapter, {
@@ -618,7 +673,7 @@ describe("Orchestrator", () => {
     expect(secondDone.state._tag).toBe("Done");
   });
 
-  it("scopes bot sessions by per_task, per_run, and persistent with reset", async () => {
+  it("resumes a bot's work on a task by default, or starts a fresh worker when asked", async () => {
     const requests: Array<TurnRequest> = [];
     let seq = 0;
 
@@ -645,102 +700,67 @@ describe("Orchestrator", () => {
         const orch = yield* Orchestrator;
         yield* orch.registerProject(mainProject);
 
-        const perTaskBot = decodeBot({
-          id: "bot-per-task",
-          projectId: mainProject.id,
-          name: "Builder",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "default", sessionScope: "per_task" },
+        yield* orch.registerBot(claudeBot);
+        const fullWorkers = decodeBot({
+          ...claudeBot,
+          id: "bot-full",
+          role: { _tag: "Own", mode: "default", workerSetup: "full" },
         });
-        const perRunBot = decodeBot({
-          id: "bot-per-run",
-          projectId: mainProject.id,
-          name: "Reviewer",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+        yield* orch.registerBot(fullWorkers);
+
+        const newTask = (title: string) =>
+          orch
+            .createWorkTask({ projectId: mainProject.id, title }, { _tag: "User" })
+            .pipe(Effect.map((wt) => wt.id));
+        const wt1 = yield* newTask("Task 1");
+        const wt2 = yield* newTask("Task 2");
+        const dispatch = Effect.fnUntraced(function* (
+          workTaskId: WorkTaskId,
+          session?: "resume" | "new",
+          botId = claudeBot.id,
+        ) {
+          const input = Predicate.isUndefined(session)
+            ? { workTaskId, botId }
+            : { workTaskId, botId, session };
+          const { taskId } = yield* orch.dispatchWorkTask(input, { _tag: "User" });
+          yield* orch.waitTask(taskId);
         });
-        const persistentBot = decodeBot({
-          id: "bot-persistent",
-          projectId: mainProject.id,
-          name: "Lead",
-          target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
-        });
-        yield* orch.registerBot(perTaskBot);
-        yield* orch.registerBot(perRunBot);
-        yield* orch.registerBot(persistentBot);
 
-        const wt1 = yield* orch.createWorkTask(
-          { projectId: mainProject.id, title: "Task 1" },
-          { _tag: "User" },
-        );
-        const wt2 = yield* orch.createWorkTask(
-          { projectId: mainProject.id, title: "Task 2" },
-          { _tag: "User" },
-        );
-
-        // per_task: reuses session on same work task, fresh on next work task
-        const pt1 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt1.id, botId: perTaskBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(pt1.taskId);
-        const pt2 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt1.id, botId: perTaskBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(pt2.taskId);
-        const pt3 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt2.id, botId: perTaskBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(pt3.taskId);
-
-        // per_run: always fresh even on same work task
-        const pr1 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt1.id, botId: perRunBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(pr1.taskId);
-        const pr2 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt1.id, botId: perRunBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(pr2.taskId);
-
-        // persistent: reuses across tasks until resetBotSession
-        const ps1 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt1.id, botId: persistentBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(ps1.taskId);
-        const ps2 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt2.id, botId: persistentBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(ps2.taskId);
-        yield* orch.resetBotSession(persistentBot.id);
-        const ps3 = yield* orch.dispatchWorkTask(
-          { workTaskId: wt2.id, botId: persistentBot.id },
-          { _tag: "User" },
-        );
-        yield* orch.waitTask(ps3.taskId);
+        yield* orch.waitTask(yield* orch.delegateTask({ botId: claudeBot.id, prompt: "Chat" }));
+        yield* dispatch(wt1); // 1: the bot's own conversation
+        yield* dispatch(wt1, "new"); // 2: a fresh worker
+        yield* dispatch(wt1); // 3: back to that worker
+        yield* dispatch(wt2, "resume"); // 4: no worker on this task, so its own conversation
+        yield* dispatch(wt1, "new"); // 5: another fresh worker
+        yield* dispatch(wt1); // 6: the latest worker
+        yield* orch.resetBotSession(claudeBot.id);
+        yield* dispatch(wt1); // 7: everything was reset
+        yield* dispatch(wt2, "new", fullWorkers.id); // 8: its role asks for full workers
       }).pipe(Effect.provide(layer)),
     );
 
-    // per_task: req 0 fresh, req 1 resumes req 0, req 2 fresh for wt2
-    expect(requests[0]?.target.sessionId).toBeUndefined();
-    expect(requests[1]?.target.sessionId).toBe(decodeSessionId("harness-sess-1"));
-    expect(requests[2]?.target.sessionId).toBeUndefined();
-
-    // per_run: both fresh
-    expect(requests[3]?.target.sessionId).toBeUndefined();
-    expect(requests[4]?.target.sessionId).toBeUndefined();
-
-    // persistent: req 5 fresh, req 6 resumes req 5 across wt1 -> wt2, req 7 fresh after reset
-    expect(requests[5]?.target.sessionId).toBeUndefined();
-    expect(requests[6]?.target.sessionId).toBe(decodeSessionId("harness-sess-6"));
-    expect(requests[7]?.target.sessionId).toBeUndefined();
+    expect(requests.map((r) => r.target.sessionId ?? "fresh")).toEqual([
+      "fresh",
+      "harness-sess-1",
+      "fresh",
+      "harness-sess-3",
+      "harness-sess-1",
+      "fresh",
+      "harness-sess-6",
+      "fresh",
+      "fresh",
+    ]);
+    expect(requests.map((r) => r.setup)).toEqual([
+      "full",
+      "full",
+      "slim",
+      "slim",
+      "full",
+      "slim",
+      "slim",
+      "full",
+      "full",
+    ]);
   });
 
   it("supports one-off chat sessions with resume, approvals, and parallel execution", async () => {
@@ -1067,21 +1087,21 @@ describe("Orchestrator", () => {
           projectId: mainProject.id,
           name: "@master",
           target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
+          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         const dev1 = decodeBot({
           id: "bot-dev-1",
           projectId: mainProject.id,
           name: "@dev1",
           target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
+          role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         const dev2 = decodeBot({
           id: "bot-dev-2",
           projectId: mainProject.id,
           name: "@dev2",
           target: { _tag: "Gemini", model: "gemini-4-neon" },
-          role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
+          role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
         });
         yield* orch.registerBot(master);
         yield* orch.registerBot(dev1);
@@ -1257,7 +1277,7 @@ describe("Orchestrator", () => {
     expect(afterHuman._tag).toBe("Delivered");
   });
 
-  it("wakes per_task delegator in its originating work-task session, caps delegation loops, and keeps cancelled bots stopped", async () => {
+  it("wakes a delegating worker in its own session, caps delegation loops, and keeps cancelled bots stopped", async () => {
     const requests: Array<TurnRequest> = [];
     const builderGate = Deferred.makeUnsafe<void>();
     const childGate = Deferred.makeUnsafe<void>();
@@ -1329,19 +1349,19 @@ describe("Orchestrator", () => {
             projectId: mainProject.id,
             name: "@builder",
             target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-            role: { _tag: "Own", mode: "auto", sessionScope: "per_task" },
+            role: { _tag: "Own", mode: "auto", workerSetup: "slim" },
           });
           const reviewer = decodeBot({
             id: "bot-rev",
             projectId: mainProject.id,
             name: "@reviewer",
             target: { _tag: "Gemini", model: "gemini-4-neon" },
-            role: { _tag: "Own", mode: "plan", sessionScope: "per_run" },
+            role: { _tag: "Own", mode: "plan", workerSetup: "slim" },
           });
           yield* orch.registerBot(builder);
           yield* orch.registerBot(reviewer);
 
-          // 1. per_task builder starts wt1, delegates wt2 to reviewer, and must wake in wt1's session.
+          // 1. A fresh builder worker starts wt1, delegates wt2 to reviewer, and must wake in wt1's session.
           const wt1 = yield* orch.createWorkTask(
             { projectId: mainProject.id, title: "Feature X" },
             { _tag: "User" },
@@ -1351,7 +1371,7 @@ describe("Orchestrator", () => {
             { _tag: "User" },
           );
           const bRun = yield* orch.dispatchWorkTask(
-            { workTaskId: wt1.id, botId: builder.id },
+            { workTaskId: wt1.id, botId: builder.id, session: "new" },
             { _tag: "User" },
           );
           const rRun = yield* orch.dispatchWorkTask(
@@ -1474,11 +1494,6 @@ describe("Orchestrator", () => {
         yield* orch.waitTask(
           yield* orch.sendToChatSession({ chatSessionId: leadSession.id, prompt: "Hi" }),
         );
-        // Turning the role fresh-every-run doesn't throw away a session it kept
-        yield* orch.updateRole({ ...lead, mode: "default", sessionScope: "per_run" });
-        yield* orch.waitTask(
-          yield* orch.sendToChatSession({ chatSessionId: leadSession.id, prompt: "Still here?" }),
-        );
         const keptLeadSession = yield* orch.getChatSession(leadSession.id);
 
         const inUse = yield* Effect.exit(orch.removeRole(reviewer.id));
@@ -1506,7 +1521,6 @@ describe("Orchestrator", () => {
       ["default", expect.stringContaining("technical lead")],
       ["plan", "Only plan."],
       ["default", "Chat freely."],
-      ["default", expect.stringContaining("technical lead")],
     ]);
     expect(outcome.keptLeadSession.archived).toBe(false);
     // The lead's second run resumed its first session
@@ -1550,7 +1564,7 @@ describe("Orchestrator", () => {
           projectId: mainProject.id,
           name: "@lead",
           target: { _tag: "Claude", model: "claude-sonnet-5-6" },
-          role: { _tag: "Own", mode: "default", sessionScope: "persistent" },
+          role: { _tag: "Own", mode: "default", workerSetup: "slim" },
         });
         yield* orch.registerBot(lead);
         yield* orch.waitTask(yield* orch.delegateTask({ botId: lead.id, prompt: "One" }));
@@ -1658,5 +1672,290 @@ describe("Orchestrator", () => {
     });
     expect(reasonOf(outcome.deletedChat)).toBe("ChatSessionNotFound");
     expect(outcome.chatRunsAfter).toEqual([]);
+  });
+});
+
+describe("delegateAndWait", () => {
+  const sessionId = decodeSessionId("harness-1");
+  const lead = claudeBot;
+  const worker = geminiBot;
+
+  /** @lead holds its turn open; the worker answers once `workerGate` opens. */
+  const setup = Effect.fnUntraced(function* (options?: { readonly wait?: Duration.Input }) {
+    const leadPrompts = yield* Queue.unbounded<string>();
+    const leadGate = yield* Deferred.make<void>();
+    const workerGate = yield* Deferred.make<void>();
+    const adapter = HarnessAdapter.of({
+      runTurn: (request) => {
+        const isWorker = request.target._tag === "Gemini";
+        const callId = decodeToolCallId("call-1");
+        return Stream.fromEffectDrain(
+          isWorker ? Effect.void : Queue.offer(leadPrompts, request.prompt),
+        ).pipe(
+          Stream.concat(Stream.make(SessionReady.make({ sessionId }))),
+          Stream.concat(
+            isWorker
+              ? Stream.make(
+                  TextDelta.make({ text: "Looking around." }),
+                  ToolStarted.make({ toolCallId: callId, name: "Read", input: {} }),
+                  ToolSucceeded.make({ toolCallId: callId }),
+                  TextDelta.make({ text: "\n\n" }),
+                  TextDelta.make({ text: "The bug is " }),
+                  TextDelta.make({ text: "on line 7." }),
+                )
+              : Stream.empty,
+          ),
+          Stream.concat(Stream.fromEffectDrain(Deferred.await(isWorker ? workerGate : leadGate))),
+          Stream.concat(Stream.make(TurnCompleted.make({ sessionId }))),
+        );
+      },
+    });
+    const ctx = yield* Layer.build(
+      Orchestrator.layer.pipe(
+        Layer.provide(OrchestratorStore.layerMemory),
+        Layer.provide(Layer.succeed(HarnessAdapter, adapter)),
+        Layer.provide(
+          Layer.succeed(MaxDelegationWait, Duration.fromInputUnsafe(options?.wait ?? "10 seconds")),
+        ),
+      ),
+    );
+    const orch = Context.get(ctx, Orchestrator);
+    yield* orch.registerProject(mainProject);
+    yield* orch.registerBot(lead);
+    yield* orch.registerBot(worker);
+    const task = yield* orch.createWorkTask(
+      { projectId: mainProject.id, title: "Find the bug" },
+      { _tag: "User" },
+    );
+    const leadRun = yield* orch.delegateTask({ botId: lead.id, prompt: decodeNonBlank("Go") });
+    yield* Queue.take(leadPrompts);
+    const input = { workTaskId: task.id, botId: worker.id };
+    return { orch, task, input, leadRun, leadPrompts, leadGate, workerGate };
+  });
+
+  /** Delegates in the background, once the worker's run is recorded on the task. */
+  const startWaiting = Effect.fnUntraced(function* (s: Effect.Success<ReturnType<typeof setup>>) {
+    const waiting = yield* Effect.forkChild(s.orch.delegateAndWait(s.input, lead.id));
+    yield* s.orch
+      .getWorkTask(s.task.id)
+      .pipe(
+        Effect.delay("1 millis"),
+        Effect.repeat({ until: (task) => task.status === "in_progress" }),
+      );
+    return waiting;
+  });
+
+  /** Ends the lead's turn, then returns the next prompt it gets, if one comes soon. */
+  const nextLeadPrompt = Effect.fnUntraced(function* (s: Effect.Success<ReturnType<typeof setup>>) {
+    yield* Deferred.succeed(s.leadGate, undefined);
+    return yield* Queue.take(s.leadPrompts).pipe(Effect.timeoutOption("100 millis"));
+  });
+
+  const run = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
+    Effect.runPromise(Effect.scoped(effect));
+
+  it("returns the worker's final answer, saves it as the report, and skips the inbox", () =>
+    run(
+      Effect.gen(function* () {
+        const s = yield* setup();
+        const waiting = yield* startWaiting(s);
+        yield* Deferred.succeed(s.workerGate, undefined);
+        const reply = yield* Fiber.join(waiting);
+        expect(reply).toMatchObject({
+          _tag: "Finished",
+          outcome: "Done",
+          summary: "[in_review] The bug is on line 7.",
+          workTask: { status: "in_review", details: "The bug is on line 7." },
+        });
+        expect(Option.isNone(yield* nextLeadPrompt(s))).toBe(true);
+      }),
+    ));
+
+  it("keeps a report the worker wrote itself", () =>
+    run(
+      Effect.gen(function* () {
+        const s = yield* setup();
+        const waiting = yield* startWaiting(s);
+        yield* s.orch.updateWorkTask(
+          { id: s.task.id, status: "done", details: "Long report" },
+          { _tag: "Bot", botId: worker.id },
+        );
+        yield* Deferred.succeed(s.workerGate, undefined);
+        const reply = yield* Fiber.join(waiting);
+        expect(reply).toMatchObject({
+          summary: "[done] The bug is on line 7.",
+          workTask: { status: "done", details: "Long report" },
+        });
+      }),
+    ));
+
+  it("still saves the answer when the worker wrote a report on some other task", () =>
+    run(
+      Effect.gen(function* () {
+        const s = yield* setup();
+        const other = yield* s.orch.createWorkTask(
+          { projectId: mainProject.id, title: "Other" },
+          { _tag: "User" },
+        );
+        const waiting = yield* startWaiting(s);
+        yield* s.orch.updateWorkTask(
+          { id: other.id, details: "Unrelated" },
+          { _tag: "Bot", botId: worker.id },
+        );
+        yield* Deferred.succeed(s.workerGate, undefined);
+        expect((yield* Fiber.join(waiting)).workTask.details).toBe("The bug is on line 7.");
+      }),
+    ));
+
+  it("tells the waiting lead when the worker is cancelled", () =>
+    run(
+      Effect.gen(function* () {
+        const s = yield* setup();
+        const waiting = yield* startWaiting(s);
+        const workerRun = (yield* s.orch.listTasks()).find((t) => t.id !== s.leadRun);
+        if (Predicate.isNotUndefined(workerRun)) yield* s.orch.cancelTask(workerRun.id);
+        expect(yield* Fiber.join(waiting)).toMatchObject({
+          _tag: "Finished",
+          outcome: "Cancelled",
+          workTask: { status: "blocked" },
+        });
+      }),
+    ));
+
+  it("hands the result to the inbox, once, when the worker outlasts the wait", () =>
+    run(
+      Effect.gen(function* () {
+        const s = yield* setup({ wait: "20 millis" });
+        const reply = yield* s.orch.delegateAndWait(s.input, lead.id);
+        expect(reply._tag).toBe("StillRunning");
+        yield* Deferred.succeed(s.workerGate, undefined);
+        const woken = yield* nextLeadPrompt(s);
+        expect(Option.getOrElse(woken, () => "")).toContain("The bug is on line 7.");
+        const again = yield* Queue.take(s.leadPrompts).pipe(Effect.timeoutOption("100 millis"));
+        expect(Option.isNone(again)).toBe(true);
+      }),
+    ));
+
+  it("hands the result to the inbox when the wait is cut off, unless the lead was cancelled", () =>
+    run(
+      Effect.gen(function* () {
+        for (const cancelled of [false, true]) {
+          const s = yield* setup();
+          const waiting = yield* startWaiting(s);
+          if (cancelled) yield* s.orch.cancelTask(s.leadRun);
+          yield* Fiber.interrupt(waiting);
+          yield* Deferred.succeed(s.workerGate, undefined);
+          expect(Option.isSome(yield* nextLeadPrompt(s))).toBe(!cancelled);
+          const settled = yield* s.orch.getWorkTask(s.task.id);
+          expect(settled.details).toBe("The bug is on line 7.");
+        }
+      }),
+    ));
+});
+
+describe("bot notes", () => {
+  it("reach each conversation once, survive a reset, and never overwrite someone else's edit", async () => {
+    const prompts: Array<string> = [];
+    const gate = Deferred.makeUnsafe<void>();
+    const holding = Deferred.makeUnsafe<void>();
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (request) => {
+        prompts.push(request.prompt);
+        const sessionId = request.target.sessionId ?? decodeSessionId(`h-${prompts.length}`);
+        return Stream.make(SessionReady.make({ sessionId })).pipe(
+          Stream.concat(
+            request.prompt.endsWith("hold")
+              ? Stream.fromEffectDrain(
+                  Deferred.succeed(holding, undefined).pipe(Effect.andThen(Deferred.await(gate))),
+                )
+              : request.prompt === "compact"
+                ? Stream.make(ContextCompacted.make({}))
+                : request.prompt.endsWith("fail")
+                  ? Stream.fail(
+                      new HarnessError({
+                        reason: new StartupFailed({ harness: "claude", message: "no quota" }),
+                      }),
+                    )
+                  : Stream.empty,
+          ),
+          Stream.concat(Stream.make(TurnCompleted.make({ sessionId }))),
+        );
+      },
+    });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const start = (prompt: string) =>
+          orch.delegateTask({ botId: claudeBot.id, prompt: decodeNonBlank(prompt) });
+        const turn = (prompt: string) => Effect.flatMap(start(prompt), orch.waitTask);
+        const userEdit = (before: string, after: string) =>
+          orch.updateBot({
+            botId: claudeBot.id,
+            name: claudeBot.name,
+            target: claudeBot.target,
+            notes: { before, after },
+          });
+
+        yield* userEdit("", "Use tabs.");
+        yield* turn("one");
+        yield* turn("two");
+        expect(prompts[0]).toContain("[Your Notes]");
+        expect(prompts[0]).toContain("Use tabs.");
+        expect(prompts[1]).toBe("two");
+
+        // A user edit mid-turn wins over the bot's older copy; the bot then merges
+        const held = yield* start("hold");
+        yield* Deferred.await(holding);
+        yield* userEdit("Use tabs.", "Use spaces.");
+        const refused = yield* Effect.flip(orch.updateNotes(held, "Use tabs. Be brief."));
+        expect(refused.reason).toMatchObject({ _tag: "BotNotesChanged", current: "Use spaces." });
+        yield* orch.updateNotes(held, "Use spaces. Be brief.");
+        expect((yield* Effect.flip(userEdit("Use spaces.", "Mine"))).reason._tag).toBe(
+          "BotNotesChanged",
+        );
+        yield* Deferred.succeed(gate, undefined);
+        yield* orch.waitTask(held);
+
+        // It wrote them itself, so they aren't repeated; a user's edit is announced
+        yield* turn("three");
+        expect(prompts.at(-1)).toBe("three");
+        yield* userEdit("Use spaces. Be brief.", "Be brief.");
+        yield* turn("four");
+        expect(prompts.at(-1)).toContain("changed since you last saw them");
+
+        // Sent again once compaction may have dropped them, or a turn carrying them failed
+        yield* turn("compact");
+        yield* turn("fail");
+        yield* turn("after");
+        for (const sent of prompts.slice(-2)) expect(sent).toContain("[Your Notes]");
+
+        // Another harness starts a new conversation; another model on the same one doesn't
+        const moveTo = (target: BotConfig["target"]) =>
+          orch.updateBot({ botId: claudeBot.id, name: claudeBot.name, target });
+        yield* moveTo({ _tag: "Claude", model: "claude-opus-5-6" });
+        yield* turn("same harness");
+        expect(prompts.at(-1)).toBe("same harness");
+        yield* moveTo(geminiBot.target);
+        yield* turn("new harness");
+        expect(prompts.at(-1)).toContain("[Your Notes]");
+
+        yield* orch.resetBotSession(claudeBot.id);
+        // A slash command must stay first, so the notes wait a turn
+        yield* turn("/review");
+        expect(prompts.at(-1)).toBe("/review");
+        yield* turn("five");
+        expect(prompts.at(-1)).toContain("[Your Notes]");
+        expect(prompts.at(-1)).toContain("Be brief.");
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
   });
 });
