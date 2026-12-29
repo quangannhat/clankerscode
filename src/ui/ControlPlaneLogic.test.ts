@@ -31,6 +31,10 @@ import {
   TaskToolFinished,
   TaskToolStarted,
   TaskUpdated,
+  ToolCallFailed,
+  ToolCallInterrupted,
+  ToolCallSucceeded,
+  ToolCallTrace,
   ExternalTaskSource,
   LocalTaskSource,
   UserActor,
@@ -63,12 +67,14 @@ import {
   SyncJiraCopies,
   UnlinkJiraProject,
   LoadSnapshot,
+  LoadTaskTrace,
   PreviewJiraIssue,
   SearchJira,
   RegisterBot,
   RegisterProject,
   DispatchWorkTask,
   ResolveApproval,
+  UpdateWorkTask,
 } from "./ControlPlaneLogic.ts";
 import { OrchestratorClient } from "./OrchestratorClient.ts";
 
@@ -481,33 +487,66 @@ describe("ControlPlaneLogic", () => {
         )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId, name: "Bash" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId,
+                name: "Bash",
+                input: { text: '{"cmd":"ls"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId, name: "Bash" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId,
+                name: "Bash",
+                input: { text: '{"cmd":"ls"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolFinished.make({ taskId, toolCallId, ok: true }),
+              event: TaskToolFinished.make({
+                taskId,
+                toolCallId,
+                outcome: ToolCallSucceeded.make({ detail: { text: "ok", clipped: false } }),
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolStarted.make({ taskId, toolCallId: failedToolCallId, name: "Edit" }),
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId: failedToolCallId,
+                name: "Edit",
+                input: { text: '{"file":"a.ts"}', clipped: false },
+              }),
             }),
           )
           .send(
             ControlPlaneMessage.ReceivedEvent({
-              event: TaskToolFinished.make({ taskId, toolCallId: failedToolCallId, ok: false }),
+              event: TaskToolFinished.make({
+                taskId,
+                toolCallId: failedToolCallId,
+                outcome: ToolCallFailed.make({ error: { text: "denied", clipped: false } }),
+              }),
             }),
           );
 
-        expect(s.model.toolTraces[taskId]).toEqual([
-          { toolCallId, name: "Bash", status: "succeeded" },
-          { toolCallId: failedToolCallId, name: "Edit", status: "failed" },
+        expect(s.model.toolTraces[taskId]?.entries).toEqual([
+          {
+            toolCallId,
+            name: "Bash",
+            input: { text: '{"cmd":"ls"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "ok", clipped: false } },
+          },
+          {
+            toolCallId: failedToolCallId,
+            name: "Edit",
+            input: { text: '{"file":"a.ts"}', clipped: false },
+            outcome: { _tag: "Failed", error: { text: "denied", clipped: false } },
+          },
         ]);
 
         const subagentUpdate = (status: string, totalTokens: number) =>
@@ -1368,6 +1407,319 @@ describe("OrchestratorClient.layerRpc (in-process EffectRPC)", () => {
         );
         s.resolve(LoadJiraStatuses, xyzStatuses);
         s.resolve(SearchJira, listed("z", []));
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("handles work task status updates, send-back comments (including BotBusy failure), and active-run guard", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const doneRunId = decodeTaskId("task-10");
+        const activeRunId = decodeTaskId("task-11");
+        const inReviewTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-10"),
+          projectId: mainProject.id,
+          title: "Implement trace view",
+          description: "",
+          status: "in_review",
+          source: LocalTaskSource.make({}),
+          assignedBotId: claudeBot.id,
+          details: "Done!",
+          activity: [
+            WorkTaskDispatchedActivity.make({
+              at: 10,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: doneRunId,
+            }),
+          ],
+          updatedAt: 10,
+        });
+        const doneRun = TaskRecord.make({
+          id: doneRunId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: {
+            _tag: "Done",
+            prompt: "Do it",
+            output: "Done!",
+            answerStart: 0,
+            sessionId: decodeSessionId("s-10"),
+          },
+          toolCount: 2,
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [inReviewTask],
+            tasks: [doneRun],
+          }),
+        );
+        // Startup never eagerly loads traces
+        expect(s.pending).toHaveLength(0);
+
+        s.send(ControlPlaneMessage.OpenedWorkTask({ workTaskId: inReviewTask.id }));
+
+        // Blank send-back comment is rejected locally
+        s.send(ControlPlaneMessage.ChangedSendBackComment({ value: "   " })).send(
+          ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id }),
+        );
+        expect(s.pending).toHaveLength(0);
+        expect(s.model.error).toContain("comment");
+
+        // Non-blank comment dispatches with session: "resume"; failure keeps the typed comment
+        s.send(ControlPlaneMessage.ChangedSendBackComment({ value: "Fix null check" }))
+          .send(ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id }))
+          .expectExact(DispatchWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: {
+            workTaskId: inReviewTask.id,
+            botId: claudeBot.id,
+            session: "resume",
+            note: "Fix null check",
+          },
+        });
+        s.resolve(DispatchWorkTask, ControlPlaneMessage.CommandFailed({ message: "BotBusy" }));
+        expect(s.model.error).toBe("BotBusy");
+        expect(s.model.sendBackComment).toBe("Fix null check");
+
+        // Retry succeeds and clears the typed comment
+        s.send(ControlPlaneMessage.SubmittedSendBack({ workTaskId: inReviewTask.id })).expectExact(
+          DispatchWorkTask,
+        );
+        const dispatchedTask = WorkTask.make({
+          ...inReviewTask,
+          status: "in_progress",
+          activity: [
+            ...inReviewTask.activity,
+            WorkTaskDispatchedActivity.make({
+              at: 20,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: activeRunId,
+            }),
+          ],
+          updatedAt: 20,
+        });
+        s.resolve(
+          DispatchWorkTask,
+          ControlPlaneMessage.WorkTaskDispatched({
+            workTask: dispatchedTask,
+            taskId: activeRunId,
+          }),
+        );
+        expect(s.model.sendBackComment).toBe("");
+
+        // While the active run is Running, status updates are ignored
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: activeRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: { _tag: "Running", prompt: "Fix null check" },
+              }),
+            }),
+          }),
+        ).send(
+          ControlPlaneMessage.RequestedWorkTaskStatus({
+            workTaskId: inReviewTask.id,
+            status: "done",
+          }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // Once the run finishes, Accept (done) and Reopen (todo) fire UpdateWorkTask
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: activeRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Done",
+                  prompt: "Fix null check",
+                  output: "Fixed",
+                  answerStart: 0,
+                  sessionId: decodeSessionId("s-10"),
+                },
+              }),
+            }),
+          }),
+        )
+          .send(
+            ControlPlaneMessage.RequestedWorkTaskStatus({
+              workTaskId: inReviewTask.id,
+              status: "done",
+            }),
+          )
+          .expectExact(UpdateWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { id: inReviewTask.id, status: "done" },
+        });
+        const acceptedTask = WorkTask.make({ ...dispatchedTask, status: "done", updatedAt: 30 });
+        s.resolve(UpdateWorkTask, ControlPlaneMessage.WorkTaskSaved({ workTask: acceptedTask }));
+        expect(s.model.workTasks[0]?.status).toBe("done");
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("merges loaded and overlapping live tool traces without duplicating, losing, or regressing calls", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* Story.make(ControlPlaneLogic, {});
+        const taskId = decodeTaskId("task-overlap");
+        const tc1 = decodeToolCallId("tc-1");
+        const tc2 = decodeToolCallId("tc-2");
+        const tc3 = decodeToolCallId("tc-3");
+
+        const runningTask = TaskRecord.make({
+          id: taskId,
+          owner: { _tag: "Bot", botId: claudeBot.id },
+          state: { _tag: "Running", prompt: "Analyze" },
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [runningTask],
+          }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // User opens the run's trace -> LoadTaskTrace is in flight
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId }))
+          .expectExact(LoadTaskTrace)
+          .keepPending(LoadTaskTrace);
+
+        // While LoadTaskTrace is in flight:
+        // - tc-2 finishes live (even though the client hasn't seen tc-2's TaskToolStarted yet!)
+        // - tc-3 starts live
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskToolFinished.make({
+              taskId,
+              toolCallId: tc2,
+              outcome: ToolCallSucceeded.make({ detail: { text: "live detail", clipped: false } }),
+            }),
+          }),
+        )
+          .keepPending(LoadTaskTrace)
+          .send(
+            ControlPlaneMessage.ReceivedEvent({
+              event: TaskToolStarted.make({
+                taskId,
+                toolCallId: tc3,
+                name: "Edit",
+                input: { text: '{"file":"x.ts"}', clipped: false },
+              }),
+            }),
+          );
+
+        // LoadTaskTrace returns an older DB snapshot: tc-1 Succeeded, tc-2 still Running
+        s.resolve(
+          LoadTaskTrace,
+          ControlPlaneMessage.LoadedTaskTrace({
+            taskId,
+            traces: [
+              ToolCallTrace.make({
+                toolCallId: tc1,
+                name: "Read",
+                input: { text: '{"file":"a.ts"}', clipped: false },
+                outcome: ToolCallSucceeded.make({ detail: { text: "a", clipped: false } }),
+              }),
+              ToolCallTrace.make({
+                toolCallId: tc2,
+                name: "Bash",
+                input: { text: '{"cmd":"test"}', clipped: false },
+                outcome: { _tag: "Running" },
+              }),
+            ],
+          }),
+        );
+
+        // Merged in exact order: tc-1 (Succeeded), tc-2 (upgraded to live Succeeded!), tc-3 (Running)
+        expect(s.model.toolTraces[taskId]?.entries).toEqual([
+          {
+            toolCallId: tc1,
+            name: "Read",
+            input: { text: '{"file":"a.ts"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "a", clipped: false } },
+          },
+          {
+            toolCallId: tc2,
+            name: "Bash",
+            input: { text: '{"cmd":"test"}', clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "live detail", clipped: false } },
+          },
+          {
+            toolCallId: tc3,
+            name: "Edit",
+            input: { text: '{"file":"x.ts"}', clipped: false },
+            outcome: { _tag: "Running" },
+          },
+        ]);
+
+        // Collapsing and reopening once loaded does NOT re-fetch
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId })).send(
+          ControlPlaneMessage.ToggledRunTrace({ taskId }),
+        );
+        expect(s.pending).toHaveLength(0);
+
+        // If the task transitions to Cancelled, any still-Running tool call becomes Interrupted
+        s.send(
+          ControlPlaneMessage.ReceivedEvent({
+            event: TaskUpdated.make({
+              task: TaskRecord.make({
+                id: taskId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: { _tag: "Cancelled", prompt: "Analyze", output: "partial" },
+              }),
+            }),
+          }),
+        );
+        expect(s.model.toolTraces[taskId]?.entries[2]?.outcome).toEqual(
+          ToolCallInterrupted.make({}),
+        );
+
+        // Expanding a tool chip and then removing its bot cleans up trace and expanded state
+        s.send(ControlPlaneMessage.ToggledToolCall({ taskId, toolCallId: tc1 }));
+        expect(s.model.expandedToolCalls).toEqual([`${taskId}:${tc1}`]);
+        s.send(ControlPlaneMessage.BotRemoved({ botId: claudeBot.id }));
+        expect(s.model.toolTraces[taskId]).toBeUndefined();
+        expect(s.model.expandedToolCalls).toEqual([]);
+
+        // Failed trace load resets open/loadStatus so the user can retry
+        const retryId = decodeTaskId("task-retry");
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId: retryId }))
+          .expectExact(LoadTaskTrace)
+          .resolve(
+            LoadTaskTrace,
+            ControlPlaneMessage.TaskTraceLoadFailed({ taskId: retryId, message: "offline" }),
+          );
+        expect(s.model.toolTraces[retryId]).toEqual({
+          entries: [],
+          pendingFinishes: {},
+          loadStatus: "idle",
+          open: false,
+        });
+        s.send(ControlPlaneMessage.ToggledRunTrace({ taskId: retryId }))
+          .expectExact(LoadTaskTrace)
+          .resolve(
+            LoadTaskTrace,
+            ControlPlaneMessage.LoadedTaskTrace({ taskId: retryId, traces: [] }),
+          );
+        expect(s.model.toolTraces[retryId]?.loadStatus).toBe("loaded");
       }).pipe(Effect.scoped),
     );
   });

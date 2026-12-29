@@ -22,8 +22,10 @@ import {
   SendToChatSessionInput,
   type UpdateBotInput,
   type UpdateChatSessionInput,
+  type UpdateWorkTaskInput,
   TaskId,
   TaskRecord,
+  type ToolCallTrace,
   WorkTask,
 } from "../orchestrator/schema.ts";
 import type {
@@ -112,10 +114,14 @@ export class OrchestratorClient extends Context.Service<
     readonly deleteChatSession: (chatSessionId: ChatSessionId) => Effect.Effect<void, ClientError>;
     readonly listWorkTasks: () => Effect.Effect<ReadonlyArray<WorkTask>, ClientError>;
     readonly createWorkTask: (input: CreateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
+    readonly updateWorkTask: (input: UpdateWorkTaskInput) => Effect.Effect<WorkTask, ClientError>;
     readonly dispatchWorkTask: (
       input: DispatchWorkTaskInput,
     ) => Effect.Effect<{ readonly workTask: WorkTask; readonly taskId: TaskId }, ClientError>;
     readonly listTasks: () => Effect.Effect<ReadonlyArray<TaskRecord>, ClientError>;
+    readonly getTaskTrace: (
+      taskId: TaskId,
+    ) => Effect.Effect<ReadonlyArray<ToolCallTrace>, ClientError>;
     readonly delegateTask: (input: DelegateTaskInput) => Effect.Effect<TaskId, ClientError>;
     readonly cancelTask: (taskId: TaskId) => Effect.Effect<void, ClientError>;
     readonly resolveApproval: (
@@ -184,8 +190,10 @@ export class OrchestratorClient extends Context.Service<
         rpc.DeleteChatSession({ chatSessionId }).pipe(Effect.mapError(toClientError)),
       listWorkTasks: () => rpc.ListWorkTasks().pipe(Effect.mapError(toClientError)),
       createWorkTask: (input) => rpc.CreateWorkTask(input).pipe(Effect.mapError(toClientError)),
+      updateWorkTask: (input) => rpc.UpdateWorkTask(input).pipe(Effect.mapError(toClientError)),
       dispatchWorkTask: (input) => rpc.DispatchWorkTask(input).pipe(Effect.mapError(toClientError)),
       listTasks: () => rpc.ListTasks().pipe(Effect.mapError(toClientError)),
+      getTaskTrace: (taskId) => rpc.GetTaskTrace({ taskId }).pipe(Effect.mapError(toClientError)),
       delegateTask: (input) => rpc.DelegateTask(input).pipe(Effect.mapError(toClientError)),
       cancelTask: (taskId) => rpc.CancelTask({ taskId }).pipe(Effect.mapError(toClientError)),
       resolveApproval: (approvalId, decision) =>

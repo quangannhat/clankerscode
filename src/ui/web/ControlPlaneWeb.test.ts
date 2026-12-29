@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import { Locator } from "effect/ui/testing";
-import { NonBlankString, SessionId } from "../../harness/schema.ts";
+import { NonBlankString, SessionId, ToolCallId } from "../../harness/schema.ts";
 import {
   RoutineId,
   RoutineListResult,
@@ -23,9 +23,13 @@ import {
   ProjectConfig,
   TaskId,
   TaskRecord,
+  ToolCallFailed,
+  ToolCallSucceeded,
+  ToolCallTrace,
   UserActor,
   WorkTask,
   WorkTaskCreatedActivity,
+  WorkTaskDispatchedActivity,
   WorkTaskId,
 } from "../../orchestrator/schema.ts";
 import {
@@ -35,9 +39,11 @@ import {
   CreateChatSession,
   DelegateTask,
   DeleteChatSession,
+  DispatchWorkTask,
   RemoveBot,
   UpdateBot,
   UpdateChatSession,
+  UpdateWorkTask,
   ImportJiraIssues,
   LinkJiraProject,
   LoadJiraLinks,
@@ -46,6 +52,7 @@ import {
   LoadRoutineRuns,
   LoadRoutines,
   LoadSnapshot,
+  LoadTaskTrace,
   PreviewJiraIssue,
   RegisterBot,
   ResetBotSession,
@@ -64,6 +71,7 @@ const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeTaskId = Schema.decodeUnknownSync(TaskId);
 const decodeApprovalId = Schema.decodeUnknownSync(ApprovalId);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
+const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
 const decodeWorkTaskId = Schema.decodeUnknownSync(WorkTaskId);
 const decodeKeyed = Schema.decodeUnknownSync(Schema.Struct({ elementKey: Schema.String }));
 const decodeRegisterBotArgs = Schema.decodeUnknownEffect(Schema.Struct({ bot: BotConfig }));
@@ -977,6 +985,272 @@ describe("ControlPlaneWeb", () => {
         s.click(HtmlLocator.role("button", { name: "Pause" })).expectExact(SetRoutinePaused);
         expect(s.pending[0]?.command.args).toEqual({ routineId, paused: true });
         s.resolve(SetRoutinePaused, ControlPlaneMessage.CommandSucceeded());
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("settles work tasks (accept, send back with comment, reopen, status select) and disables controls while a run is active", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const doneRunId = decodeTaskId("task-done");
+        const activeRunId = decodeTaskId("task-active");
+        const reviewTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-rev"),
+          projectId: mainProject.id,
+          title: "Add trace drawer",
+          description: "Show tools",
+          status: "in_review",
+          source: LocalTaskSource.make({}),
+          assignedBotId: claudeBot.id,
+          details: "Implemented",
+          activity: [
+            WorkTaskDispatchedActivity.make({
+              at: 1,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: doneRunId,
+            }),
+          ],
+          updatedAt: 1,
+        });
+        const runningTask = WorkTask.make({
+          id: decodeWorkTaskId("wt-run"),
+          projectId: mainProject.id,
+          title: "Busy work",
+          description: "",
+          status: "in_progress",
+          source: LocalTaskSource.make({}),
+          assignedBotId: claudeBot.id,
+          details: "",
+          activity: [
+            WorkTaskDispatchedActivity.make({
+              at: 2,
+              actor: UserActor.make({}),
+              botId: claudeBot.id,
+              runId: activeRunId,
+            }),
+          ],
+          updatedAt: 2,
+        });
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [reviewTask, runningTask],
+            tasks: [
+              TaskRecord.make({
+                id: doneRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Done",
+                  prompt: "Do it",
+                  output: "Implemented",
+                  answerStart: 0,
+                  sessionId: decodeSessionId("s-1"),
+                },
+                toolCount: 0,
+              }),
+              TaskRecord.make({
+                id: activeRunId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: { _tag: "Running", prompt: "Busy" },
+              }),
+            ],
+          }),
+        );
+
+        // Open the in_review task
+        s.click(HtmlLocator.role("button", { name: "Tasks (2)" })).click(
+          HtmlLocator.role("button", { name: /Add trace drawer/ }),
+        );
+
+        // Send back button is disabled while comment is empty
+        expect(
+          s.get(HtmlLocator.role("button", { name: "Send back" })).attrs?.["disabled"],
+        ).toBeDefined();
+
+        // Type comment and send back -> dispatches resume + note; on BotBusy failure keeps text
+        s.type(HtmlLocator.role("textbox", { name: "Send back comment" }), "Handle empty case")
+          .click(HtmlLocator.role("button", { name: "Send back" }))
+          .expectExact(DispatchWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: {
+            workTaskId: reviewTask.id,
+            botId: claudeBot.id,
+            session: "resume",
+            note: "Handle empty case",
+          },
+        });
+        s.resolve(DispatchWorkTask, ControlPlaneMessage.CommandFailed({ message: "BotBusy" }));
+        s.expect(HtmlLocator.role("alert")).toHaveText("BotBusy");
+        expect(
+          HtmlLocator.value(s.get(HtmlLocator.role("textbox", { name: "Send back comment" }))),
+        ).toBe("Handle empty case");
+
+        // Accept moves in_review -> done via UpdateWorkTask
+        s.click(HtmlLocator.role("button", { name: "Accept" })).expectExact(UpdateWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { id: reviewTask.id, status: "done" },
+        });
+        const doneWorkTask = WorkTask.make({ ...reviewTask, status: "done", updatedAt: 10 });
+        s.resolve(UpdateWorkTask, ControlPlaneMessage.WorkTaskSaved({ workTask: doneWorkTask }));
+
+        // Done task shows Reopen button -> moves back to todo
+        s.click(HtmlLocator.role("button", { name: "Reopen" })).expectExact(UpdateWorkTask);
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { id: reviewTask.id, status: "todo" },
+        });
+        const reopenedWorkTask = WorkTask.make({ ...reviewTask, status: "todo", updatedAt: 20 });
+        s.resolve(
+          UpdateWorkTask,
+          ControlPlaneMessage.WorkTaskSaved({ workTask: reopenedWorkTask }),
+        );
+
+        // Status dropdown allows marking blocked by hand
+        s.change(HtmlLocator.role("combobox", { name: "Status" }), "blocked").expectExact(
+          UpdateWorkTask,
+        );
+        expect(s.pending[0]?.command.args).toEqual({
+          input: { id: reviewTask.id, status: "blocked" },
+        });
+        s.resolve(
+          UpdateWorkTask,
+          ControlPlaneMessage.WorkTaskSaved({
+            workTask: WorkTask.make({ ...reviewTask, status: "blocked", updatedAt: 30 }),
+          }),
+        );
+
+        // On the task with an active run, status controls are disabled
+        s.click(HtmlLocator.role("button", { name: /Busy work/ }));
+        expect(
+          s.get(HtmlLocator.role("combobox", { name: "Status" })).attrs?.["disabled"],
+        ).toBeDefined();
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it("loads finished run tool traces lazily, expands tool chips to show input/result/error/clipped, and shows partial output on failed and cancelled turns", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const s = yield* HtmlScene.make(ControlPlaneWeb, {});
+        const doneId = decodeTaskId("task-done");
+        const failedId = decodeTaskId("task-failed");
+        const cancelledId = decodeTaskId("task-cancelled");
+
+        s.resolve(
+          LoadSnapshot,
+          ControlPlaneMessage.LoadedSnapshot({
+            roles: STARTER_ROLES,
+            projects: [mainProject],
+            bots: [claudeBot],
+            chatSessions: [],
+            workTasks: [],
+            tasks: [
+              TaskRecord.make({
+                id: doneId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Done",
+                  prompt: "Inspect files",
+                  output: "All checked.",
+                  answerStart: 0,
+                  sessionId: decodeSessionId("s-1"),
+                },
+                toolCount: 2,
+              }),
+              TaskRecord.make({
+                id: failedId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Failed",
+                  prompt: "Run tests",
+                  output: "Partial output before crash",
+                  error: "Process exited 1",
+                },
+                toolCount: 0,
+              }),
+              TaskRecord.make({
+                id: cancelledId,
+                owner: { _tag: "Bot", botId: claudeBot.id },
+                state: {
+                  _tag: "Cancelled",
+                  prompt: "Long job",
+                  output: "Partial output before cancel",
+                },
+                toolCount: 0,
+              }),
+            ],
+          }),
+        );
+
+        // No trace RPCs fired at startup
+        expect(s.pending).toHaveLength(0);
+
+        // Failed and cancelled turns show their partial output alongside error / Cancelled
+        const chatRegion = HtmlLocator.role("region", { name: "Tasks" });
+        const chatText = textWithin(s.get(chatRegion));
+        expect(chatText).toContain("Partial output before crash");
+        expect(chatText).toContain("Process exited 1");
+        expect(chatText).toContain("Partial output before cancel");
+        expect(chatText).toContain("Cancelled");
+
+        // Finished run shows its tool call count toggle; clicking loads its trace on demand
+        s.click(HtmlLocator.role("button", { name: /2 tool calls/ })).expectExact(LoadTaskTrace);
+        expect(s.pending[0]?.command.args).toEqual({ taskId: doneId });
+        s.resolve(
+          LoadTaskTrace,
+          ControlPlaneMessage.LoadedTaskTrace({
+            taskId: doneId,
+            traces: [
+              ToolCallTrace.make({
+                toolCallId: decodeToolCallId("tc-1"),
+                name: "Read",
+                input: { text: '{"file":"src/main.ts"}', clipped: false },
+                outcome: ToolCallSucceeded.make({
+                  detail: { text: "const x = 1;", clipped: true },
+                }),
+              }),
+              ToolCallTrace.make({
+                toolCallId: decodeToolCallId("tc-2"),
+                name: "Bash",
+                input: { text: '{"cmd":"false"}', clipped: false },
+                outcome: ToolCallFailed.make({
+                  error: { text: "command failed", clipped: false },
+                }),
+              }),
+            ],
+          }),
+        );
+
+        // Tool chips are keyboard-focusable buttons with aria-expanded
+        const readChip = HtmlLocator.role("button", { name: "✓ Read" });
+        const bashChip = HtmlLocator.role("button", { name: "✕ Bash" });
+        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("false");
+        s.expect(HtmlLocator.role("region", { name: "Read details" })).toBeAbsent();
+
+        // Expanding shows input, result, and clipped indicator
+        s.click(readChip);
+        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("true");
+        const readDetails = textWithin(s.get(HtmlLocator.role("region", { name: "Read details" })));
+        expect(readDetails).toContain('{"file":"src/main.ts"}');
+        expect(readDetails).toContain("const x = 1;");
+        expect(readDetails).toContain("clipped");
+
+        // Expanding failed chip shows error
+        s.click(bashChip);
+        const bashDetails = textWithin(s.get(HtmlLocator.role("region", { name: "Bash details" })));
+        expect(bashDetails).toContain('{"cmd":"false"}');
+        expect(bashDetails).toContain("command failed");
+
+        // Clicking again collapses it
+        s.click(readChip);
+        expect(s.get(readChip).attrs?.["aria-expanded"]).toBe("false");
+        s.expect(HtmlLocator.role("region", { name: "Read details" })).toBeAbsent();
       }).pipe(Effect.scoped),
     );
   });

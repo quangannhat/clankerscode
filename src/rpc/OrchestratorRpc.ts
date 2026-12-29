@@ -21,8 +21,10 @@ import {
   SendToChatSessionInput,
   UpdateBotInput,
   UpdateChatSessionInput,
+  UpdateWorkTaskInput,
   TaskId,
   TaskRecord,
+  ToolCallTrace,
   WorkTask,
 } from "../orchestrator/schema.ts";
 import {
@@ -131,6 +133,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
     success: WorkTask,
     error: OrchestratorError,
   }),
+  Rpc.make("UpdateWorkTask", {
+    payload: UpdateWorkTaskInput,
+    success: WorkTask,
+    error: OrchestratorError,
+  }),
   Rpc.make("DispatchWorkTask", {
     payload: DispatchWorkTaskInput,
     success: Schema.Struct({ workTask: WorkTask, taskId: TaskId }),
@@ -142,6 +149,11 @@ export class OrchestratorRpcs extends RpcGroup.make(
   Rpc.make("GetTask", {
     payload: { taskId: TaskId },
     success: TaskRecord,
+    error: OrchestratorError,
+  }),
+  Rpc.make("GetTaskTrace", {
+    payload: { taskId: TaskId },
+    success: Schema.Array(ToolCallTrace),
     error: OrchestratorError,
   }),
   Rpc.make("DelegateTask", {

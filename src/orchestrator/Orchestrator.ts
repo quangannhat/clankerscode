@@ -39,6 +39,7 @@ import {
   type McpServerSpec,
   type SessionId,
   type SessionSetup,
+  type ToolCallId,
   type TurnRequest,
 } from "../harness/schema.ts";
 import {
@@ -52,6 +53,7 @@ import {
   BotNotesChanged,
   BotSaved,
   MAX_BOT_NOTES,
+  MAX_TOOL_RESULT_CHARS,
   BotMessageDelivered,
   BotMessageQueued,
   BotNotFound,
@@ -93,6 +95,11 @@ import {
   TaskToolStarted,
   TaskUpdated,
   TaskWaitingApproval,
+  ToolCallFailed,
+  ToolCallInterrupted,
+  ToolCallRunning,
+  ToolCallSucceeded,
+  ToolCallTrace,
   SystemActor,
   WorkTask,
   WorkTaskBusy,
@@ -105,10 +112,13 @@ import {
   WorkTaskStatusChangedActivity,
   WorkTaskUpdated,
   BotActor,
+  clipText,
+  formatToolInput,
   type BotMessageDelivery,
   type BotSettings,
   type ChatSessionOwner,
   type CreateChatSessionInput,
+  type ToolCallFinishedOutcome,
   type WorkTaskActivity,
   type WorkTaskActor,
   type BotId,
@@ -202,13 +212,14 @@ const applyWorkTaskUpdate = (
   });
 };
 
-/** Assigns `botId`, moves the task to `in_progress` and logs the `Dispatched` run, atomically. */
+/** Assigns `botId`, moves the task to `in_progress`, logs any note, and logs the `Dispatched` run, atomically. */
 const applyDispatch = (
   existing: WorkTask,
   botId: BotId,
   runId: TaskId,
   actor: WorkTaskActor,
   now: number,
+  note?: NonBlankString,
 ): WorkTask => {
   const dispatched = WorkTaskDispatchedActivity.make({ at: now, actor, botId, runId });
   const statusChange =
@@ -222,11 +233,14 @@ const applyDispatch = (
             to: "in_progress",
           }),
         ];
+  const noteEntry = Predicate.isNotUndefined(note)
+    ? [WorkTaskNoteActivity.make({ at: now, actor, text: note })]
+    : [];
   return WorkTask.make({
     ...existing,
     status: "in_progress",
     assignedBotId: botId,
-    activity: [...existing.activity, ...statusChange, dispatched],
+    activity: [...existing.activity, ...noteEntry, ...statusChange, dispatched],
     updatedAt: now,
   });
 };
@@ -662,6 +676,9 @@ export class Orchestrator extends Context.Service<
       input: SendBotMessageInput,
     ) => Effect.Effect<BotMessageDelivery, OrchestratorError>;
     readonly getTask: (taskId: TaskId) => Effect.Effect<TaskRecord, OrchestratorError>;
+    readonly getTaskTrace: (
+      taskId: TaskId,
+    ) => Effect.Effect<ReadonlyArray<ToolCallTrace>, OrchestratorError>;
     readonly listTasks: () => Effect.Effect<ReadonlyArray<TaskRecord>>;
     readonly waitTask: (taskId: TaskId) => Effect.Effect<TaskRecord, OrchestratorError>;
     readonly cancelTask: (taskId: TaskId) => Effect.Effect<void, OrchestratorError>;
@@ -679,6 +696,7 @@ export class Orchestrator extends Context.Service<
         const adapter = yield* HarnessAdapter;
         const store = yield* OrchestratorStore;
         const snapshot = yield* store.loadSnapshot();
+        yield* store.interruptAllRunningToolCalls();
 
         const initialSessions = new Map<ChatSessionId, ChatSession>(
           snapshot.chatSessions.map((s) => [s.id, s]),
@@ -689,6 +707,7 @@ export class Orchestrator extends Context.Service<
         const interruptedRunIds: Array<TaskId> = [];
         for (const task of snapshot.tasks) {
           if (task.state._tag === "Running" || task.state._tag === "WaitingApproval") {
+            const toolCount = yield* store.countTaskTrace(task.id);
             const interrupted = TaskRecord.make({
               id: task.id,
               owner: task.owner,
@@ -698,6 +717,7 @@ export class Orchestrator extends Context.Service<
                 "",
                 Option.fromUndefinedOr(task.state.sessionId),
               ),
+              toolCount,
             });
             yield* store.saveTask(interrupted);
             initialTasks.set(task.id, interrupted);
@@ -809,6 +829,12 @@ export class Orchestrator extends Context.Service<
         ): Effect.fn.Return<Option.Option<TaskRecord>> {
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
+              const current = (yield* Ref.get(tasksRef)).get(taskId);
+              if (Predicate.isNotUndefined(current) && isTerminalTaskState(current.state)) {
+                return Option.none<TaskRecord>();
+              }
+              const terminal = isTerminalTaskState(nextState);
+              const traceCount = terminal ? yield* store.countTaskTrace(taskId) : undefined;
               const updated = yield* Ref.modify(tasksRef, (m) => {
                 const existing = m.get(taskId);
                 if (Predicate.isNotUndefined(existing) && isTerminalTaskState(existing.state)) {
@@ -818,20 +844,40 @@ export class Orchestrator extends Context.Service<
                 if (Predicate.isUndefined(resolvedOwner)) {
                   return [Option.none<TaskRecord>(), m] as const;
                 }
-                const record = TaskRecord.make({
-                  id: taskId,
-                  owner: resolvedOwner,
-                  state: nextState,
-                });
+                const record = Predicate.isNotUndefined(traceCount)
+                  ? TaskRecord.make({
+                      id: taskId,
+                      owner: resolvedOwner,
+                      state: nextState,
+                      toolCount: traceCount,
+                    })
+                  : TaskRecord.make({
+                      id: taskId,
+                      owner: resolvedOwner,
+                      state: nextState,
+                    });
                 const next = new Map(m);
                 next.set(taskId, record);
                 return [Option.some(record), next] as const;
               });
 
               if (Option.isSome(updated)) {
+                if (terminal) {
+                  const interruptedIds = yield* store.interruptRunningToolCalls(taskId);
+                  for (const toolCallId of interruptedIds) {
+                    yield* PubSub.publish(
+                      pubsub,
+                      TaskToolFinished.make({
+                        taskId,
+                        toolCallId,
+                        outcome: ToolCallInterrupted.make({}),
+                      }),
+                    );
+                  }
+                }
                 yield* store.saveTask(updated.value);
                 yield* PubSub.publish(pubsub, TaskUpdated.make({ task: updated.value }));
-                if (isTerminalTaskState(nextState)) {
+                if (terminal) {
                   yield* settleWorkTasksForRun(taskId);
                 }
               }
@@ -1286,29 +1332,56 @@ export class Orchestrator extends Context.Service<
           return workTask;
         });
 
+        /** Serializes work-task dispatches and user status checks so busy checks cannot interleave. */
+        const dispatchLock = yield* Semaphore.make(1);
+
+        const activeRunOfWorkTask = Effect.fnUntraced(function* (workTask: WorkTask) {
+          const active = latestDispatch(workTask);
+          if (Option.isNone(active)) return Option.none<typeof WorkTaskDispatchedActivity.Type>();
+          const run = (yield* Ref.get(tasksRef)).get(active.value.runId);
+          return Predicate.isNotUndefined(run) && !isTerminalTaskState(run.state)
+            ? active
+            : Option.none<typeof WorkTaskDispatchedActivity.Type>();
+        });
+
         const updateWorkTask = Effect.fn("Orchestrator.updateWorkTask")(function* (
           input: UpdateWorkTaskInput,
           actor: WorkTaskActor,
         ) {
-          const now = yield* Clock.currentTimeMillis;
-          const updated = yield* modifyWorkTask(input.id, (existing) =>
-            Option.some(applyWorkTaskUpdate(existing, input, actor, now)),
-          );
-          if (Option.isNone(updated)) {
-            return yield* new OrchestratorError({
-              reason: new WorkTaskNotFound({ workTaskId: input.id }),
-            });
-          }
-          if (actor._tag === "Bot" && Predicate.isNotUndefined(input.details)) {
-            const runId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
-            const current = latestDispatch(updated.value);
-            // Only its own task: a report on another one doesn't replace this run's answer.
-            if (Option.isSome(current) && current.value.runId === runId) {
-              yield* Ref.update(reportedRunsRef, (runs) => new Set(runs).add(current.value.runId));
+          const apply = Effect.gen(function* () {
+            const current = yield* getWorkTask(input.id);
+            if (actor._tag === "User" && Predicate.isNotUndefined(input.status)) {
+              const active = yield* activeRunOfWorkTask(current);
+              if (Option.isSome(active)) {
+                return yield* new OrchestratorError({
+                  reason: new WorkTaskBusy({
+                    workTaskId: current.id,
+                    activeRunId: active.value.runId,
+                  }),
+                });
+              }
             }
-          }
-          yield* commitWorkTask(updated.value);
-          return updated.value;
+            const now = yield* Clock.currentTimeMillis;
+            const updated = yield* modifyWorkTask(input.id, (existing) =>
+              Option.some(applyWorkTaskUpdate(existing, input, actor, now)),
+            );
+            if (Option.isNone(updated)) {
+              return yield* new OrchestratorError({
+                reason: new WorkTaskNotFound({ workTaskId: input.id }),
+              });
+            }
+            if (actor._tag === "Bot" && Predicate.isNotUndefined(input.details)) {
+              const runId = (yield* Ref.get(activeBotTasksRef)).get(actor.botId);
+              const latest = latestDispatch(updated.value);
+              // Only its own task: a report on another one doesn't replace this run's answer.
+              if (Option.isSome(latest) && latest.value.runId === runId) {
+                yield* Ref.update(reportedRunsRef, (runs) => new Set(runs).add(latest.value.runId));
+              }
+            }
+            yield* commitWorkTask(updated.value);
+            return updated.value;
+          });
+          return actor._tag === "User" ? yield* dispatchLock.withPermits(1)(apply) : yield* apply;
         });
 
         const getWorkTask = Effect.fn("Orchestrator.getWorkTask")(function* (id: WorkTaskId) {
@@ -1539,6 +1612,11 @@ export class Orchestrator extends Context.Service<
           return task;
         });
 
+        const getTaskTrace = Effect.fn("Orchestrator.getTaskTrace")(function* (taskId: TaskId) {
+          yield* getTask(taskId);
+          return yield* store.loadTaskTrace(taskId);
+        });
+
         const listTasks = Effect.fn("Orchestrator.listTasks")(function* () {
           const tasks = yield* Ref.get(tasksRef);
           return Array.from(tasks.values());
@@ -1612,6 +1690,27 @@ export class Orchestrator extends Context.Service<
           const taskApprovalsRef = yield* Ref.make<ReadonlyMap<ApprovalId, PendingApproval>>(
             new Map(),
           );
+          const runToolsRef = yield* Ref.make<
+            ReadonlyMap<ToolCallId, { readonly seq: number; readonly entry: ToolCallTrace }>
+          >(new Map());
+
+          const finishToolCall = Effect.fnUntraced(function* (
+            toolCallId: ToolCallId,
+            outcome: ToolCallFinishedOutcome,
+          ) {
+            const updated = yield* Ref.modify(runToolsRef, (m) => {
+              const existing = m.get(toolCallId);
+              if (Predicate.isUndefined(existing)) return [Option.none(), m] as const;
+              const entry = ToolCallTrace.make({ ...existing.entry, outcome });
+              const next = new Map(m);
+              next.set(toolCallId, { seq: existing.seq, entry });
+              return [Option.some({ seq: existing.seq, entry }), next] as const;
+            });
+            if (Option.isSome(updated)) {
+              yield* store.saveToolCall(taskId, updated.value.seq, updated.value.entry);
+            }
+            yield* PubSub.publish(pubsub, TaskToolFinished.make({ taskId, toolCallId, outcome }));
+          });
 
           const syncApprovalState = Effect.fnUntraced(function* () {
             const [pendingMap, session] = yield* Effect.all([
@@ -1680,23 +1779,53 @@ export class Orchestrator extends Context.Service<
                   yield* PubSub.publish(pubsub, TaskTextDelta.make({ taskId, text: e.text }));
                 }),
               ToolStarted: (e) =>
-                Ref.update(replyRef, (reply) => ({ ...reply, toolSinceText: true })).pipe(
-                  Effect.andThen(
-                    PubSub.publish(
-                      pubsub,
-                      TaskToolStarted.make({ taskId, toolCallId: e.toolCallId, name: e.name }),
-                    ),
-                  ),
-                ),
+                Effect.gen(function* () {
+                  const input = formatToolInput(e.input);
+                  const recorded = yield* Ref.modify(runToolsRef, (m) => {
+                    const existing = m.get(e.toolCallId);
+                    const seq = Predicate.isNotUndefined(existing) ? existing.seq : m.size;
+                    const outcome =
+                      Predicate.isNotUndefined(existing) &&
+                      existing.entry.outcome._tag !== "Running"
+                        ? existing.entry.outcome
+                        : ToolCallRunning.make({});
+                    const entry = ToolCallTrace.make({
+                      toolCallId: e.toolCallId,
+                      name: e.name,
+                      input,
+                      outcome,
+                    });
+                    const next = new Map(m);
+                    next.set(e.toolCallId, { seq, entry });
+                    return [{ seq, entry }, next] as const;
+                  });
+                  yield* Ref.update(replyRef, (reply) => ({ ...reply, toolSinceText: true }));
+                  yield* store.saveToolCall(taskId, recorded.seq, recorded.entry);
+                  yield* PubSub.publish(
+                    pubsub,
+                    TaskToolStarted.make({
+                      taskId,
+                      toolCallId: e.toolCallId,
+                      name: e.name,
+                      input,
+                    }),
+                  );
+                }),
               ToolSucceeded: (e) =>
-                PubSub.publish(
-                  pubsub,
-                  TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: true }),
+                finishToolCall(
+                  e.toolCallId,
+                  Predicate.isNotUndefined(e.detail)
+                    ? ToolCallSucceeded.make({
+                        detail: clipText(e.detail, MAX_TOOL_RESULT_CHARS),
+                      })
+                    : ToolCallSucceeded.make({}),
                 ),
               ToolFailed: (e) =>
-                PubSub.publish(
-                  pubsub,
-                  TaskToolFinished.make({ taskId, toolCallId: e.toolCallId, ok: false }),
+                finishToolCall(
+                  e.toolCallId,
+                  ToolCallFailed.make({
+                    error: clipText(e.error, MAX_TOOL_RESULT_CHARS),
+                  }),
                 ),
               SubagentUpdated: (e) =>
                 PubSub.publish(pubsub, TaskSubagentUpdated.make({ taskId, subagent: e.subagent })),
@@ -2204,9 +2333,6 @@ export class Orchestrator extends Context.Service<
           }
         });
 
-        /** Serializes dispatches so the busy check, run start and assignment cannot interleave. */
-        const dispatchLock = yield* Semaphore.make(1);
-
         const dispatchWith = Effect.fnUntraced(function* (
           input: DispatchWorkTaskInput,
           actor: WorkTaskActor,
@@ -2219,12 +2345,10 @@ export class Orchestrator extends Context.Service<
               reason: new BotNotFound({ botId: input.botId }),
             });
           }
-          const active = latestDispatch(current);
+          const active = yield* activeRunOfWorkTask(current);
           if (Option.isSome(active)) {
-            const tasks = yield* Ref.get(tasksRef);
-            const run = tasks.get(active.value.runId);
             const isHandoff = actor._tag === "Bot" && actor.botId === active.value.botId;
-            if (Predicate.isNotUndefined(run) && !isTerminalTaskState(run.state) && !isHandoff) {
+            if (!isHandoff) {
               return yield* new OrchestratorError({
                 reason: new WorkTaskBusy({
                   workTaskId: current.id,
@@ -2258,11 +2382,11 @@ export class Orchestrator extends Context.Service<
           );
           const now = yield* Clock.currentTimeMillis;
           const dispatched = yield* modifyWorkTask(input.workTaskId, (latest) =>
-            Option.some(applyDispatch(latest, input.botId, taskId, actor, now)),
+            Option.some(applyDispatch(latest, input.botId, taskId, actor, now, input.note)),
           );
           // The task existed a moment ago and tasks are never deleted.
           const workTask = Option.getOrElse(dispatched, () =>
-            applyDispatch(current, input.botId, taskId, actor, now),
+            applyDispatch(current, input.botId, taskId, actor, now, input.note),
           );
           yield* commitWorkTask(workTask);
           // If the run finished before `Dispatched` was recorded, settle it now.
@@ -2352,6 +2476,7 @@ export class Orchestrator extends Context.Service<
           delegateTask,
           sendBotMessage,
           getTask,
+          getTaskTrace,
           listTasks,
           waitTask,
           cancelTask,

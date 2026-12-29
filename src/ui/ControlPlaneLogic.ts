@@ -1,4 +1,14 @@
-import { Context, Effect, Layer, Match, Option, Predicate, Schema, Stream } from "effect";
+import {
+  Array as Arr,
+  Context,
+  Effect,
+  Layer,
+  Match,
+  Option,
+  Predicate,
+  Schema,
+  Stream,
+} from "effect";
 import { Command, Component, Head, Subscription, UiSchema } from "effect/ui";
 import {
   ApprovalDecision,
@@ -36,11 +46,19 @@ import {
   SessionChoice,
   TaskId,
   TaskRecord,
+  ToolCallFinishedOutcome,
+  ToolCallInterrupted,
+  ToolCallRunning,
+  ToolCallTrace,
+  type ToolCallOutcome,
   BotNotesEdit,
   UpdateBotInput,
   UpdateChatSessionInput,
+  UpdateWorkTaskInput,
   WorkTask,
+  WorkTaskDispatchedActivity,
   WorkTaskId,
+  WorkTaskStatus,
   type WorkTaskActor,
 } from "../orchestrator/schema.ts";
 import {
@@ -85,15 +103,37 @@ export type WorkspaceArea = typeof WorkspaceArea.Type;
 export const RoutineOutputTab = Schema.Literals(["output", "raw"]);
 export type RoutineOutputTab = typeof RoutineOutputTab.Type;
 
-export const ToolTraceStatus = Schema.Literals(["running", "succeeded", "failed"]);
-export type ToolTraceStatus = typeof ToolTraceStatus.Type;
+export const TraceLoadStatus = Schema.Literals(["idle", "loading", "loaded"]);
+export type TraceLoadStatus = typeof TraceLoadStatus.Type;
 
-export const ToolTraceEntry = Schema.Struct({
-  toolCallId: ToolCallId,
-  name: Schema.NonEmptyString,
-  status: ToolTraceStatus,
+export const RunTraceState = Schema.Struct({
+  entries: Schema.Array(ToolCallTrace),
+  pendingFinishes: Schema.Record(ToolCallId, ToolCallFinishedOutcome),
+  loadStatus: TraceLoadStatus,
+  /** Whether the run's tool calls are open in the chat view. */
+  open: Schema.Boolean,
 });
-export type ToolTraceEntry = typeof ToolTraceEntry.Type;
+export type RunTraceState = typeof RunTraceState.Type;
+
+export const toolCallKey = (taskId: TaskId, toolCallId: ToolCallId): string =>
+  `${taskId}:${toolCallId}`;
+
+/** The active run currently working on `workTask`, if its latest dispatch hasn't finished yet. */
+export const activeRunForWorkTask = (
+  workTask: WorkTask,
+  tasks: ReadonlyArray<TaskRecord>,
+): TaskRecord | undefined => {
+  const latest = Arr.findLast(
+    workTask.activity,
+    (entry): entry is typeof WorkTaskDispatchedActivity.Type => entry._tag === "Dispatched",
+  );
+  if (Option.isNone(latest)) return undefined;
+  const run = tasks.find((t) => t.id === latest.value.runId);
+  return Predicate.isNotUndefined(run) &&
+    (run.state._tag === "Running" || run.state._tag === "WaitingApproval")
+    ? run
+    : undefined;
+};
 
 export const DrawerClosed = Schema.TaggedStruct("Closed", {});
 export const DrawerWorkTaskDetail = Schema.TaggedStruct("WorkTaskDetail", {
@@ -954,6 +994,14 @@ export const ControlPlaneMessage = UiSchema.TaggedEnum({
   ChangedDelegateDraft: { field: DelegateDraftField, value: Schema.String },
   SubmittedDelegate: { workTaskId: WorkTaskId },
   WorkTaskDispatched: { workTask: WorkTask, taskId: TaskId },
+  RequestedWorkTaskStatus: { workTaskId: WorkTaskId, status: WorkTaskStatus },
+  WorkTaskSaved: { workTask: WorkTask },
+  ChangedSendBackComment: { value: Schema.String },
+  SubmittedSendBack: { workTaskId: WorkTaskId },
+  ToggledRunTrace: { taskId: TaskId },
+  LoadedTaskTrace: { taskId: TaskId, traces: Schema.Array(ToolCallTrace) },
+  TaskTraceLoadFailed: { taskId: TaskId, message: Schema.String },
+  ToggledToolCall: { taskId: TaskId, toolCallId: ToolCallId },
   ChangedPrompt: { prompt: Schema.String },
   SubmittedPrompt: {},
   RequestedCancel: { taskId: TaskId },
@@ -1474,6 +1522,46 @@ export class DispatchWorkTask extends Command.Service<DispatchWorkTask>()(
   );
 }
 
+export class UpdateWorkTask extends Command.Service<UpdateWorkTask>()(
+  "clankerscode/ui/UpdateWorkTask",
+  {
+    args: { input: UpdateWorkTaskInput },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ input }) =>
+        mapCommand(client.updateWorkTask(input), (workTask) =>
+          ControlPlaneMessage.WorkTaskSaved({ workTask }),
+        );
+    }),
+  );
+}
+
+export class LoadTaskTrace extends Command.Service<LoadTaskTrace>()(
+  "clankerscode/ui/LoadTaskTrace",
+  {
+    args: { taskId: TaskId },
+    success: ControlPlaneMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* OrchestratorClient;
+      return ({ taskId }) =>
+        client.getTaskTrace(taskId).pipe(
+          Effect.match({
+            onSuccess: (traces) => ControlPlaneMessage.LoadedTaskTrace({ taskId, traces }),
+            onFailure: (err) =>
+              ControlPlaneMessage.TaskTraceLoadFailed({ taskId, message: err.message }),
+          }),
+        );
+    }),
+  );
+}
+
 export class DelegateTask extends Command.Service<DelegateTask>()("clankerscode/ui/DelegateTask", {
   args: { botId: BotId, prompt: NonBlankString },
   success: ControlPlaneMessage,
@@ -1626,7 +1714,9 @@ export const ControlPlaneCommandsLayer = Layer.mergeAll(
   UpdateChatSession.layer,
   DeleteChatSession.layer,
   CreateWorkTask.layer,
+  UpdateWorkTask.layer,
   DispatchWorkTask.layer,
+  LoadTaskTrace.layer,
   DelegateTask.layer,
   CancelTask.layer,
   ResolveApproval.layer,
@@ -1650,8 +1740,9 @@ export const ControlPlaneModel = Schema.Struct({
   drawer: DrawerState,
   tasks: Schema.Array(TaskRecord),
   deltas: Schema.Record(TaskId, Schema.String),
-  toolTraces: Schema.Record(TaskId, Schema.Array(ToolTraceEntry)),
-  /** Helpers a harness ran natively inside a run; live only, like tool traces. */
+  toolTraces: Schema.Record(TaskId, RunTraceState),
+  expandedToolCalls: Schema.Array(Schema.String),
+  /** Helpers a harness ran natively inside a run; live only. */
   subagents: Schema.Record(TaskId, Schema.Array(Subagent)),
   prompt: Schema.String,
   newProjectForm: NewProjectFormState,
@@ -1663,6 +1754,7 @@ export const ControlPlaneModel = Schema.Struct({
   jiraFilter: Schema.NullOr(JiraFilter),
   jiraProjects: JiraProjectsState,
   delegateDraft: DelegateDraft,
+  sendBackComment: Schema.String,
   routinesDir: Schema.String,
   routines: Schema.Array(RoutineSummary),
   routineLoadErrors: Schema.Array(RoutineLoadError),
@@ -1720,16 +1812,157 @@ const switchProject = (model: ControlPlaneModel, projectId: ProjectId) => {
     newWorkTaskForm: closedNewWorkTaskForm(),
     jiraImport: closedJiraImport(),
     delegateDraft: emptyDelegateDraft(),
+    sendBackComment: "",
   };
 };
 
-const upsertToolTrace = (
-  entries: ReadonlyArray<ToolTraceEntry>,
-  next: ToolTraceEntry,
-): Array<ToolTraceEntry> => {
-  const idx = entries.findIndex((e) => e.toolCallId === next.toolCallId);
-  if (idx === -1) return [...entries, next];
-  return entries.map((e, i) => (i === idx ? next : e));
+const outcomeRank = (outcome: ToolCallOutcome): number =>
+  Match.type<ToolCallOutcome>().pipe(
+    Match.tagsExhaustive({
+      Running: () => 0,
+      Interrupted: () => 1,
+      Succeeded: () => 2,
+      Failed: () => 2,
+    }),
+  )(outcome);
+
+const pickNewerOutcome = (base: ToolCallOutcome, incoming: ToolCallOutcome): ToolCallOutcome =>
+  outcomeRank(incoming) >= outcomeRank(base) ? incoming : base;
+
+const emptyRunTrace = (open: boolean, loadStatus: TraceLoadStatus = "idle"): RunTraceState => ({
+  entries: [],
+  pendingFinishes: {},
+  loadStatus,
+  open,
+});
+
+const applyToolStarted = (
+  current: RunTraceState | undefined,
+  toolCallId: ToolCallId,
+  name: ToolCallTrace["name"],
+  input: ToolCallTrace["input"],
+): RunTraceState => {
+  const state = current ?? emptyRunTrace(true);
+  const pending = state.pendingFinishes[toolCallId];
+  const nextPending = { ...state.pendingFinishes };
+  delete nextPending[toolCallId];
+  const existingIdx = state.entries.findIndex((e) => e.toolCallId === toolCallId);
+  const existing = existingIdx !== -1 ? state.entries[existingIdx] : undefined;
+  if (Predicate.isNotUndefined(existing)) {
+    const outcome = Predicate.isNotUndefined(pending)
+      ? pickNewerOutcome(existing.outcome, pending)
+      : existing.outcome;
+    return {
+      ...state,
+      open: true,
+      entries: state.entries.map((e, i) =>
+        i === existingIdx ? ToolCallTrace.make({ toolCallId, name, input, outcome }) : e,
+      ),
+      pendingFinishes: nextPending,
+    };
+  }
+  const outcome: ToolCallOutcome = Predicate.isNotUndefined(pending)
+    ? pending
+    : ToolCallRunning.make({});
+  return {
+    ...state,
+    open: true,
+    entries: [...state.entries, ToolCallTrace.make({ toolCallId, name, input, outcome })],
+    pendingFinishes: nextPending,
+  };
+};
+
+const applyToolFinished = (
+  current: RunTraceState | undefined,
+  toolCallId: ToolCallId,
+  outcome: ToolCallFinishedOutcome,
+): RunTraceState => {
+  const state = current ?? emptyRunTrace(false);
+  const existingIdx = state.entries.findIndex((e) => e.toolCallId === toolCallId);
+  if (existingIdx === -1) {
+    const existingPending = state.pendingFinishes[toolCallId];
+    return {
+      ...state,
+      pendingFinishes: {
+        ...state.pendingFinishes,
+        [toolCallId]: Predicate.isNotUndefined(existingPending)
+          ? outcomeRank(outcome) >= outcomeRank(existingPending)
+            ? outcome
+            : existingPending
+          : outcome,
+      },
+    };
+  }
+  return {
+    ...state,
+    entries: state.entries.map((e, i) =>
+      i === existingIdx
+        ? ToolCallTrace.make({ ...e, outcome: pickNewerOutcome(e.outcome, outcome) })
+        : e,
+    ),
+  };
+};
+
+const mergeLoadedTrace = (
+  current: RunTraceState | undefined,
+  loaded: ReadonlyArray<ToolCallTrace>,
+): RunTraceState => {
+  const state = current ?? emptyRunTrace(true, "loaded");
+  const liveById = new Map<ToolCallId, ToolCallTrace>(state.entries.map((e) => [e.toolCallId, e]));
+  const seen = new Set<ToolCallId>();
+  const nextPending = { ...state.pendingFinishes };
+  const merged: Array<ToolCallTrace> = loaded.map((entry) => {
+    seen.add(entry.toolCallId);
+    let outcome: ToolCallOutcome = entry.outcome;
+    const live = liveById.get(entry.toolCallId);
+    if (Predicate.isNotUndefined(live)) {
+      outcome = pickNewerOutcome(outcome, live.outcome);
+    }
+    const pending = nextPending[entry.toolCallId];
+    if (Predicate.isNotUndefined(pending)) {
+      outcome = pickNewerOutcome(outcome, pending);
+      delete nextPending[entry.toolCallId];
+    }
+    return ToolCallTrace.make({ ...entry, outcome });
+  });
+  for (const liveEntry of state.entries) {
+    if (!seen.has(liveEntry.toolCallId)) {
+      merged.push(liveEntry);
+    }
+  }
+  return {
+    entries: merged,
+    pendingFinishes: nextPending,
+    loadStatus: "loaded",
+    open: state.open,
+  };
+};
+
+const interruptRunningEntries = (state: RunTraceState): RunTraceState => {
+  const hasRunning = state.entries.some((e) => e.outcome._tag === "Running");
+  if (!hasRunning) return state;
+  return {
+    ...state,
+    entries: state.entries.map((e) =>
+      e.outcome._tag === "Running"
+        ? ToolCallTrace.make({ ...e, outcome: ToolCallInterrupted.make({}) })
+        : e,
+    ),
+  };
+};
+
+const keepByTaskIds = <V>(
+  record: Readonly<Record<TaskId, V>>,
+  kept: ReadonlyArray<TaskRecord>,
+): Record<TaskId, V> => {
+  const next: Record<TaskId, V> = {};
+  for (const task of kept) {
+    const value = record[task.id];
+    if (Predicate.isNotUndefined(value)) {
+      next[task.id] = value;
+    }
+  }
+  return next;
 };
 
 const eventSub = Subscription.make(
@@ -1812,6 +2045,7 @@ export const ControlPlaneLogic = Component.define({
       tasks: [],
       deltas: {},
       toolTraces: {},
+      expandedToolCalls: [],
       subagents: {},
       prompt: "",
       newProjectForm: closedNewProjectForm(),
@@ -1822,6 +2056,7 @@ export const ControlPlaneLogic = Component.define({
       jiraFilter: null,
       jiraProjects: JiraProjectsNotLoaded.make({}),
       delegateDraft: emptyDelegateDraft(),
+      sendBackComment: "",
       routinesDir: "",
       routines: [],
       routineLoadErrors: [],
@@ -1920,6 +2155,7 @@ export const ControlPlaneLogic = Component.define({
         sidebarTab: "tasks",
         drawer: DrawerWorkTaskDetail.make({ workTaskId }),
         delegateDraft: emptyDelegateDraft(),
+        sendBackComment: "",
         error: null,
       });
     },
@@ -2499,17 +2735,25 @@ export const ControlPlaneLogic = Component.define({
           )
           .map((cs) => cs.id),
       );
+      const keptTasks = $.model.tasks.filter(
+        (t) =>
+          !(t.owner._tag === "Bot" && t.owner.botId === botId) &&
+          !(
+            Predicate.isNotUndefined(t.owner.chatSessionId) && sessionIds.has(t.owner.chatSessionId)
+          ),
+      );
+      const keptTaskIds = new Set<string>(keptTasks.map((t) => t.id));
       return $.evolve({
         bots: $.model.bots.filter((b) => b.id !== botId),
         chatSessions: $.model.chatSessions.filter((cs) => !sessionIds.has(cs.id)),
-        tasks: $.model.tasks.filter(
-          (t) =>
-            !(t.owner._tag === "Bot" && t.owner.botId === botId) &&
-            !(
-              Predicate.isNotUndefined(t.owner.chatSessionId) &&
-              sessionIds.has(t.owner.chatSessionId)
-            ),
-        ),
+        tasks: keptTasks,
+        deltas: keepByTaskIds($.model.deltas, keptTasks),
+        toolTraces: keepByTaskIds($.model.toolTraces, keptTasks),
+        subagents: keepByTaskIds($.model.subagents, keptTasks),
+        expandedToolCalls: $.model.expandedToolCalls.filter((key) => {
+          const colon = key.indexOf(":");
+          return colon !== -1 && keptTaskIds.has(key.slice(0, colon));
+        }),
         selection:
           $.model.selection._tag === "Bot" && $.model.selection.botId === botId
             ? SelectionNone.make({})
@@ -2518,10 +2762,19 @@ export const ControlPlaneLogic = Component.define({
         error: null,
       });
     },
-    ChatSessionDeleted: ($, { chatSessionId }) =>
-      $.evolve({
+    ChatSessionDeleted: ($, { chatSessionId }) => {
+      const keptTasks = $.model.tasks.filter((t) => t.owner.chatSessionId !== chatSessionId);
+      const keptTaskIds = new Set<string>(keptTasks.map((t) => t.id));
+      return $.evolve({
         chatSessions: $.model.chatSessions.filter((cs) => cs.id !== chatSessionId),
-        tasks: $.model.tasks.filter((t) => t.owner.chatSessionId !== chatSessionId),
+        tasks: keptTasks,
+        deltas: keepByTaskIds($.model.deltas, keptTasks),
+        toolTraces: keepByTaskIds($.model.toolTraces, keptTasks),
+        subagents: keepByTaskIds($.model.subagents, keptTasks),
+        expandedToolCalls: $.model.expandedToolCalls.filter((key) => {
+          const colon = key.indexOf(":");
+          return colon !== -1 && keptTaskIds.has(key.slice(0, colon));
+        }),
         selection:
           $.model.selection._tag === "ChatSession" &&
           $.model.selection.chatSessionId === chatSessionId
@@ -2529,7 +2782,8 @@ export const ControlPlaneLogic = Component.define({
             : $.model.selection,
         itemEdit: ItemEditClosed.make({}),
         error: null,
-      }),
+      });
+    },
     OpenedNewWorkTaskForm: ($, { projectId }) =>
       $.evolve({
         newWorkTaskForm:
@@ -2577,6 +2831,7 @@ export const ControlPlaneLogic = Component.define({
         sidebarTab: "tasks",
         drawer: DrawerWorkTaskDetail.make({ workTaskId: workTask.id }),
         delegateDraft: emptyDelegateDraft(),
+        sendBackComment: "",
         error: null,
       });
       return Predicate.isNull(delegateTo)
@@ -2989,8 +3244,103 @@ export const ControlPlaneLogic = Component.define({
       $.evolve({
         workTasks: upsertWorkTask($.model.workTasks, workTask),
         delegateDraft: emptyDelegateDraft(),
+        sendBackComment: "",
         error: null,
       }),
+    RequestedWorkTaskStatus: ($, { workTaskId, status }) => {
+      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
+      if (
+        Predicate.isUndefined(workTask) ||
+        workTask.status === status ||
+        Predicate.isNotUndefined(activeRunForWorkTask(workTask, $.model.tasks))
+      ) {
+        return $.model;
+      }
+      return $.evolve({ error: null }).run(
+        UpdateWorkTask.make({ input: { id: workTaskId, status } }),
+      );
+    },
+    WorkTaskSaved: ($, { workTask }) =>
+      $.evolve({
+        workTasks: upsertWorkTask($.model.workTasks, workTask),
+        error: null,
+      }),
+    ChangedSendBackComment: ($, { value }) => $.evolve({ sendBackComment: value, error: null }),
+    SubmittedSendBack: ($, { workTaskId }) => {
+      const workTask = $.model.workTasks.find((w) => w.id === workTaskId);
+      if (
+        Predicate.isUndefined(workTask) ||
+        Predicate.isUndefined(workTask.assignedBotId) ||
+        Predicate.isNotUndefined(activeRunForWorkTask(workTask, $.model.tasks))
+      ) {
+        return $.model;
+      }
+      const commentOpt = decodeNonBlankOption($.model.sendBackComment.trim());
+      if (Option.isNone(commentOpt)) {
+        return $.evolve({ error: "Add a comment before sending this task back." });
+      }
+      return $.evolve({ error: null }).run(
+        DispatchWorkTask.make({
+          input: {
+            workTaskId,
+            botId: workTask.assignedBotId,
+            session: "resume",
+            note: commentOpt.value,
+          },
+        }),
+      );
+    },
+    ToggledRunTrace: ($, { taskId }) => {
+      const current = $.model.toolTraces[taskId];
+      if (Predicate.isUndefined(current) || current.loadStatus === "idle") {
+        const next: RunTraceState = {
+          ...(current ?? emptyRunTrace(true)),
+          loadStatus: "loading",
+          open: true,
+        };
+        return $.evolve({
+          toolTraces: { ...$.model.toolTraces, [taskId]: next },
+        }).run(LoadTaskTrace.make({ taskId }));
+      }
+      return $.evolve({
+        toolTraces: {
+          ...$.model.toolTraces,
+          [taskId]: { ...current, open: !current.open },
+        },
+      });
+    },
+    LoadedTaskTrace: ($, { taskId, traces }) =>
+      $.evolve({
+        toolTraces: {
+          ...$.model.toolTraces,
+          [taskId]: mergeLoadedTrace($.model.toolTraces[taskId], traces),
+        },
+      }),
+    TaskTraceLoadFailed: ($, { taskId, message }) => {
+      const current = $.model.toolTraces[taskId];
+      return $.evolve({
+        toolTraces: Predicate.isNotUndefined(current)
+          ? {
+              ...$.model.toolTraces,
+              [taskId]: {
+                ...current,
+                loadStatus: "idle",
+                open: current.entries.length > 0 ? current.open : false,
+              },
+            }
+          : $.model.toolTraces,
+        error: message,
+      });
+    },
+    ToggledToolCall: ($, { taskId, toolCallId }) => {
+      const key = toolCallKey(taskId, toolCallId);
+      const expanded = $.model.expandedToolCalls;
+      return $.evolve({
+        expandedToolCalls: expanded.includes(key)
+          ? expanded.filter((k) => k !== key)
+          : [...expanded, key],
+      });
+    },
     ChangedPrompt: ($, { prompt }) => $.evolve({ prompt }),
     SubmittedPrompt: ($) => {
       const promptOpt = decodeNonBlankOption($.model.prompt.trim());
@@ -3060,7 +3410,23 @@ export const ControlPlaneLogic = Component.define({
     ReceivedEvent: ($, { event }) =>
       Match.type<OrchestratorEvent>().pipe(
         Match.tagsExhaustive({
-          TaskUpdated: ({ task }) => $.evolve({ tasks: upsertById($.model.tasks, task) }),
+          TaskUpdated: ({ task }) => {
+            const currentTrace = $.model.toolTraces[task.id];
+            const isTerminal =
+              task.state._tag === "Done" ||
+              task.state._tag === "Failed" ||
+              task.state._tag === "Cancelled";
+            return $.evolve({
+              tasks: upsertById($.model.tasks, task),
+              toolTraces:
+                isTerminal && Predicate.isNotUndefined(currentTrace)
+                  ? {
+                      ...$.model.toolTraces,
+                      [task.id]: interruptRunningEntries(currentTrace),
+                    }
+                  : $.model.toolTraces,
+            });
+          },
           WorkTaskUpdated: ({ workTask }) =>
             $.evolve({ workTasks: upsertWorkTask($.model.workTasks, workTask) }),
           ChatSessionUpdated: ({ session }) => $.evolve(applyChatSessionUpdate($.model, session)),
@@ -3080,28 +3446,20 @@ export const ControlPlaneLogic = Component.define({
                 [taskId]: `${$.model.deltas[taskId] ?? ""}${text}`,
               },
             }),
-          TaskToolStarted: ({ taskId, toolCallId, name }) => {
-            const existing = $.model.toolTraces[taskId] ?? [];
-            const nextEntry: ToolTraceEntry = { toolCallId, name, status: "running" };
-            return $.evolve({
+          TaskToolStarted: ({ taskId, toolCallId, name, input }) =>
+            $.evolve({
               toolTraces: {
                 ...$.model.toolTraces,
-                [taskId]: upsertToolTrace(existing, nextEntry),
+                [taskId]: applyToolStarted($.model.toolTraces[taskId], toolCallId, name, input),
               },
-            });
-          },
-          TaskToolFinished: ({ taskId, toolCallId, ok }) => {
-            const existing = $.model.toolTraces[taskId] ?? [];
-            const nextStatus: ToolTraceStatus = ok ? "succeeded" : "failed";
-            return $.evolve({
+            }),
+          TaskToolFinished: ({ taskId, toolCallId, outcome }) =>
+            $.evolve({
               toolTraces: {
                 ...$.model.toolTraces,
-                [taskId]: existing.map((entry) =>
-                  entry.toolCallId === toolCallId ? { ...entry, status: nextStatus } : entry,
-                ),
+                [taskId]: applyToolFinished($.model.toolTraces[taskId], toolCallId, outcome),
               },
-            });
-          },
+            }),
           TaskSubagentUpdated: ({ taskId, subagent }) =>
             $.evolve({
               subagents: {

@@ -25,6 +25,7 @@ import {
   StartupFailed,
   TextDelta,
   ToolCallId,
+  ToolFailed,
   ToolStarted,
   ToolSucceeded,
   TurnCompleted,
@@ -34,10 +35,14 @@ import { MaxAutoBotTurns, MaxDelegationWait, Orchestrator } from "./Orchestrator
 import { OrchestratorStore } from "./Store.ts";
 import {
   ApprovalId,
+  BotActor,
   BotConfig,
   BotId,
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
   ProjectConfig,
   TaskId,
+  UserActor,
   type OrchestratorEvent,
   type WorkTaskId,
 } from "./schema.ts";
@@ -1948,6 +1953,348 @@ describe("bot notes", () => {
         yield* turn("five");
         expect(prompts.at(-1)).toContain("[Your Notes]");
         expect(prompts.at(-1)).toContain("Be brief.");
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("records dispatch notes in activity, guards user status changes while a run is active, and supports accept/reopen/send-back", async () => {
+    const holdGate = Deferred.makeUnsafe<void>();
+    const holding = Deferred.makeUnsafe<void>();
+    const prompts: Array<string> = [];
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        prompts.push(req.prompt);
+        const sessionId = req.target.sessionId ?? decodeSessionId("sess-settle");
+        if (req.prompt.includes("Initial brief")) {
+          return Stream.concat(
+            Stream.fromEffect(
+              Deferred.succeed(holding, undefined).pipe(
+                Effect.andThen(Deferred.await(holdGate)),
+                Effect.as(SessionReady.make({ sessionId })),
+              ),
+            ),
+            Stream.fromIterable([
+              TextDelta.make({ text: "First pass done." }),
+              TurnCompleted.make({ sessionId }),
+            ]),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          TextDelta.make({ text: "Fixed after feedback." }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const user = UserActor.make({});
+        const task = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Hold this task" },
+          user,
+        );
+
+        const first = yield* orch.dispatchWorkTask(
+          { workTaskId: task.id, botId: claudeBot.id, note: decodeNonBlank("Initial brief") },
+          user,
+        );
+        yield* Deferred.await(holding);
+        // Dispatch note was recorded before StatusChanged and Dispatched
+        expect(first.workTask.activity.slice(-3).map((a) => a._tag)).toEqual([
+          "Note",
+          "StatusChanged",
+          "Dispatched",
+        ]);
+
+        // While the run is active, a user cannot change the status, but the bot still can via MCP
+        const busyErr = yield* Effect.flip(
+          orch.updateWorkTask({ id: task.id, status: "done" }, user),
+        );
+        expect(busyErr.reason._tag).toBe("WorkTaskBusy");
+        yield* orch.updateWorkTask(
+          { id: task.id, note: decodeNonBlank("Working on it") },
+          BotActor.make({ botId: claudeBot.id }),
+        );
+
+        // Let the first run finish -> settles to in_review
+        yield* Deferred.succeed(holdGate, undefined);
+        yield* orch.waitTask(first.taskId);
+        expect((yield* orch.getWorkTask(task.id)).status).toBe("in_review");
+
+        // Send back resumes the bot's session with the comment in instructions and in activity
+        const sentBack = yield* orch.dispatchWorkTask(
+          {
+            workTaskId: task.id,
+            botId: claudeBot.id,
+            session: "resume",
+            note: decodeNonBlank("Please add edge-case tests"),
+          },
+          user,
+        );
+        yield* orch.waitTask(sentBack.taskId);
+        const afterSendBack = yield* orch.getWorkTask(task.id);
+        expect(afterSendBack.activity).toContainEqual(
+          expect.objectContaining({
+            _tag: "Note",
+            actor: { _tag: "User" },
+            text: "Please add edge-case tests",
+          }),
+        );
+        expect(afterSendBack.status).toBe("in_review");
+        expect(prompts.at(-1)).toContain("Please add edge-case tests");
+
+        // Accept (in_review -> done), reopen (done -> todo), mark blocked, reopen (blocked -> todo)
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "done" }, user)).status).toBe(
+          "done",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "todo" }, user)).status).toBe(
+          "todo",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "blocked" }, user)).status).toBe(
+          "blocked",
+        );
+        expect((yield* orch.updateWorkTask({ id: task.id, status: "todo" }, user)).status).toBe(
+          "todo",
+        );
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("does not record a send-back comment when dispatch fails with BotBusy", async () => {
+    const busyGate = Deferred.makeUnsafe<void>();
+    const busyStarted = Deferred.makeUnsafe<void>();
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = decodeSessionId("sess-busy");
+        if (req.prompt === "occupy bot") {
+          return Stream.concat(
+            Stream.fromEffect(
+              Deferred.succeed(busyStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(busyGate)),
+                Effect.as(SessionReady.make({ sessionId })),
+              ),
+            ),
+            Stream.make(TurnCompleted.make({ sessionId })),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          TextDelta.make({ text: "done" }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+        const user = UserActor.make({});
+        const task = yield* orch.createWorkTask(
+          { projectId: mainProject.id, title: "Review me" },
+          user,
+        );
+        const first = yield* orch.dispatchWorkTask(
+          { workTaskId: task.id, botId: claudeBot.id },
+          user,
+        );
+        yield* orch.waitTask(first.taskId);
+        const beforeBusy = yield* orch.getWorkTask(task.id);
+        expect(beforeBusy.status).toBe("in_review");
+
+        const busyRun = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("occupy bot"),
+        });
+        yield* Deferred.await(busyStarted);
+
+        const failed = yield* Effect.flip(
+          orch.dispatchWorkTask(
+            {
+              workTaskId: task.id,
+              botId: claudeBot.id,
+              session: "resume",
+              note: decodeNonBlank("Should not be saved"),
+            },
+            user,
+          ),
+        );
+        expect(failed.reason._tag).toBe("BotBusy");
+        const afterFailed = yield* orch.getWorkTask(task.id);
+        expect(afterFailed.status).toBe("in_review");
+        expect(afterFailed.activity).toEqual(beforeBusy.activity);
+
+        yield* Deferred.succeed(busyGate, undefined);
+        yield* orch.waitTask(busyRun);
+      }).pipe(
+        Effect.provide(
+          Orchestrator.layer.pipe(
+            Layer.provide(OrchestratorStore.layerMemory),
+            Layer.provide(adapter),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it("persists ordered tool traces with clipping, interrupts unfinished tools on cancel, and removes traces on deletion", async () => {
+    const cancelGate = Deferred.makeUnsafe<void>();
+    const toolStarted = Deferred.makeUnsafe<void>();
+    const longInput = "x".repeat(MAX_TOOL_INPUT_CHARS + 20);
+    const longError = "e".repeat(MAX_TOOL_RESULT_CHARS + 20);
+
+    const adapter = Layer.succeed(HarnessAdapter, {
+      runTurn: (req) => {
+        const sessionId = decodeSessionId("sess-tools");
+        if (req.prompt === "cancel mid tool") {
+          return Stream.concat(
+            Stream.fromIterable([
+              SessionReady.make({ sessionId }),
+              ToolStarted.make({
+                toolCallId: decodeToolCallId("tc-done"),
+                name: "Read",
+                input: { path: "a.ts" },
+              }),
+              ToolSucceeded.make({
+                toolCallId: decodeToolCallId("tc-done"),
+                detail: "contents",
+              }),
+              ToolStarted.make({
+                toolCallId: decodeToolCallId("tc-hang"),
+                name: "Bash",
+                input: { cmd: "sleep 60" },
+              }),
+              TextDelta.make({ text: "partial before cancel" }),
+            ]),
+            Stream.fromEffect(
+              Deferred.succeed(toolStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(cancelGate)),
+                Effect.as(TurnCompleted.make({ sessionId })),
+              ),
+            ),
+          );
+        }
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            name: "Write",
+            input: longInput,
+          }),
+          ToolFailed.make({
+            toolCallId: decodeToolCallId("tc-1"),
+            error: longError,
+          }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-2"),
+            name: "Read",
+            input: { path: "b.ts" },
+          }),
+          ToolSucceeded.make({
+            toolCallId: decodeToolCallId("tc-2"),
+          }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orch = yield* Orchestrator;
+        yield* orch.registerProject(mainProject);
+        yield* orch.registerBot(claudeBot);
+
+        // 1. Clipped input & error, plus Succeeded without detail
+        const run1 = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("clip me"),
+        });
+        const done1 = yield* orch.waitTask(run1);
+        expect(done1.toolCount).toBe(2);
+        const trace1 = yield* orch.getTaskTrace(run1);
+        expect(trace1).toEqual([
+          {
+            toolCallId: "tc-1",
+            name: "Write",
+            input: { text: longInput.slice(0, MAX_TOOL_INPUT_CHARS), clipped: true },
+            outcome: {
+              _tag: "Failed",
+              error: { text: longError.slice(0, MAX_TOOL_RESULT_CHARS), clipped: true },
+            },
+          },
+          {
+            toolCallId: "tc-2",
+            name: "Read",
+            input: { text: JSON.stringify({ path: "b.ts" }, null, 2), clipped: false },
+            outcome: { _tag: "Succeeded" },
+          },
+        ]);
+
+        // 2. Unfinished tool call becomes Interrupted on cancel, both persisted and emitted live
+        const eventsFiber = yield* orch.events.pipe(
+          Stream.takeUntil((e) => e._tag === "TaskUpdated" && e.task.state._tag === "Cancelled"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const run2 = yield* orch.delegateTask({
+          botId: claudeBot.id,
+          prompt: decodeNonBlank("cancel mid tool"),
+        });
+        yield* Deferred.await(toolStarted);
+        yield* orch.cancelTask(run2);
+        const cancelled = yield* orch.waitTask(run2);
+        const events = yield* Fiber.join(eventsFiber);
+
+        expect(cancelled.state._tag).toBe("Cancelled");
+        expect(cancelled.toolCount).toBe(2);
+        expect(yield* orch.getTaskTrace(run2)).toEqual([
+          {
+            toolCallId: "tc-done",
+            name: "Read",
+            input: { text: JSON.stringify({ path: "a.ts" }, null, 2), clipped: false },
+            outcome: { _tag: "Succeeded", detail: { text: "contents", clipped: false } },
+          },
+          {
+            toolCallId: "tc-hang",
+            name: "Bash",
+            input: { text: JSON.stringify({ cmd: "sleep 60" }, null, 2), clipped: false },
+            outcome: { _tag: "Interrupted" },
+          },
+        ]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            _tag: "TaskToolFinished",
+            taskId: run2,
+            toolCallId: "tc-hang",
+            outcome: { _tag: "Interrupted" },
+          }),
+        );
+
+        // 3. Removing the bot removes its runs and traces
+        yield* orch.removeBot(claudeBot.id);
+        const missing = yield* Effect.flip(orch.getTaskTrace(run1));
+        expect(missing.reason._tag).toBe("TaskNotFound");
       }).pipe(
         Effect.provide(
           Orchestrator.layer.pipe(

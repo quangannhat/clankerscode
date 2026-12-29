@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
   ApprovalDecision,
@@ -398,10 +399,74 @@ export const TaskState = Schema.Union([
 ]);
 export type TaskState = typeof TaskState.Type;
 
+/** Max stored characters for a tool call's formatted input. */
+export const MAX_TOOL_INPUT_CHARS = 8_000;
+/** Max stored characters for a tool call's result detail or error. */
+export const MAX_TOOL_RESULT_CHARS = 16_000;
+
+export const ClippedText = Schema.Struct({
+  text: Schema.String,
+  clipped: Schema.Boolean,
+});
+export type ClippedText = typeof ClippedText.Type;
+
+export const clipText = (text: string, max: number): ClippedText =>
+  text.length > max ? { text: text.slice(0, max), clipped: true } : { text, clipped: false };
+
+export const formatToolInput = (input: unknown): ClippedText => {
+  let raw: string;
+  if (Predicate.isString(input)) {
+    raw = input;
+  } else if (Predicate.isUndefined(input)) {
+    raw = "";
+  } else {
+    try {
+      raw = JSON.stringify(input, null, 2) ?? String(input);
+    } catch {
+      raw = String(input);
+    }
+  }
+  return clipText(raw, MAX_TOOL_INPUT_CHARS);
+};
+
+export const ToolCallRunning = Schema.TaggedStruct("Running", {});
+export const ToolCallSucceeded = Schema.TaggedStruct("Succeeded", {
+  detail: Schema.optionalKey(ClippedText),
+});
+export const ToolCallFailed = Schema.TaggedStruct("Failed", {
+  error: ClippedText,
+});
+export const ToolCallInterrupted = Schema.TaggedStruct("Interrupted", {});
+
+export const ToolCallFinishedOutcome = Schema.Union([
+  ToolCallSucceeded,
+  ToolCallFailed,
+  ToolCallInterrupted,
+]);
+export type ToolCallFinishedOutcome = typeof ToolCallFinishedOutcome.Type;
+
+export const ToolCallOutcome = Schema.Union([
+  ToolCallRunning,
+  ToolCallSucceeded,
+  ToolCallFailed,
+  ToolCallInterrupted,
+]);
+export type ToolCallOutcome = typeof ToolCallOutcome.Type;
+
+export const ToolCallTrace = Schema.Struct({
+  toolCallId: ToolCallId,
+  name: Schema.NonEmptyString,
+  input: ClippedText,
+  outcome: ToolCallOutcome,
+});
+export type ToolCallTrace = typeof ToolCallTrace.Type;
+
 export const TaskRecord = Schema.Struct({
   id: TaskId,
   owner: TaskOwner,
   state: TaskState,
+  /** Number of tool calls recorded for this run; set once the run ends. */
+  toolCount: Schema.optionalKey(Schema.Int),
 });
 export type TaskRecord = typeof TaskRecord.Type;
 
@@ -418,12 +483,13 @@ export const TaskToolStarted = Schema.TaggedStruct("TaskToolStarted", {
   taskId: TaskId,
   toolCallId: ToolCallId,
   name: Schema.NonEmptyString,
+  input: ClippedText,
 });
 
 export const TaskToolFinished = Schema.TaggedStruct("TaskToolFinished", {
   taskId: TaskId,
   toolCallId: ToolCallId,
-  ok: Schema.Boolean,
+  outcome: ToolCallFinishedOutcome,
 });
 
 export const TaskSubagentUpdated = Schema.TaggedStruct("TaskSubagentUpdated", {

@@ -14,19 +14,29 @@ import { botGear, NO_GEAR, sharedRoleOf } from "../../orchestrator/roles.ts";
 import type {
   BotConfig,
   ChatSession,
+  ClippedText,
   PendingApproval,
   ProjectConfig,
+  TaskId,
   TaskRecord,
   TaskSource,
+  ToolCallOutcome,
+  ToolCallTrace,
   WorkTask,
   WorkTaskActivity,
   WorkTaskActor,
-  WorkTaskStatus,
 } from "../../orchestrator/schema.ts";
 import { describeCron, formatTimeUntil } from "../../routines/describeCron.ts";
 import type { RoutineRun, RoutineSummary } from "../../routines/schema.ts";
-import { MAX_BOT_NOTES, type Role, type RoleGear, RoleId } from "../../orchestrator/schema.ts";
 import {
+  MAX_BOT_NOTES,
+  type Role,
+  type RoleGear,
+  RoleId,
+  WorkTaskStatus,
+} from "../../orchestrator/schema.ts";
+import {
+  activeRunForWorkTask,
   actorLabel,
   ArchiveChatSession,
   type FolderBrowserState,
@@ -49,6 +59,7 @@ import {
   roleInputOf,
   type RolesDialogOpen,
   UpdateRole,
+  UpdateWorkTask,
   DelegateTask,
   DispatchWorkTask,
   ImportJiraIssues,
@@ -81,14 +92,14 @@ import {
   RegisterProject,
   ResolveApproval,
   runOriginsOf,
-  type ToolTraceEntry,
-  type ToolTraceStatus,
+  toolCallKey,
 } from "../ControlPlaneLogic.ts";
 import { type JiraLink, JiraProjectKey } from "../../rpc/jira.ts";
 import { JiraAnyStatus, JiraNotDone, tickedStatuses } from "../../rpc/jiraFilter.ts";
 import { type ClankerMood, clankerAvatar } from "./ClankerAvatar.ts";
 
 const decodeJiraProjectKey = Schema.decodeUnknownOption(JiraProjectKey);
+const decodeWorkTaskStatus = Schema.decodeUnknownOption(WorkTaskStatus);
 const JIRA_DIALOG_ID = "jira-dialog";
 const ROLES_DIALOG_ID = "roles-dialog";
 const CREATE_DIALOG_ID = "create-dialog";
@@ -204,21 +215,27 @@ const sourceBadgeLabel = (source: TaskSource): string =>
     }),
   )(source);
 
-const toolTraceMeta = (status: ToolTraceStatus): { readonly icon: string; readonly cls: string } =>
-  Match.value(status).pipe(
-    Match.when("running", () => ({ icon: "⋯", cls: "tool-chip tool-running" })),
-    Match.when("succeeded", () => ({ icon: "✓", cls: "tool-chip tool-ok" })),
-    Match.when("failed", () => ({ icon: "✕", cls: "tool-chip tool-fail" })),
-    Match.exhaustive,
-  );
+const toolOutcomeMeta = (
+  outcome: ToolCallOutcome,
+): { readonly icon: string; readonly cls: string; readonly label: string } =>
+  Match.type<ToolCallOutcome>().pipe(
+    Match.tagsExhaustive({
+      Running: () => ({ icon: "⋯", cls: "tool-chip tool-running", label: "running" }),
+      Succeeded: () => ({ icon: "✓", cls: "tool-chip tool-ok", label: "succeeded" }),
+      Failed: () => ({ icon: "✕", cls: "tool-chip tool-fail", label: "failed" }),
+      Interrupted: () => ({ icon: "⊘", cls: "tool-chip tool-interrupted", label: "interrupted" }),
+    }),
+  )(outcome);
 
 const WORKER_SETUP_LABELS = { slim: "Core tools", full: "All tools and connectors" };
 
-const subagentTraceStatus = (status: Subagent["status"]): ToolTraceStatus =>
+const subagentChipMeta = (
+  status: Subagent["status"],
+): { readonly icon: string; readonly cls: string } =>
   Match.value(status).pipe(
-    Match.when("running", () => "running" as const),
-    Match.when("completed", () => "succeeded" as const),
-    Match.whenOr("failed", "stopped", () => "failed" as const),
+    Match.when("running", () => ({ icon: "⋯", cls: "tool-chip tool-running" })),
+    Match.when("completed", () => ({ icon: "✓", cls: "tool-chip tool-ok" })),
+    Match.whenOr("failed", "stopped", () => ({ icon: "✕", cls: "tool-chip tool-fail" })),
     Match.exhaustive,
   );
 
@@ -610,17 +627,129 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           ),
         );
 
-    const renderToolTraceChips = (traces: ReadonlyArray<ToolTraceEntry>) =>
-      traces.length > 0 &&
-      h.div.class("tool-chips").children(
-        ...traces.map((entry) => {
-          const meta = toolTraceMeta(entry.status);
-          return h.span
-            .key(entry.toolCallId)
-            .class(meta.cls)
-            .children(`${meta.icon} ${entry.name}`);
-        }),
+    const expandedToolSet = new Set(model.expandedToolCalls);
+
+    const renderClippedBlock = (label: string, value: ClippedText, extraClass?: string) =>
+      h.div
+        .class("tool-detail-section")
+        .children(
+          h.div
+            .class("tool-detail-head")
+            .children(
+              h.span.class("tool-detail-label").children(label),
+              value.clipped && h.span.class("chip chip-clipped").children("clipped"),
+            ),
+          h.pre
+            .class(
+              Predicate.isNotUndefined(extraClass)
+                ? `tool-detail-pre ${extraClass}`
+                : "tool-detail-pre",
+            )
+            .children(value.text),
+        );
+
+    const renderToolTraceChips = (taskId: TaskId, traces: ReadonlyArray<ToolCallTrace>) => {
+      const expandedEntries = traces.filter((entry) =>
+        expandedToolSet.has(toolCallKey(taskId, entry.toolCallId)),
       );
+      return h.div.class("tool-trace-group").children(
+        h.div.class("tool-chips").children(
+          ...traces.map((entry) => {
+            const meta = toolOutcomeMeta(entry.outcome);
+            const expanded = expandedToolSet.has(toolCallKey(taskId, entry.toolCallId));
+            return h.button
+              .key(entry.toolCallId)
+              .attr("type", "button")
+              .attr("aria-expanded", expanded ? "true" : "false")
+              .class(expanded ? `${meta.cls} tool-chip-expanded` : meta.cls)
+              .on(
+                "click",
+                ControlPlaneMessage.ToggledToolCall({ taskId, toolCallId: entry.toolCallId }),
+              )
+              .children(`${meta.icon} ${entry.name}`);
+          }),
+        ),
+        ...expandedEntries.map((entry) =>
+          h.div
+            .key(`detail-${entry.toolCallId}`)
+            .attr("role", "region")
+            .attr("aria-label", `${entry.name} details`)
+            .class("tool-detail-panel")
+            .children(
+              h.div
+                .class("tool-detail-title")
+                .children(
+                  h.strong.children(entry.name),
+                  h.span.class("mono-muted").children(toolOutcomeMeta(entry.outcome).label),
+                ),
+              renderClippedBlock("Input", entry.input),
+              Match.type<ToolCallOutcome>().pipe(
+                Match.tagsExhaustive({
+                  Running: () => h.p.class("muted-text").children("Running…"),
+                  Succeeded: (o) =>
+                    Predicate.isNotUndefined(o.detail)
+                      ? renderClippedBlock("Result", o.detail)
+                      : h.p.class("muted-text").children("No output"),
+                  Failed: (o) => renderClippedBlock("Error", o.error, "tool-detail-error"),
+                  Interrupted: () =>
+                    h.p.class("muted-text").children("Interrupted before tool finished."),
+                }),
+              )(entry.outcome),
+            ),
+        ),
+      );
+    };
+
+    const renderToolTraceSection = (task: TaskRecord) => {
+      const trace = model.toolTraces[task.id];
+      const countLabel = (n: number) => `${n} tool call${n === 1 ? "" : "s"}`;
+      if (Predicate.isUndefined(trace)) {
+        if (task.toolCount === 0) return false;
+        const label = Predicate.isNotUndefined(task.toolCount)
+          ? countLabel(task.toolCount)
+          : "Tool calls";
+        return h.div.class("tool-trace-section").children(
+          h.button
+            .attr("type", "button")
+            .class("btn-link tool-trace-toggle")
+            .attr("aria-expanded", "false")
+            .on("click", ControlPlaneMessage.ToggledRunTrace({ taskId: task.id }))
+            .children(`▸ ${label}`),
+        );
+      }
+      const isLoading = trace.loadStatus === "loading";
+      const hasUnloadedEarlier =
+        trace.loadStatus === "idle" &&
+        Predicate.isNotUndefined(task.toolCount) &&
+        trace.entries.length < task.toolCount;
+      const showToggle = trace.loadStatus !== "idle" || !trace.open || hasUnloadedEarlier;
+      const toggleCount = Predicate.isNotUndefined(task.toolCount)
+        ? Math.max(trace.entries.length, task.toolCount)
+        : trace.entries.length > 0
+          ? trace.entries.length
+          : undefined;
+      const toggleLabel = isLoading
+        ? "Loading tool calls…"
+        : hasUnloadedEarlier && Predicate.isNotUndefined(toggleCount)
+          ? `Show all ${countLabel(toggleCount)}`
+          : Predicate.isNotUndefined(toggleCount)
+            ? countLabel(toggleCount)
+            : "Tool calls";
+      return h.div.class("tool-trace-section").children(
+        showToggle &&
+          h.button
+            .attr("type", "button")
+            .class("btn-link tool-trace-toggle")
+            .attr("aria-expanded", trace.open && !hasUnloadedEarlier ? "true" : "false")
+            .on("click", ControlPlaneMessage.ToggledRunTrace({ taskId: task.id }))
+            .children(`${trace.open && !hasUnloadedEarlier ? "▾" : "▸"} ${toggleLabel}`),
+        trace.open && trace.entries.length > 0 && renderToolTraceChips(task.id, trace.entries),
+        trace.open &&
+          trace.loadStatus === "loaded" &&
+          trace.entries.length === 0 &&
+          h.p.class("muted-text").children("No tool calls."),
+      );
+    };
 
     const renderSubagentChips = (subagents: ReadonlyArray<Subagent>) =>
       subagents.length > 0 &&
@@ -629,7 +758,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
         .attr("aria-label", "Subagents")
         .children(
           ...subagents.map((subagent) => {
-            const meta = toolTraceMeta(subagentTraceStatus(subagent.status));
+            const meta = subagentChipMeta(subagent.status);
             const tokens =
               subagent.totalTokens > 0 ? ` · ${formatTokens(subagent.totalTokens)}` : "";
             return h.span
@@ -677,7 +806,6 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
 
     const renderSessionTurn = (task: TaskRecord) => {
       const streamingDelta = model.deltas[task.id];
-      const traces = model.toolTraces[task.id] ?? [];
       const subagents = model.subagents[task.id] ?? [];
 
       const replyContent = Match.type<TaskRecord["state"]>().pipe(
@@ -685,7 +813,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
           Running: () =>
             h.div.class("turn-body").children(
               h.p.class("turn-text").children(streamingDelta ?? "Running..."),
-              renderToolTraceChips(traces),
+              renderToolTraceSection(task),
               renderSubagentChips(subagents),
               h.div.class("turn-actions").children(
                 h.button
@@ -701,6 +829,8 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               Predicate.isNotUndefined(streamingDelta) &&
                 streamingDelta.length > 0 &&
                 h.p.class("turn-text").children(streamingDelta),
+              renderToolTraceSection(task),
+              renderSubagentChips(subagents),
               ...s.approvals.map(renderApprovalCard),
               h.div.class("turn-actions").children(
                 h.button
@@ -716,7 +846,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
               .class("turn-body")
               .children(
                 h.p.class("turn-text").children(s.output || "Completed."),
-                renderToolTraceChips(traces),
+                renderToolTraceSection(task),
                 renderSubagentChips(subagents),
                 h.div
                   .class("turn-card")
@@ -734,6 +864,9 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
             h.div
               .class("turn-body")
               .children(
+                s.output.length > 0 && h.p.class("turn-text").children(s.output),
+                renderToolTraceSection(task),
+                renderSubagentChips(subagents),
                 h.p.attr("role", "alert").class("alert-inline").children(s.error),
                 h.div
                   .class("turn-card")
@@ -743,10 +876,13 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       .children(h.span.class("badge badge-danger").children("Failed")),
                   ),
               ),
-          Cancelled: () =>
+          Cancelled: (s) =>
             h.div
               .class("turn-body")
               .children(
+                s.output.length > 0 && h.p.class("turn-text").children(s.output),
+                renderToolTraceSection(task),
+                renderSubagentChips(subagents),
                 h.p.class("muted-text").children("Cancelled"),
                 h.div
                   .class("turn-card")
@@ -2894,6 +3030,10 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
     const renderWorkTaskReadOnlyView = (workTask: WorkTask) => {
       const assigneeId = workTask.assignedBotId;
       const statusMeta = workTaskStatusMeta(workTask.status);
+      const activeRun = activeRunForWorkTask(workTask, model.tasks);
+      const hasActiveRun = Predicate.isNotUndefined(activeRun);
+      const statusBusy =
+        hasActiveRun || h.isRunning(UpdateWorkTask) || h.isRunning(DispatchWorkTask);
 
       return h.section
         .attr("aria-label", "Task Details")
@@ -2909,18 +3049,105 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                   workTask.source._tag !== "Local" &&
                     h.span.class("pill").children(sourceBadgeLabel(workTask.source)),
                 ),
-              Predicate.isNotUndefined(assigneeId)
-                ? h.span.class("assignee-chip").children(
-                    clankerAvatar(h, {
-                      seed: avatarSeedOf(assigneeId),
-                      gear: gearOf(assigneeId),
-                      size: "sm",
+              h.div.class("row-gap").children(
+                h.select
+                  .attr("aria-label", "Status")
+                  .class("status-select")
+                  .disabled(statusBusy)
+                  .value(workTask.status)
+                  .on("change", ({ value }) =>
+                    Option.match(decodeWorkTaskStatus(value), {
+                      onNone: () => undefined,
+                      onSome: (status) =>
+                        ControlPlaneMessage.RequestedWorkTaskStatus({
+                          workTaskId: workTask.id,
+                          status,
+                        }),
                     }),
-                    botById.get(assigneeId)?.name ?? assigneeId,
                   )
-                : h.span.class("muted-text").children("Unassigned"),
+                  .children(
+                    ...WorkTaskStatus.literals.map((status) =>
+                      h.option
+                        .key(status)
+                        .attr("value", status)
+                        .children(workTaskStatusMeta(status).label),
+                    ),
+                  ),
+                (workTask.status === "done" || workTask.status === "blocked") &&
+                  h.button
+                    .attr("type", "button")
+                    .class("btn btn-sm")
+                    .disabled(statusBusy)
+                    .on(
+                      "click",
+                      ControlPlaneMessage.RequestedWorkTaskStatus({
+                        workTaskId: workTask.id,
+                        status: "todo",
+                      }),
+                    )
+                    .children("Reopen"),
+                Predicate.isNotUndefined(activeRun) &&
+                  h.button
+                    .attr("type", "button")
+                    .class("btn-link")
+                    .on("click", ControlPlaneMessage.OpenedTask({ taskId: activeRun.id }))
+                    .children(`Run ${activeRun.id} active →`),
+                Predicate.isNotUndefined(assigneeId)
+                  ? h.span.class("assignee-chip").children(
+                      clankerAvatar(h, {
+                        seed: avatarSeedOf(assigneeId),
+                        gear: gearOf(assigneeId),
+                        size: "sm",
+                      }),
+                      botById.get(assigneeId)?.name ?? assigneeId,
+                    )
+                  : h.span.class("muted-text").children("Unassigned"),
+              ),
             ),
           ),
+          workTask.status === "in_review" &&
+            h.div
+              .attr("role", "group")
+              .attr("aria-label", "Review actions")
+              .class("review-bar")
+              .children(
+                h.button
+                  .attr("type", "button")
+                  .class("btn btn-primary")
+                  .disabled(statusBusy)
+                  .on(
+                    "click",
+                    ControlPlaneMessage.RequestedWorkTaskStatus({
+                      workTaskId: workTask.id,
+                      status: "done",
+                    }),
+                  )
+                  .children("Accept"),
+                Predicate.isNotUndefined(assigneeId) &&
+                  h.form
+                    .attr("aria-label", "Send back")
+                    .class("send-back-form")
+                    .on(
+                      "submit",
+                      ControlPlaneMessage.SubmittedSendBack({ workTaskId: workTask.id }),
+                    )
+                    .children(
+                      h.input
+                        .attr("aria-label", "Send back comment")
+                        .attr("placeholder", "Comment for the bot (required to send back)")
+                        .class("send-back-input")
+                        .disabled(statusBusy)
+                        .value(model.sendBackComment)
+                        .on("input", ({ value }) =>
+                          ControlPlaneMessage.ChangedSendBackComment({ value }),
+                        ),
+                      h.button
+                        .attr("type", "submit")
+                        .class("btn")
+                        .disabled(statusBusy || model.sendBackComment.trim().length === 0)
+                        .children("Send back"),
+                    ),
+              ),
           renderDelegateBar(workTask),
           Predicate.isNotNull(model.error) &&
             h.p.attr("role", "alert").class("error-banner").children(model.error),
@@ -3136,7 +3363,7 @@ export const ControlPlaneWeb = Html.component(ControlPlaneLogic).make({
                       .class("empty-chat")
                       .children(
                         h.img.class("mascot").attrs({ src: "/assets/clanker-mascot.svg", alt: "" }),
-                        "Create a task with + Task and hand it to a bot. The bot reports status, notes and a report here — you only read. Select a task in the sidebar to inspect it.",
+                        "Create a task with + Task and hand it to a bot. Review its report here, accept it, or send it back with a comment. Select a task in the sidebar to inspect it.",
                       ),
                   )
             : h.section

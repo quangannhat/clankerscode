@@ -3,9 +3,18 @@ import { describe, expect, it } from "vitest";
 import { Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { RpcTest } from "effect/rpc";
 import { HarnessAdapter } from "../harness/HarnessAdapter.ts";
-import { SessionId, SessionReady, TextDelta, TurnCompleted } from "../harness/schema.ts";
+import {
+  NonBlankString,
+  SessionId,
+  SessionReady,
+  TextDelta,
+  ToolCallId,
+  ToolStarted,
+  ToolSucceeded,
+  TurnCompleted,
+} from "../harness/schema.ts";
 import { Orchestrator } from "../orchestrator/Orchestrator.ts";
-import { BotConfig, ProjectConfig } from "../orchestrator/schema.ts";
+import { BotConfig, ProjectConfig, TaskId } from "../orchestrator/schema.ts";
 import { OrchestratorStore } from "../orchestrator/Store.ts";
 import { OrchestratorRpcs } from "./OrchestratorRpc.ts";
 import { fakeJiraMirror, makeFakeJiraState } from "../testing/fakeJira.ts";
@@ -15,6 +24,9 @@ import { OrchestratorRpcHandlersLayer } from "./OrchestratorRpcHandlers.ts";
 const decodeProject = Schema.decodeUnknownSync(ProjectConfig);
 const decodeBot = Schema.decodeUnknownSync(BotConfig);
 const decodeSessionId = Schema.decodeUnknownSync(SessionId);
+const decodeToolCallId = Schema.decodeUnknownSync(ToolCallId);
+const decodeTaskId = Schema.decodeUnknownSync(TaskId);
+const decodeNonBlank = Schema.decodeUnknownSync(NonBlankString);
 
 const project = decodeProject({
   id: "proj-rpc",
@@ -88,5 +100,96 @@ describe("OrchestratorRpcs", () => {
     expect(
       result.events.some((e) => e._tag === "TaskUpdated" && e.task.state._tag === "Done"),
     ).toBe(true);
+  });
+
+  it("updates work tasks as UserActor via UpdateWorkTask and serves per-run traces via GetTaskTrace", async () => {
+    const fakeAdapter = Layer.succeed(HarnessAdapter, {
+      runTurn: () => {
+        const sessionId = decodeSessionId("rpc-sess-2");
+        return Stream.fromIterable([
+          SessionReady.make({ sessionId }),
+          ToolStarted.make({
+            toolCallId: decodeToolCallId("tc-rpc-1"),
+            name: "Read",
+            input: { file: "README.md" },
+          }),
+          ToolSucceeded.make({
+            toolCallId: decodeToolCallId("tc-rpc-1"),
+            detail: "# clankerscode",
+          }),
+          TextDelta.make({ text: "Read it." }),
+          TurnCompleted.make({ sessionId }),
+        ]);
+      },
+    });
+
+    const serverLayer = OrchestratorRpcHandlersLayer.pipe(
+      Layer.provide(fakeRoutines()),
+      Layer.provide(fakeJiraMirror(makeFakeJiraState())),
+      Layer.provideMerge(Orchestrator.layer),
+      Layer.provide(OrchestratorStore.layerMemory),
+      Layer.provide(fakeAdapter),
+      Layer.provide(NodeServices.layer),
+    );
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(OrchestratorRpcs);
+        const orch = yield* Orchestrator;
+
+        yield* client.RegisterProject(project);
+        yield* client.RegisterBot(bot);
+
+        const created = yield* client.CreateWorkTask({
+          projectId: project.id,
+          title: decodeNonBlank("Settle via RPC"),
+        });
+        const { taskId } = yield* client.DispatchWorkTask({
+          workTaskId: created.id,
+          botId: bot.id,
+          note: decodeNonBlank("Start here"),
+        });
+        yield* orch.waitTask(taskId);
+
+        const accepted = yield* client.UpdateWorkTask({
+          id: created.id,
+          status: "done",
+          note: decodeNonBlank("Looks good"),
+        });
+        const trace = yield* client.GetTaskTrace({ taskId });
+        const missingTrace = yield* Effect.flip(
+          client.GetTaskTrace({ taskId: decodeTaskId("task-missing") }),
+        );
+
+        return { accepted, trace, missingTrace };
+      }).pipe(Effect.scoped, Effect.provide(serverLayer)),
+    );
+
+    expect(outcome.accepted.status).toBe("done");
+    expect(outcome.accepted.activity.slice(-2)).toEqual([
+      expect.objectContaining({
+        _tag: "StatusChanged",
+        actor: { _tag: "User" },
+        from: "in_review",
+        to: "done",
+      }),
+      expect.objectContaining({
+        _tag: "Note",
+        actor: { _tag: "User" },
+        text: "Looks good",
+      }),
+    ]);
+    expect(outcome.trace).toEqual([
+      {
+        toolCallId: "tc-rpc-1",
+        name: "Read",
+        input: { text: JSON.stringify({ file: "README.md" }, null, 2), clipped: false },
+        outcome: {
+          _tag: "Succeeded",
+          detail: { text: "# clankerscode", clipped: false },
+        },
+      },
+    ]);
+    expect(outcome.missingTrace._tag).toBe("OrchestratorError");
   });
 });
