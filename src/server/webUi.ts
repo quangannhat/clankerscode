@@ -60,6 +60,9 @@ export const WebUiRoutes = Layer.unwrap(
       );
     return Layer.mergeAll(
       asset("/", indexHtml, "text/html"),
+      asset("/pipeline", indexHtml, "text/html"),
+      asset("/notifications", indexHtml, "text/html"),
+      asset("/recaps", indexHtml, "text/html"),
       asset("/app.js", script, "application/javascript"),
       asset("/app.css", styles, "text/css"),
       asset("/favicon.svg", favicon, "image/svg+xml"),

@@ -1,7 +1,18 @@
 import { DateTime, Effect, Layer, Option, Predicate, Schema } from "effect";
 import { AsyncResult } from "effect/reactivity";
-import { Command, Component, Query, UiSchema } from "effect/ui";
-import { Html } from "effect/ui/html";
+import { Command, Component, Head, Query, Router, UiSchema } from "effect/ui";
+import { Html, HtmlHead } from "effect/ui/html";
+import {
+  AlertDialog,
+  Button,
+  Checkbox,
+  CheckboxGroup,
+  Form,
+  Input,
+  NavigationLinks,
+  ToastProvider,
+  ToggleGroup,
+} from "effect/ui/kit";
 import {
   Dashboard,
   DashboardAction,
@@ -24,9 +35,9 @@ import {
   type TicketRun,
 } from "../domain/ticket.ts";
 import { DashboardClient } from "./DashboardClient.ts";
+import { DashboardNavigation, DashboardRoute } from "./routes.ts";
 import { ticketStatus } from "./ticketStatus.ts";
 
-const View = Schema.Literals(["jira", "tickets", "notifications", "recaps"]);
 const AssigneeFilter = Schema.Literals(["anyone", "mine", "unassigned"]);
 const StatusFilter = Schema.Union([
   Schema.TaggedStruct("NotDone", {}),
@@ -35,9 +46,11 @@ const StatusFilter = Schema.Union([
 ]);
 
 export const DashboardMessage = UiSchema.TaggedEnum({
-  SelectedView: { view: View },
+  ChangedRoute: { route: DashboardRoute },
+  RequestedPipeline: {},
+  RequestedJira: {},
   SelectedPickerProject: { value: Schema.String },
-  ToggledSyncedProject: { project: JiraProjectKey },
+  UpdatedCheckedProjects: { projects: Schema.Array(Schema.String) },
   UpdatedJiraSearch: { value: Schema.String },
   SelectedJiraAssignee: { assignee: AssigneeFilter },
   SelectedJiraStatus: { status: StatusFilter },
@@ -52,7 +65,6 @@ export const DashboardMessage = UiSchema.TaggedEnum({
   ClickedCopy: { recapId: RecapId, tsv: Schema.String },
   SucceededCopy: { recapId: RecapId },
   FailedCopy: {},
-  DismissedError: {},
 });
 
 export class WatchDashboard extends Query.StreamService<WatchDashboard>()("WatchDashboard", {
@@ -102,18 +114,18 @@ export const CopyTsv = Command.make(
 
 const DashboardDef = Html.component({
   name: "Dashboard",
+  props: Schema.Struct({ route: DashboardRoute }),
   model: Schema.Struct({
-    view: View,
+    route: DashboardRoute,
     pickerProject: Schema.String,
     checkedProjects: Schema.Array(JiraProjectKey),
     jiraSearch: Schema.String,
     jiraAssignee: AssigneeFilter,
     jiraStatus: StatusFilter,
     issueKey: Schema.String,
-    /** The ticket whose Cancel asks for confirmation. */
+    /** The ticket whose Cancel dialog is open. */
     cancelling: Schema.NullOr(IssueKey),
     copied: Schema.NullOr(RecapId),
-    error: Schema.NullOr(Schema.String),
   }),
   message: DashboardMessage,
   queries: { dashboard: { query: WatchDashboard, args: () => ({}) } },
@@ -134,11 +146,10 @@ const link = (h: H, href: string, label: string) =>
   h.a.attrs({ href, target: "_blank", rel: "noreferrer" }).children(label);
 
 const actionButton = DashboardDef.fragment((h, label: string, action: DashboardAction) =>
-  h.button
-    .attr("type", "button")
-    .disabled(h.isRunning(Act, { action }))
-    .on("click", DashboardMessage.ClickedAction({ action }))
-    .children(label),
+  Button(h, {
+    props: { disabled: h.isRunning(Act, { action }) },
+    onPress: DashboardMessage.ClickedAction({ action }),
+  }).children(label),
 );
 
 const scheduleLine = DashboardDef.fragment((h, name: string, schedule: Schedule) => {
@@ -200,7 +211,7 @@ const proofView = (h: H, issueKey: IssueKey, proof: Proof) =>
       .children(proof.changedFiles.map((file) => h.li.key(file).children(h.code(file)))),
   );
 
-const ticketRow = DashboardDef.fragment((h, run: TicketRun, cancelling: boolean) => {
+const ticketRow = DashboardDef.fragment((h, run: TicketRun) => {
   const { issueKey } = run;
   const status = ticketStatus(run);
   const { thread, pr, proof } = stageLinks(run.stage);
@@ -230,19 +241,9 @@ const ticketRow = DashboardDef.fragment((h, run: TicketRun, cancelling: boolean)
         h.span.class("actions").children(
           status.buttons.map((button) => actionButton(h, button.label, button.action)),
           isOpen(run.stage) &&
-            (cancelling
-              ? [
-                  h.span.class("muted").children("Stop tracking? The T3 thread keeps running."),
-                  actionButton(h, "Yes, cancel", { _tag: "CancelTicket", issueKey }),
-                  h.button
-                    .attr("type", "button")
-                    .on("click", DashboardMessage.DismissedCancel())
-                    .children("Keep"),
-                ]
-              : h.button
-                  .attr("type", "button")
-                  .on("click", DashboardMessage.ClickedCancel({ issueKey }))
-                  .children("Cancel")),
+            Button(h, {
+              onPress: DashboardMessage.ClickedCancel({ issueKey }),
+            }).children("Cancel"),
         ),
       ),
       Option.match(proof, {
@@ -279,13 +280,19 @@ const matchesJiraFilter = (
   return true;
 };
 
-const filterPill = (h: H, label: string, active: boolean, msg: typeof DashboardMessage.Type) =>
-  h.button
-    .attr("type", "button")
-    .class("pill")
-    .attr("aria-pressed", active ? "true" : "false")
-    .on("click", msg)
-    .children(label);
+const statusKey = (status: typeof StatusFilter.Type, available: ReadonlyArray<string>): string => {
+  if (status._tag === "NotDone") return "not-done";
+  if (status._tag === "Any") return "any";
+  return available.includes(status.status) ? `status:${status.status}` : "not-done";
+};
+
+const parseStatusKey = (value: string | undefined): typeof StatusFilter.Type => {
+  if (value === "any") return { _tag: "Any" };
+  if (Predicate.isNotUndefined(value) && value.startsWith("status:")) {
+    return { _tag: "Named", status: value.slice("status:".length) };
+  }
+  return { _tag: "NotDone" };
+};
 
 const jiraView = DashboardDef.fragment(
   (
@@ -309,7 +316,8 @@ const jiraView = DashboardDef.fragment(
       (project) => project.sync._tag === "Synced",
     );
     const syncedKeySet = new Set(syncedProjects.map((project) => project.key));
-    const activeChecked = new Set(checkedProjects.filter((key) => syncedKeySet.has(key)));
+    const activeCheckedList = checkedProjects.filter((key) => syncedKeySet.has(key));
+    const activeChecked = new Set(activeCheckedList);
     const runsByKey = new Map(dashboard.tickets.map((run) => [run.issueKey, run]));
     const configuredProjects = new Set(dashboard.jiraProjects);
     const issuesInChecked = dashboard.jiraIssues.filter((issue) =>
@@ -320,24 +328,25 @@ const jiraView = DashboardDef.fragment(
       matchesJiraFilter(issue, dashboard.jiraUserEmail, activeChecked, assignee, status, search),
     );
     const refreshingProjects = h.isRunning(Act, { action: { _tag: "RefreshJiraProjects" } });
+    const statusItems = [
+      { value: "not-done", label: "Not done" },
+      { value: "any", label: "All statuses" },
+      ...statuses.map((name) => ({ value: `status:${name}`, label: name })),
+    ];
 
     return h.main(
       h.section.attr("aria-label", "Jira projects").children(
         h.div.class("toolbar").children(
-          h.button
-            .attr("type", "button")
-            .disabled(refreshingProjects)
-            .on(
-              "click",
-              DashboardMessage.ClickedAction({ action: { _tag: "RefreshJiraProjects" } }),
-            )
-            .children(
-              refreshingProjects
-                ? "Loading projects…"
-                : dashboard.jiraAvailableProjects.length === 0
-                  ? "Load Jira projects"
-                  : "Refresh projects",
-            ),
+          Button(h, {
+            props: { disabled: refreshingProjects },
+            onPress: DashboardMessage.ClickedAction({ action: { _tag: "RefreshJiraProjects" } }),
+          }).children(
+            refreshingProjects
+              ? "Loading projects…"
+              : dashboard.jiraAvailableProjects.length === 0
+                ? "Load Jira projects"
+                : "Refresh projects",
+          ),
           availableToPick.length > 0 && [
             h.select
               .attr("aria-label", "Jira project")
@@ -411,11 +420,11 @@ const jiraView = DashboardDef.fragment(
                             .class("muted")
                             .children("Choose whether to sync this project's tickets."),
                       h.span.class("actions").children(
-                        h.button
-                          .attr("type", "button")
+                        Button(h, {
+                          props: { disabled: syncing },
+                          onPress: DashboardMessage.ClickedAction({ action: syncAction }),
+                        })
                           .class("primary")
-                          .disabled(syncing)
-                          .on("click", DashboardMessage.ClickedAction({ action: syncAction }))
                           .children(
                             syncing
                               ? "Syncing…"
@@ -436,83 +445,117 @@ const jiraView = DashboardDef.fragment(
       syncedProjects.length > 0 &&
         h.section.attr("aria-label", "Synced projects").children(
           h.h2("Show tickets from synced projects"),
-          h.div.class("filters").children(
-            syncedProjects.map((project) =>
-              h.label
-                .key(project.key)
-                .class("checkbox-pill")
-                .children(
-                  h.input
-                    .attr("type", "checkbox")
-                    .checked(activeChecked.has(project.key))
-                    .on("change", DashboardMessage.ToggledSyncedProject({ project: project.key })),
-                  h.span(
-                    `${project.key} (${project.sync._tag === "Synced" ? project.sync.issueCount : 0})`,
+          CheckboxGroup(h, {
+            props: {
+              value: activeCheckedList,
+              allValues: syncedProjects.map((project) => project.key),
+            },
+            onEmit: {
+              Updated: ({ value }) => DashboardMessage.UpdatedCheckedProjects({ projects: value }),
+            },
+            view: (group) =>
+              group.root(h.div.class("filters").attr("aria-label", "Synced projects")).children(
+                syncedProjects.length > 1 &&
+                  h.label.class("checkbox-pill").children(
+                    Checkbox(h, {
+                      key: "all",
+                      props: { parent: true },
+                      view: (cb) =>
+                        cb
+                          .root(h.button.class("checkbox-box"))
+                          .children(
+                            cb
+                              .indicator(h.span.class("checkbox-indicator"))
+                              .children(cb.indeterminate ? "–" : cb.checked ? "✓" : ""),
+                          ),
+                    }),
+                    h.span("All"),
                   ),
+                syncedProjects.map((project) =>
+                  h.label
+                    .key(project.key)
+                    .class("checkbox-pill")
+                    .children(
+                      Checkbox(h, {
+                        key: project.key,
+                        props: { value: project.key },
+                        view: (cb) =>
+                          cb
+                            .root(h.button.class("checkbox-box"))
+                            .children(
+                              cb
+                                .indicator(h.span.class("checkbox-indicator"))
+                                .children(cb.checked ? "✓" : ""),
+                            ),
+                      }),
+                      h.span(
+                        `${project.key} (${project.sync._tag === "Synced" ? project.sync.issueCount : 0})`,
+                      ),
+                    ),
                 ),
-            ),
-          ),
+              ),
+          }),
         ),
       syncedProjects.length > 0 && activeChecked.size === 0
         ? h.p.class("empty").children("Check a synced project above to list its tickets.")
         : activeChecked.size > 0 && [
             h.div.class("toolbar").children(
-              h.input
+              Input(h, {
+                props: { value: search },
+                onUpdate: ({ value }) => DashboardMessage.UpdatedJiraSearch({ value }),
+              })
                 .class("search-input")
                 .attrs({
                   "aria-label": "Filter Jira issues",
                   placeholder: "Search key or summary…",
-                })
-                .value(search)
-                .on("input", ({ value }) => DashboardMessage.UpdatedJiraSearch({ value })),
+                }),
             ),
             h.div.class("filters").children(
-              h.div
-                .class("filter-group")
-                .children(
-                  filterPill(
-                    h,
-                    "Anyone",
-                    assignee === "anyone",
-                    DashboardMessage.SelectedJiraAssignee({ assignee: "anyone" }),
-                  ),
-                  filterPill(
-                    h,
-                    "Mine",
-                    assignee === "mine",
-                    DashboardMessage.SelectedJiraAssignee({ assignee: "mine" }),
-                  ),
-                  filterPill(
-                    h,
-                    "Unassigned",
-                    assignee === "unassigned",
-                    DashboardMessage.SelectedJiraAssignee({ assignee: "unassigned" }),
-                  ),
-                ),
-              h.div.class("filter-group").children(
-                filterPill(
-                  h,
-                  "Not done",
-                  status._tag === "NotDone",
-                  DashboardMessage.SelectedJiraStatus({ status: { _tag: "NotDone" } }),
-                ),
-                filterPill(
-                  h,
-                  "All statuses",
-                  status._tag === "Any",
-                  DashboardMessage.SelectedJiraStatus({ status: { _tag: "Any" } }),
-                ),
-                statuses.map((name) =>
-                  filterPill(
-                    h,
-                    name,
-                    status._tag === "Named" && status.status === name,
-                    DashboardMessage.SelectedJiraStatus({
-                      status: { _tag: "Named", status: name },
-                    }),
-                  ),
-                ),
-              ),
+              ToggleGroup(h, {
+                key: "assignee",
+                props: {
+                  value: [assignee],
+                  items: [{ value: "anyone" }, { value: "mine" }, { value: "unassigned" }],
+                },
+                onEmit: ({ value }) =>
+                  DashboardMessage.SelectedJiraAssignee({
+                    assignee:
+                      value[0] === "mine" || value[0] === "unassigned" ? value[0] : "anyone",
+                  }),
+                view: (group) =>
+                  group
+                    .root(h.div.class("filter-group").attr("aria-label", "Assignee"))
+                    .children(
+                      group
+                        .item({ element: h.button.class("pill"), value: "anyone" })
+                        .children("Anyone"),
+                      group
+                        .item({ element: h.button.class("pill"), value: "mine" })
+                        .children("Mine"),
+                      group
+                        .item({ element: h.button.class("pill"), value: "unassigned" })
+                        .children("Unassigned"),
+                    ),
+              }),
+              ToggleGroup(h, {
+                key: "status",
+                props: {
+                  value: [statusKey(status, statuses)],
+                  items: statusItems.map(({ value }) => ({ value })),
+                },
+                onEmit: ({ value }) =>
+                  DashboardMessage.SelectedJiraStatus({ status: parseStatusKey(value[0]) }),
+                view: (group) =>
+                  group
+                    .root(h.div.class("filter-group").attr("aria-label", "Status"))
+                    .children(
+                      statusItems.map(({ value, label }) =>
+                        group
+                          .item({ element: h.button.key(value).class("pill"), value })
+                          .children(label),
+                      ),
+                    ),
+              }),
             ),
             filtered.length === 0
               ? h.p.class("empty").children("No cached Jira issues match these filters.")
@@ -552,13 +595,9 @@ const jiraView = DashboardDef.fragment(
                                     h.span
                                       .class("badge", `badge-${runStatus.tone}`)
                                       .children(runStatus.label),
-                                    h.button
-                                      .attr("type", "button")
-                                      .on(
-                                        "click",
-                                        DashboardMessage.SelectedView({ view: "tickets" }),
-                                      )
-                                      .children("View in Pipeline"),
+                                    Button(h, {
+                                      onPress: DashboardMessage.RequestedPipeline(),
+                                    }).children("View in Pipeline"),
                                   ]
                                 : canPickUp
                                   ? actionButton(h, "Pick up", {
@@ -604,22 +643,23 @@ const ticketsView = DashboardDef.fragment(
         .attr("aria-label", title)
         .children(
           h.h2(`${title} (${runs.length})`),
-          h.ul
-            .class("tickets")
-            .children(runs.map((run) => ticketRow(h, run, run.issueKey === cancelling))),
+          h.ul.class("tickets").children(runs.map((run) => ticketRow(h, run))),
         );
     return h.main(
       h.div.class("toolbar").children(
-        h.form.on("submit", DashboardMessage.SubmittedIssueKey()).children(
-          h.input
-            .attrs({ "aria-label": "Jira ticket", placeholder: "PROJ-123" })
-            .value(issueKey)
-            .on("input", ({ value }) => DashboardMessage.UpdatedIssueKey({ value })),
-          h.button
-            .attr("type", "submit")
-            .disabled(issueKey.trim() === "")
-            .children("Start ticket"),
-        ),
+        Form(h, {
+          onEmit: { Submitted: () => DashboardMessage.SubmittedIssueKey() },
+          view: (form) =>
+            form.root(h.form).children(
+              Input(h, {
+                props: { value: issueKey },
+                onUpdate: ({ value }) => DashboardMessage.UpdatedIssueKey({ value }),
+              }).attrs({ "aria-label": "Jira ticket", placeholder: "PROJ-123" }),
+              Button(h, {
+                props: { type: "submit", disabled: issueKey.trim() === "" },
+              }).children("Start ticket"),
+            ),
+        }),
         actionButton(h, "Scan Jira now", { _tag: "ScanTickets" }),
         scheduleLine(h, "Jira scan", dashboard.ticketScan),
       ),
@@ -629,6 +669,38 @@ const ticketsView = DashboardDef.fragment(
       section("Needs you", needsYou),
       section("In progress", working),
       section("Finished", finished),
+      AlertDialog(h, {
+        props: { open: Predicate.isNotNull(cancelling) },
+        onEmit: {
+          RequestedOpen: () => undefined,
+          RequestedClose: () => DashboardMessage.DismissedCancel(),
+          Settled: () => undefined,
+        },
+        view: (dialog) =>
+          h.div.style({ display: "contents" }).children(
+            dialog.portal(h.div)?.children(
+              dialog.backdrop(h.div.class("dialog-backdrop")),
+              dialog.viewport(h.div.class("dialog-viewport")).children(
+                dialog.popup(h.div.class("dialog-popup")).children(
+                  dialog.title(h.h2).children(cancelling ? `Cancel ${cancelling}?` : "Cancel run?"),
+                  dialog
+                    .description(h.p.class("muted"))
+                    .children(
+                      "Stop tracking this ticket? The T3 thread, branch and PR stay as they are.",
+                    ),
+                  h.div.class("dialog-actions").children(
+                    dialog.initialFocus(dialog.close(h.button)).children("Keep"),
+                    Predicate.isNotNull(cancelling) &&
+                      actionButton(h, "Yes, cancel", {
+                        _tag: "CancelTicket",
+                        issueKey: cancelling,
+                      }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      }),
     );
   },
 );
@@ -666,7 +738,7 @@ const recapCard = DashboardDef.fragment((h, recap: RecapView, copied: boolean) =
         .class("toolbar")
         .children(
           running
-            ? h.button.attr("type", "button").disabled(true).children("Running…")
+            ? Button(h, { props: { disabled: true } }).children("Running…")
             : actionButton(h, "Run now", { _tag: "RunRecap", recapId }),
           scheduleLine(h, "Schedule", recap.schedule),
         ),
@@ -676,13 +748,13 @@ const recapCard = DashboardDef.fragment((h, recap: RecapView, copied: boolean) =
         h.div.class("latest-output").children(
           h.div.class("output-head").children(
             h.span.class("muted").children(`Rows from ${time(latestSuccess.state.finishedAt)}`),
-            h.button
-              .attr("type", "button")
+            Button(h, {
+              onPress: DashboardMessage.ClickedCopy({
+                recapId,
+                tsv: latestSuccess.state.output.tsv,
+              }),
+            })
               .class("primary")
-              .on(
-                "click",
-                DashboardMessage.ClickedCopy({ recapId, tsv: latestSuccess.state.output.tsv }),
-              )
               .children(copied ? "Copied" : "Copy TSV"),
           ),
           latestSuccess.state.output.warnings.map((warning) =>
@@ -743,24 +815,24 @@ const notificationsView = DashboardDef.fragment((h, dashboard: Dashboard) => {
     h.div.class("toolbar").children(
       h.span.class("muted").children(unreadCount === 0 ? "All caught up" : `${unreadCount} unread`),
       h.span.class("actions").children(
-        h.button
-          .attr("type", "button")
-          .disabled(
-            unreadCount === 0 || h.isRunning(Act, { action: { _tag: "MarkAllNotificationsRead" } }),
-          )
-          .on(
-            "click",
-            DashboardMessage.ClickedAction({ action: { _tag: "MarkAllNotificationsRead" } }),
-          )
-          .children("Mark all read"),
-        h.button
-          .attr("type", "button")
-          .disabled(
-            dashboard.notifications.length === 0 ||
+        Button(h, {
+          props: {
+            disabled:
+              unreadCount === 0 ||
+              h.isRunning(Act, { action: { _tag: "MarkAllNotificationsRead" } }),
+          },
+          onPress: DashboardMessage.ClickedAction({
+            action: { _tag: "MarkAllNotificationsRead" },
+          }),
+        }).children("Mark all read"),
+        Button(h, {
+          props: {
+            disabled:
+              dashboard.notifications.length === 0 ||
               h.isRunning(Act, { action: { _tag: "ClearNotifications" } }),
-          )
-          .on("click", DashboardMessage.ClickedAction({ action: { _tag: "ClearNotifications" } }))
-          .children("Clear all"),
+          },
+          onPress: DashboardMessage.ClickedAction({ action: { _tag: "ClearNotifications" } }),
+        }).children("Clear all"),
       ),
     ),
     dashboard.notifications.length === 0
@@ -784,16 +856,13 @@ const notificationsView = DashboardDef.fragment((h, dashboard: Dashboard) => {
                   h.span.class("muted").children(time(item.at)),
                   h.span.class("actions").children(
                     Predicate.isNotNull(item.issueKey) &&
-                      h.button
-                        .attr("type", "button")
+                      Button(h, {
+                        onPress: DashboardMessage.OpenedNotificationTicket({
+                          id: item.id,
+                          unread: !item.read,
+                        }),
+                      })
                         .class("primary")
-                        .on(
-                          "click",
-                          DashboardMessage.OpenedNotificationTicket({
-                            id: item.id,
-                            unread: !item.read,
-                          }),
-                        )
                         .children("View in Pipeline"),
                     !item.read &&
                       actionButton(h, "Mark read", {
@@ -808,26 +877,18 @@ const notificationsView = DashboardDef.fragment((h, dashboard: Dashboard) => {
   );
 });
 
-const tab = (
-  h: H,
-  current: typeof View.Type,
-  view: typeof View.Type,
-  label: string,
-  badge?: number,
-) =>
-  h.button
-    .attr("type", "button")
-    .attr("aria-pressed", current === view ? "true" : "false")
-    .on("click", DashboardMessage.SelectedView({ view }))
-    .children(
-      label,
-      Predicate.isNotUndefined(badge) &&
-        badge > 0 && [" ", h.span.class("nav-badge").children(String(badge))],
-    );
+const routeTitle = (route: DashboardRoute): string =>
+  DashboardRoute.match(route, {
+    Jira: () => "Jira",
+    Pipeline: () => "Pipeline",
+    Notifications: () => "Notifications",
+    Recaps: () => "Recaps",
+    NotFound: () => "Not found",
+  });
 
-export const DashboardNoDeps = DashboardDef.make({
-  init: () => ({
-    view: "jira",
+const DashboardContent = DashboardDef.make({
+  init: ($) => ({
+    route: $.props.route,
     pickerProject: "",
     checkedProjects: [],
     jiraSearch: "",
@@ -836,16 +897,26 @@ export const DashboardNoDeps = DashboardDef.make({
     issueKey: "",
     cancelling: null,
     copied: null,
-    error: null,
   }),
+  subscriptions: ({ model }) => [
+    Router.subscription(DashboardRoute, model.route, (route) =>
+      DashboardMessage.ChangedRoute({ route }),
+    ),
+  ],
+  head: ({ model }) => [Head.title(routeTitle(model.route))],
   update: {
-    SelectedView: ($, { view }) => $.evolve({ view, copied: null }),
+    ChangedRoute: ($, { route }) => $.evolve({ route, copied: null }),
+    RequestedPipeline: ($) => $.run(DashboardNavigation.Pipeline.push().pipe(Command.asNoop)),
+    RequestedJira: ($) => $.run(DashboardNavigation.Jira.push().pipe(Command.asNoop)),
     SelectedPickerProject: ($, { value }) => $.evolve({ pickerProject: value }),
-    ToggledSyncedProject: ($, { project }) =>
+    UpdatedCheckedProjects: ($, { projects }) =>
       $.evolve({
-        checkedProjects: $.model.checkedProjects.includes(project)
-          ? $.model.checkedProjects.filter((key) => key !== project)
-          : [...$.model.checkedProjects, project],
+        checkedProjects: projects.flatMap((value) =>
+          Option.match(Schema.decodeUnknownOption(JiraProjectKey)(value), {
+            onNone: () => [],
+            onSome: (key) => [key],
+          }),
+        ),
       }),
     UpdatedJiraSearch: ($, { value }) => $.evolve({ jiraSearch: value }),
     SelectedJiraAssignee: ($, { assignee }) => $.evolve({ jiraAssignee: assignee }),
@@ -853,13 +924,22 @@ export const DashboardNoDeps = DashboardDef.make({
     UpdatedIssueKey: ($, { value }) => $.evolve({ issueKey: value }),
     SubmittedIssueKey: ($) =>
       Option.match(Schema.decodeUnknownOption(IssueKey)($.model.issueKey.trim().toUpperCase()), {
-        onNone: () => $.evolve({ error: "Enter a ticket key like PROJ-123" }),
-        onSome: (issueKey) =>
-          $.evolve({ error: null }).run(Act.make({ action: { _tag: "StartTicket", issueKey } })),
+        onNone: () =>
+          $.send(ToastProvider, {
+            _tag: "RequestedAdd",
+            toast: {
+              id: "invalid-issue-key",
+              title: "Enter a ticket key like PROJ-123",
+              type: "error",
+              priority: "high",
+            },
+          }),
+        onSome: (issueKey) => $.run(Act.make({ action: { _tag: "StartTicket", issueKey } })),
       }),
-    ClickedAction: ($, { action }) => $.evolve({ error: null }).run(Act.make({ action })),
+    ClickedAction: ($, { action }) => $.run(Act.make({ action })),
     OpenedNotificationTicket: ($, { id, unread }) => {
-      const next = $.evolve({ view: "tickets", copied: null, error: null });
+      const go = DashboardNavigation.Pipeline.push().pipe(Command.asNoop);
+      const next = $.evolve({ copied: null }).run(go);
       return unread ? next.run(Act.make({ action: { _tag: "MarkNotificationRead", id } })) : next;
     },
     ClickedCancel: ($, { issueKey }) => $.evolve({ cancelling: issueKey }),
@@ -874,38 +954,88 @@ export const DashboardNoDeps = DashboardDef.make({
       }
       return action._tag === "CancelTicket" ? $.evolve({ cancelling: null }) : $.model;
     },
-    FailedAct: ($, { reason }) => $.evolve({ error: reason }),
+    FailedAct: ($, { reason }) =>
+      $.send(ToastProvider, {
+        _tag: "RequestedAdd",
+        toast: { id: `error:${reason}`, title: reason, type: "error", priority: "high" },
+      }),
     ClickedCopy: ($, { recapId, tsv }) => $.run(CopyTsv.make({ recapId, tsv })),
-    SucceededCopy: ($, { recapId }) => $.evolve({ copied: recapId }),
-    FailedCopy: ($) => $.evolve({ error: "The browser refused to copy. Select the rows instead." }),
-    DismissedError: ($) => $.evolve({ error: null }),
+    SucceededCopy: ($, { recapId }) =>
+      $.evolve({ copied: recapId }).send(ToastProvider, {
+        _tag: "RequestedAdd",
+        toast: { id: `copied:${recapId}`, title: "Copied TSV rows", type: "success" },
+      }),
+    FailedCopy: ($) =>
+      $.send(ToastProvider, {
+        _tag: "RequestedAdd",
+        toast: {
+          id: "copy-failed",
+          title: "The browser refused to copy. Select the rows instead.",
+          type: "error",
+          priority: "high",
+        },
+      }),
   },
   view: (h, model) => {
     const unreadNotifications = AsyncResult.isSuccess(h.queries.dashboard)
       ? h.queries.dashboard.value.notifications.filter((item) => !item.read).length
       : 0;
+    const navItems = [
+      {
+        key: "Jira",
+        href: DashboardRoute.Jira.href(),
+        label: "Jira",
+        active: model.route._tag === "Jira",
+      },
+      {
+        key: "Pipeline",
+        href: DashboardRoute.Pipeline.href(),
+        label: "Pipeline",
+        active: model.route._tag === "Pipeline",
+      },
+      {
+        key: "Notifications",
+        href: DashboardRoute.Notifications.href(),
+        label: "Notifications",
+        active: model.route._tag === "Notifications",
+        badge: unreadNotifications,
+      },
+      {
+        key: "Recaps",
+        href: DashboardRoute.Recaps.href(),
+        label: "Recaps",
+        active: model.route._tag === "Recaps",
+      },
+    ];
     return h.div.class("page").children(
       h.header(
         h.img.attrs({ src: "/favicon.svg", alt: "" }),
         h.h1("clankerscode"),
-        h.nav(
-          tab(h, model.view, "jira", "Jira"),
-          tab(h, model.view, "tickets", "Pipeline"),
-          tab(h, model.view, "notifications", "Notifications", unreadNotifications),
-          tab(h, model.view, "recaps", "Recaps"),
-        ),
+        NavigationLinks(h, {
+          view: (nav) =>
+            nav.root(h.nav.attr("aria-label", "Main")).children(
+              nav.list(h.ul.class("nav-list")).children(
+                navItems.map((item) =>
+                  nav.item(h.li.key(item.key)).children(
+                    nav
+                      .link({
+                        element: h.a.class("nav-link").attr("href", item.href),
+                        active: item.active,
+                      })
+                      .children(
+                        item.label,
+                        Predicate.isNotUndefined(item.badge) &&
+                          item.badge > 0 && [
+                            " ",
+                            h.span.class("nav-badge").children(String(item.badge)),
+                          ],
+                      ),
+                  ),
+                ),
+              ),
+            ),
+        }),
       ),
-      Predicate.isNotNull(model.error) &&
-        h.div
-          .class("error")
-          .attr("role", "alert")
-          .children(
-            model.error,
-            h.button
-              .attr("type", "button")
-              .on("click", DashboardMessage.DismissedError())
-              .children("Dismiss"),
-          ),
       AsyncResult.match(h.queries.dashboard, {
         onInitial: () => h.p.class("empty").children("Connecting…"),
         onFailure: () => h.p.class("empty").children("The dashboard stopped. Reload the page."),
@@ -915,8 +1045,9 @@ export const DashboardNoDeps = DashboardDef.make({
               .class("offline")
               .attr("role", "status")
               .children("Lost the connection. This is the last known state."),
-          model.view === "jira"
-            ? jiraView(
+          DashboardRoute.match(model.route, {
+            Jira: () =>
+              jiraView(
                 h,
                 value,
                 model.pickerProject,
@@ -924,20 +1055,63 @@ export const DashboardNoDeps = DashboardDef.make({
                 model.jiraSearch,
                 model.jiraAssignee,
                 model.jiraStatus,
-              )
-            : model.view === "tickets"
-              ? ticketsView(h, value, model.issueKey, model.cancelling)
-              : model.view === "notifications"
-                ? notificationsView(h, value)
-                : h.main(
-                    value.recaps.map((recap) =>
-                      recapCard(h, recap, model.copied === recap.recapId),
+              ),
+            Pipeline: () => ticketsView(h, value, model.issueKey, model.cancelling),
+            Notifications: () => notificationsView(h, value),
+            Recaps: () =>
+              h.main(
+                value.recaps.map((recap) => recapCard(h, recap, model.copied === recap.recapId)),
+              ),
+            NotFound: () =>
+              h.main(
+                h.p.class("empty").children("Page not found."),
+                h.div
+                  .class("toolbar")
+                  .children(
+                    Button(h, { onPress: DashboardMessage.RequestedJira() }).children(
+                      "Back to Jira",
                     ),
                   ),
+              ),
+          }),
         ],
       }),
     );
   },
+});
+
+export const DashboardNoDeps = Html.component({
+  name: "DashboardShell",
+  props: Schema.Struct({ route: DashboardRoute }),
+  model: Schema.Null,
+  message: Schema.Never,
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  head: () => [Head.titleTemplate((title) => `${title} · clankerscode`), HtmlHead.lang("en")],
+  view: (h) =>
+    ToastProvider(h, {
+      props: { limit: 3, swipeDirections: ["right"] },
+      view: (toastProvider) =>
+        h.div(
+          DashboardContent(h, { props: { route: h.props.route } }),
+          toastProvider.viewport(h.div.class("toasts")).children(
+            toastProvider.toasts.map((toast) =>
+              toastProvider.root({ element: h.div.class("toast"), toast }).children(
+                toastProvider.title({ element: h.strong, toast }).children(toast.title),
+                Predicate.isNotUndefined(toast.description) &&
+                  toastProvider.description({ element: h.p, toast }).children(toast.description),
+                toastProvider
+                  .close({
+                    element: h.button.class("toast-close").attr("aria-label", "Dismiss"),
+                    toast,
+                  })
+                  .children("×"),
+              ),
+            ),
+          ),
+        ),
+    }),
 });
 
 export const DashboardApp = DashboardNoDeps.pipe(

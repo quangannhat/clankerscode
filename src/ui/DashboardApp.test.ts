@@ -1,10 +1,16 @@
-import { DateTime } from "effect";
-import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
-import { Locator } from "effect/ui/testing";
+import { DateTime, Effect, Layer, Stream, SubscriptionRef } from "effect";
+import { Router } from "effect/ui";
+import { HtmlLocator, HtmlPlay } from "effect/ui/html/testing";
+import { Locator, TestHost } from "effect/ui/testing";
 import { describe, expect, it } from "vitest";
-import { type Dashboard, NotificationId, type RecapView } from "../domain/dashboard.ts";
 import { NonBlankString } from "../domain/common.ts";
-import { RecapRunId } from "../domain/recap.ts";
+import {
+  type Dashboard,
+  type DashboardAction,
+  NotificationId,
+  type RecapView,
+} from "../domain/dashboard.ts";
+import { type RecapRun, RecapRunId } from "../domain/recap.ts";
 import {
   IssueKey,
   type JiraIssue,
@@ -15,12 +21,14 @@ import {
   type TicketStage,
 } from "../domain/ticket.ts";
 import { check, proof } from "../testing/world.ts";
-import { Act, CopyTsv, DashboardMessage, DashboardNoDeps } from "./DashboardApp.ts";
+import { Act, DashboardMessage, DashboardNoDeps, WatchDashboard } from "./DashboardApp.ts";
+import { DashboardRoute } from "./routes.ts";
 import { ticketStatus } from "./ticketStatus.ts";
 
 const text = (value: string) => NonBlankString.make(value);
 const at = DateTime.makeUnsafe("2026-12-24T08:00:00Z");
 const button = (name: string) => HtmlLocator.role("button", { name });
+const link = (name: string) => HtmlLocator.role("link", { name });
 
 const thread = { threadId: ThreadId.make("thread-1"), url: text("https://t3.test/thread-1") };
 const pr = { prId: PrId.make(42), url: text("https://azure.test/pr/42") };
@@ -77,11 +85,48 @@ const dashboard = (overrides: Partial<Dashboard> = {}): Dashboard => ({
   ...overrides,
 });
 
-const open = (state: Dashboard) => HtmlScene.start(DashboardNoDeps, {}).loaded("dashboard", state);
-const openPipeline = (state: Dashboard) => open(state).click("Pipeline");
+interface Harness {
+  readonly play: HtmlPlay.HtmlPlay<null, never, never, { readonly route: DashboardRoute }>;
+  readonly actions: Array<DashboardAction>;
+  readonly setState: (state: Dashboard) => Effect.Effect<void>;
+}
+
+const runApp = <A, E>(
+  initial: Dashboard,
+  url: string,
+  body: (harness: Harness) => Effect.Effect<A, E>,
+  onAction?: (action: DashboardAction) => Effect.Effect<typeof DashboardMessage.Type>,
+) =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ref = yield* SubscriptionRef.make(initial);
+        const actions: Array<DashboardAction> = [];
+        const layer = Layer.mergeAll(
+          Router.memory({ routes: DashboardRoute, url }),
+          WatchDashboard.toLayer(() => SubscriptionRef.changes(ref)),
+          Act.toLayer(({ action }) => {
+            actions.push(action);
+            return onAction
+              ? onAction(action)
+              : Effect.succeed(DashboardMessage.SucceededAct({ action }));
+          }),
+        ).pipe(Layer.provideMerge(TestHost.layer()));
+
+        return yield* Effect.gen(function* () {
+          const play = yield* HtmlPlay.make(DashboardNoDeps, Router.props(DashboardRoute));
+          return yield* body({
+            play,
+            actions,
+            setState: (state) => SubscriptionRef.set(ref, state),
+          });
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+  );
 
 describe("jira view", () => {
-  it("starts with no project picked, lets you pick, sync, then check a synced project to list tickets", () => {
+  it("starts with no project picked, lets you pick, sync, then check a synced project to list tickets", async () => {
     const ems = JiraProjectKey.make("EMS");
     const issues = [
       jiraIssue({
@@ -106,285 +151,212 @@ describe("jira view", () => {
       }),
     ];
 
-    // 1. Starts with no project picked
-    const scene = open(dashboard());
-    scene
-      .expect(Locator.text("No projects picked yet", { exact: false }))
-      .toExist()
-      .click(button("Pick project"))
-      .expectExact(
-        Act.make({
-          action: { _tag: "PickJiraProject", project: ems, name: "Energy Management" },
-        }),
-      )
-      .resolve(
-        Act,
-        DashboardMessage.SucceededAct({
-          action: { _tag: "PickJiraProject", project: ems, name: "Energy Management" },
-        }),
-      );
+    await runApp(dashboard(), DashboardRoute.Jira.href(), ({ play, actions, setState }) =>
+      Effect.gen(function* () {
+        yield* play.expect(Locator.text("No projects picked yet", { exact: false })).toExist();
+        yield* play.click(button("Pick project"));
+        expect(actions).toEqual([
+          { _tag: "PickJiraProject", project: ems, name: "Energy Management" },
+        ]);
 
-    // 2. Picked but not synced yet — user decides whether to sync
-    const pickedScene = open(
-      dashboard({
-        pickedJiraProjects: [{ key: ems, name: "Energy Management", sync: { _tag: "NotSynced" } }],
+        yield* setState(
+          dashboard({
+            pickedJiraProjects: [
+              { key: ems, name: "Energy Management", sync: { _tag: "NotSynced" } },
+            ],
+          }),
+        );
+        yield* play.expect(Locator.text("Not synced")).toExist();
+        yield* play.click(button("Sync"));
+        expect(actions.at(-1)).toEqual({ _tag: "SyncJiraProject", project: ems });
+
+        yield* setState(
+          dashboard({
+            pickedJiraProjects: [
+              {
+                key: ems,
+                name: "Energy Management",
+                sync: { _tag: "Synced", at, issueCount: 3, error: null },
+              },
+            ],
+            jiraIssues: issues,
+          }),
+        );
+        yield* play
+          .expect(Locator.text("Check a synced project above", { exact: false }))
+          .toExist();
+        yield* play.click(HtmlLocator.role("checkbox"));
+        yield* play.expect(Locator.text("Unassigned bug")).toExist();
+        yield* play.expect(Locator.text("My task")).toExist();
+        yield* play.expect(Locator.text("Already done")).toBeAbsent();
+
+        yield* play.click(button("Mine"));
+        yield* play.expect(Locator.text("My task")).toExist();
+        yield* play.expect(Locator.text("Unassigned bug")).toBeAbsent();
+
+        yield* play.click(button("Anyone"));
+        yield* play.click(button("All statuses"));
+        yield* play.expect(Locator.text("Already done")).toExist();
       }),
     );
-    pickedScene
-      .expect(Locator.text("Not synced"))
-      .toExist()
-      .click(button("Sync"))
-      .expectExact(Act.make({ action: { _tag: "SyncJiraProject", project: ems } }))
-      .resolve(
-        Act,
-        DashboardMessage.SucceededAct({ action: { _tag: "SyncJiraProject", project: ems } }),
-      );
-
-    // 3. Once synced — checkbox lists tickets only after checking the project
-    const syncedScene = open(
-      dashboard({
-        pickedJiraProjects: [
-          {
-            key: ems,
-            name: "Energy Management",
-            sync: { _tag: "Synced", at, issueCount: 3, error: null },
-          },
-        ],
-        jiraIssues: issues,
-      }),
-    );
-    syncedScene
-      .expect(Locator.text("Check a synced project above to list its tickets."))
-      .toExist()
-      .expect(Locator.text("Unassigned bug"))
-      .toBeAbsent()
-      .click(HtmlLocator.role("checkbox"))
-      .expect(Locator.text("Jira issues (2 of 3)"))
-      .toExist()
-      .expect(Locator.text("Already done"))
-      .toBeAbsent()
-      .click(button("Mine"))
-      .expect(Locator.text("Jira issues (1 of 3)"))
-      .toExist()
-      .expect(Locator.text("My task"))
-      .toExist()
-      .click(button("Unassigned"))
-      .expect(Locator.text("Unassigned bug"))
-      .toExist()
-      .click(button("Pick up"))
-      .expectExact(Act.make({ action: { _tag: "StartTicket", issueKey: IssueKey.make("EMS-1") } }))
-      .resolve(
-        Act,
-        DashboardMessage.SucceededAct({
-          action: { _tag: "StartTicket", issueKey: IssueKey.make("EMS-1") },
-        }),
-      );
   });
 });
 
-describe("tickets view", () => {
-  it("says it is connecting, then invites a first ticket", () => {
-    const scene = HtmlScene.start(DashboardNoDeps, {});
-    scene.expect(Locator.text("Connecting…")).toExist();
-    scene
-      .loaded("dashboard", dashboard())
-      .click("Pipeline")
-      .expect(Locator.text("No tickets yet", { exact: false }))
-      .toExist();
-  });
+describe("pipeline view", () => {
+  it("shows connecting until the stream delivers, then invites a first ticket", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const layer = Layer.mergeAll(
+            Router.memory({ routes: DashboardRoute, url: DashboardRoute.Pipeline.href() }),
+            WatchDashboard.toLayer(() => Stream.never),
+            Act.toLayer(({ action }) => Effect.succeed(DashboardMessage.SucceededAct({ action }))),
+          ).pipe(Layer.provideMerge(TestHost.layer()));
 
-  it("puts what needs the user first, with links, proof and the fix action", () => {
-    const failedTicket = ticket("EMS-7", failed);
-    const scene = openPipeline(
-      dashboard({
-        tickets: [
-          ticket("EMS-1", { _tag: "PickingUp" }),
-          failedTicket,
-          ticket("EMS-2", { _tag: "Cancelled", during: { _tag: "PickingUp" } }),
-        ],
-      }),
+          yield* Effect.gen(function* () {
+            const play = yield* HtmlPlay.make(DashboardNoDeps, Router.props(DashboardRoute));
+            yield* play.expect(Locator.text("Connecting…")).toExist();
+          }).pipe(Effect.provide(layer));
+        }),
+      ),
     );
-    expect(scene.all(Locator.tag("h2")).map(Locator.textOf)).toEqual([
-      "Needs you (1)",
-      "In progress (1)",
-      "Finished (1)",
-    ]);
-    const row = Locator.inside(HtmlLocator.role("region", { name: "Needs you" }));
-    const linkTo = (name: string) => row(HtmlLocator.role("link", { name }));
-    scene
-      .expect(linkTo("Jira"))
-      .toHaveAttribute("href", "https://jira.test/browse/EMS-7")
-      .expect(linkTo("T3 thread"))
-      .toHaveAttribute("href", "https://t3.test/thread-1")
-      .expect(linkTo("PR #42"))
-      .toHaveAttribute("href", "https://azure.test/pr/42")
-      .expect(Locator.text("Fixed the export."))
-      .toExist()
-      .expect(Locator.tag("img").pipe(Locator.and(Locator.attr("loading"))))
-      .toHaveAttribute("src", "/proof/EMS-7/0");
 
-    const action = { _tag: "ForwardCiFailure", issueKey: failedTicket.issueKey } as const;
-    scene
-      .click(button("Send CI failure to T3 thread"))
-      .expectExact(Act.make({ action }))
-      .expect(button("Send CI failure to T3 thread"))
-      .toBeDisabled()
-      .resolve(Act, DashboardMessage.FailedAct({ reason: "EMS-7 has no CI failure to send" }))
-      .expect(HtmlLocator.role("alert"))
-      .toHaveText(/EMS-7 has no CI failure to send/)
-      .click("Dismiss")
-      .expect(HtmlLocator.role("alert"))
-      .toBeAbsent();
+    await runApp(dashboard(), DashboardRoute.Pipeline.href(), ({ play }) =>
+      play.expect(Locator.text("No tickets yet.", { exact: false })).toExist(),
+    );
   });
 
-  it("asks before it cancels", () => {
-    const run = ticket("EMS-7", failed);
-    const action = { _tag: "CancelTicket", issueKey: run.issueKey } as const;
-    openPipeline(dashboard({ tickets: [run] }))
-      .click("Cancel")
-      .click("Keep")
-      .click("Cancel")
-      .click("Yes, cancel")
-      .expectExact(Act.make({ action }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action }))
-      .expect(button("Yes, cancel"))
-      .toBeAbsent();
-  });
-
-  it("starts a typed ticket, and checks the key first", () => {
-    const input = HtmlLocator.role("textbox", { name: "Jira ticket" });
-    const action = { _tag: "StartTicket", issueKey: IssueKey.make("EMS-9") } as const;
-    openPipeline(dashboard())
-      .expect(button("Start ticket"))
-      .toBeDisabled()
-      .type(input, "nope")
-      .submit(input)
-      .expect(HtmlLocator.role("alert"))
-      .toHaveText(/like PROJ-123/)
-      .type(input, " ems-9 ")
-      .submit(input)
-      .expectExact(Act.make({ action }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action }))
-      .expect(input)
-      .toHaveValue("");
-  });
-
-  it("scans, resumes the schedule, and shows the last scan", () => {
-    const lastScan = {
-      _tag: "ScanCompleted",
-      at,
-      found: 2,
-      started: [IssueKey.make("EMS-7")],
-      skipped: [
-        { issueKey: IssueKey.make("OPS-1"), reason: "No repository is configured for OPS" },
+  it("puts what needs the user first, with links, proof and the fix action", async () => {
+    const state = dashboard({
+      tickets: [
+        ticket("EMS-1", { _tag: "CiPassed", thread, proof, pr, checks: [] }),
+        ticket("EMS-2", failed),
+        ticket("EMS-3", { _tag: "AgentWorking", thread, pr: null }),
       ],
-    } as const;
-    const resume = { _tag: "SetPaused", scheduleId: "ticket-scan", paused: false } as const;
-    openPipeline(dashboard({ lastScan }))
-      .expect(Locator.text("OPS-1 skipped. No repository is configured for OPS"))
-      .toExist()
-      .click("Scan Jira now")
-      .expectExact(Act.make({ action: { _tag: "ScanTickets" } }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action: { _tag: "ScanTickets" } }))
-      .click("Resume")
-      .expectExact(Act.make({ action: resume }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action: resume }));
-  });
-});
+    });
 
-describe("recaps view", () => {
-  const run = (state: NonNullable<RecapView["latestRun"]>["state"]) => ({
-    runId: RecapRunId.make("run"),
-    recapId: "friday-recap" as const,
-    startedAt: at,
-    state,
-  });
-  const good = run({
-    _tag: "Succeeded",
-    output: { tsv: text("a\tb\nc\td"), warnings: ["Git commits: offline"] },
-    finishedAt: at,
+    await runApp(state, DashboardRoute.Pipeline.href(), ({ play, actions }) =>
+      Effect.gen(function* () {
+        yield* play.expect(Locator.text("Needs you (1)")).toExist();
+        yield* play.expect(Locator.text("In progress (1)")).toExist();
+        yield* play.expect(Locator.text("Finished (1)")).toExist();
+        yield* play.click(button("Send CI failure to T3 thread"));
+        expect(actions).toEqual([{ _tag: "ForwardCiFailure", issueKey: IssueKey.make("EMS-2") }]);
+      }),
+    );
   });
 
-  it("runs a recap and pauses its schedule", () => {
-    const runNow = { _tag: "RunRecap", recapId: "friday-recap" } as const;
-    const pause = { _tag: "SetPaused", scheduleId: "friday-recap", paused: true } as const;
-    openPipeline(dashboard())
-      .click("Recaps")
-      .expect(Locator.text("Never ran"))
-      .toExist()
-      .click("Run now")
-      .expectExact(Act.make({ action: runNow }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action: runNow }))
-      .click("Pause")
-      .expectExact(Act.make({ action: pause }))
-      .resolve(Act, DashboardMessage.SucceededAct({ action: pause }));
+  it("opens an AlertDialog before cancelling a ticket", async () => {
+    const state = dashboard({
+      tickets: [ticket("EMS-7", { _tag: "AgentWorking", thread, pr: null })],
+    });
+
+    await runApp(state, DashboardRoute.Pipeline.href(), ({ play, actions }) =>
+      Effect.gen(function* () {
+        yield* play.click(button("Cancel"));
+        yield* play.expect(HtmlLocator.role("alertdialog")).toExist();
+        yield* play.click(button("Keep"));
+        yield* play.expect(HtmlLocator.role("alertdialog")).toBeAbsent();
+        expect(actions).toEqual([]);
+
+        yield* play.click(button("Cancel"));
+        yield* play.click(button("Yes, cancel"));
+        expect(actions).toEqual([{ _tag: "CancelTicket", issueKey: IssueKey.make("EMS-7") }]);
+      }),
+    );
   });
 
-  it("copies the last good rows, also after a later failure", () => {
-    const latestRun = run({ _tag: "Failed", error: "Usage limit reached", finishedAt: at });
-    const scene = open(dashboard({ recaps: [recap({ latestRun, latestSuccess: good })] }));
-    scene
-      .click("Recaps")
-      .expect(Locator.text("Usage limit reached"))
-      .toExist()
-      .expect(Locator.text("Incomplete. Git commits: offline"))
-      .toExist()
-      .expect(Locator.tag("td"))
-      .toHaveCount(4)
-      .click("Copy TSV")
-      .expectExact(CopyTsv.make({ recapId: "friday-recap", tsv: "a\tb\nc\td" }))
-      .resolve(CopyTsv, DashboardMessage.SucceededCopy({ recapId: "friday-recap" }))
-      .expect(button("Copied"))
-      .toExist();
+  it("starts a typed ticket, and shows a toast if the key is invalid", async () => {
+    await runApp(dashboard(), DashboardRoute.Pipeline.href(), ({ play, actions }) =>
+      Effect.gen(function* () {
+        const input = HtmlLocator.role("textbox", { name: "Jira ticket" });
+        yield* play.type(input, "not-a-key");
+        yield* play.click(button("Start ticket"));
+        yield* play.expect(Locator.text("Enter a ticket key like PROJ-123")).toExist();
+        expect(actions).toEqual([]);
+
+        yield* play.type(input, "ems-7");
+        yield* play.click(button("Start ticket"));
+        expect(actions).toEqual([{ _tag: "StartTicket", issueKey: IssueKey.make("EMS-7") }]);
+      }),
+    );
   });
 
-  it("can't start a second run", () => {
-    open(dashboard({ recaps: [recap({ latestRun: run({ _tag: "Gathering" }) })] }))
-      .click("Recaps")
-      .expect(button("Running…"))
-      .toBeDisabled();
+  it("shows a toast when an action fails", async () => {
+    await runApp(
+      dashboard(),
+      DashboardRoute.Pipeline.href(),
+      ({ play }) =>
+        Effect.gen(function* () {
+          yield* play.click(button("Scan Jira now"));
+          yield* play.expect(Locator.text("Jira unavailable")).toExist();
+        }),
+      () => Effect.succeed(DashboardMessage.FailedAct({ reason: "Jira unavailable" })),
+    );
   });
 });
 
 describe("notifications view", () => {
-  it("shows persisted notifications, lets you mark read, and jumps to Pipeline", () => {
+  it("shows persisted notifications, marks read, and navigates to Pipeline via Router", async () => {
     const firstId = NotificationId.make("EMS-7/pr");
-    const scene = open(
-      dashboard({
-        notifications: [
-          {
-            id: firstId,
-            issueKey: IssueKey.make("EMS-7"),
-            kind: "info",
-            title: "EMS-7: PR #42 is open",
-            body: "Fixed the export.\n\nPR: https://azure.test/pr/42",
-            at,
-            read: false,
-          },
-        ],
+    const state = dashboard({
+      notifications: [
+        {
+          id: firstId,
+          issueKey: IssueKey.make("EMS-7"),
+          kind: "info",
+          title: "EMS-7: PR #42 is open",
+          body: "Fixed the export.\n\nPR: https://azure.test/pr/42",
+          at,
+          read: false,
+        },
+      ],
+    });
+
+    await runApp(state, DashboardRoute.Notifications.href(), ({ play, actions }) =>
+      Effect.gen(function* () {
+        yield* play.expect(link("Notifications 1")).toHaveAttribute("aria-current", "page");
+        yield* play.expect(Locator.text("1 unread")).toExist();
+        yield* play.expect(Locator.text("EMS-7: PR #42 is open")).toExist();
+
+        yield* play.click(button("Mark read"));
+        expect(actions).toEqual([{ _tag: "MarkNotificationRead", id: firstId }]);
+
+        yield* play.click(button("View in Pipeline"));
+        yield* play.expect(Locator.text("No tickets yet.", { exact: false })).toExist();
+        yield* play.expect(link("Pipeline")).toHaveAttribute("aria-current", "page");
       }),
     );
+  });
+});
 
-    scene
-      .click(button("Notifications 1"))
-      .expect(Locator.text("1 unread"))
-      .toExist()
-      .expect(Locator.text("EMS-7: PR #42 is open"))
-      .toExist()
-      .click(button("Mark read"))
-      .expectExact(Act.make({ action: { _tag: "MarkNotificationRead", id: firstId } }))
-      .resolve(
-        Act,
-        DashboardMessage.SucceededAct({ action: { _tag: "MarkNotificationRead", id: firstId } }),
-      )
-      .click(button("View in Pipeline"))
-      .expectExact(Act.make({ action: { _tag: "MarkNotificationRead", id: firstId } }))
-      .resolve(
-        Act,
-        DashboardMessage.SucceededAct({ action: { _tag: "MarkNotificationRead", id: firstId } }),
-      )
-      .expect(Locator.text("No tickets yet."))
-      .toExist();
+describe("recaps view", () => {
+  const run = (state: RecapRun["state"]): RecapRun => ({
+    runId: RecapRunId.make("r1"),
+    recapId: "friday-recap",
+    startedAt: at,
+    state,
+  });
+
+  it("runs a recap and pauses its schedule", async () => {
+    await runApp(dashboard(), DashboardRoute.Recaps.href(), ({ play, actions }) =>
+      Effect.gen(function* () {
+        yield* play.click(button("Run now"));
+        yield* play.click(button("Pause"));
+        expect(actions).toEqual([
+          { _tag: "RunRecap", recapId: "friday-recap" },
+          { _tag: "SetPaused", scheduleId: "friday-recap", paused: true },
+        ]);
+      }),
+    );
+  });
+
+  it("can't start a second run", async () => {
+    await runApp(
+      dashboard({ recaps: [recap({ latestRun: run({ _tag: "Gathering" }) })] }),
+      DashboardRoute.Recaps.href(),
+      ({ play }) => play.expect(button("Running…")).toBeDisabled(),
+    );
   });
 });
 

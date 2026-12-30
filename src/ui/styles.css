@@ -133,9 +133,29 @@ select {
   cursor: pointer;
 }
 
-.checkbox-pill input {
+.checkbox-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   padding: 0;
-  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.checkbox-box[data-checked],
+.checkbox-box[data-indeterminate] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--surface);
+}
+
+.checkbox-indicator[data-unchecked] {
+  display: none;
 }
 
 button {
@@ -156,13 +176,29 @@ button:disabled {
   outline-offset: 1px;
 }
 
-nav button {
-  border-color: transparent;
-  background: none;
-  color: var(--muted);
+.nav-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
-nav button[aria-pressed="true"] {
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.nav-link:hover {
+  border-color: var(--border);
+}
+
+.nav-link[data-active],
+.nav-link[aria-current="page"] {
   border-color: var(--border);
   background: var(--surface);
   color: var(--fg);
@@ -199,7 +235,8 @@ button.pill {
   color: var(--muted);
 }
 
-button.pill[aria-pressed="true"] {
+button.pill[aria-pressed="true"],
+button.pill[data-pressed] {
   border-color: var(--accent);
   color: var(--accent);
 }
@@ -209,7 +246,6 @@ button.pill[aria-pressed="true"] {
   margin-left: auto;
 }
 
-.error,
 .offline {
   display: flex;
   align-items: center;
@@ -219,10 +255,6 @@ button.pill[aria-pressed="true"] {
   padding: 8px 12px;
   border: 1px solid currentColor;
   border-radius: 6px;
-  color: var(--danger);
-}
-
-.offline {
   color: var(--attention);
 }
 
@@ -270,6 +302,80 @@ button.pill[aria-pressed="true"] {
 
 .notification-spacer {
   height: 6px;
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.dialog-viewport {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+
+.dialog-popup {
+  width: 100%;
+  max-width: 400px;
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+}
+
+.dialog-popup > * + * {
+  margin-top: 10px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.toasts {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 100;
+  max-width: 360px;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+}
+
+.toast[data-type="error"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.toast[data-type="success"] {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.toast-close {
+  margin-left: auto;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
 }
 
 .recap > * + *,
