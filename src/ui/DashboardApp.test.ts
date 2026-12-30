@@ -357,6 +357,27 @@ describe("recaps view", () => {
       ({ play }) => play.expect(button("Running…")).toBeDisabled(),
     );
   });
+
+  it("collapses recap rows by default and expands them on demand", async () => {
+    const succeeded = run({
+      _tag: "Succeeded",
+      finishedAt: at,
+      output: { tsv: "col1\tcol2\nval1\tval2", warnings: [] },
+    });
+    await runApp(
+      dashboard({ recaps: [recap({ latestRun: succeeded, latestSuccess: succeeded })] }),
+      DashboardRoute.Recaps.href(),
+      ({ play }) =>
+        Effect.gen(function* () {
+          yield* play.expect(Locator.text("val1")).toBeAbsent();
+          yield* play.expect(button("Copy TSV")).toExist();
+          yield* play.click(button("Show rows (2)"));
+          yield* play.expect(Locator.text("val1")).toExist();
+          yield* play.click(button("Hide rows"));
+          yield* play.expect(Locator.text("val1")).toBeAbsent();
+        }),
+    );
+  });
 });
 
 describe("ticketStatus", () => {
