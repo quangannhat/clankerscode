@@ -1,14 +1,33 @@
-# clankerscode — Exploration & Design Guide
+# clankerscode — Architecture & Agent Guide
 
-This repository is a clean-slate workspace for designing and building a minimal, cross-harness AI coding agent orchestrator.
+A small, local automation server for one developer. It takes Jira tickets to green pull requests by driving **T3 Code** threads, and writes recurring work recaps. T3 Code owns the agents, their conversations and their worktrees. This repo owns the steps around them.
 
-## Vision & Target Scope
+## Architecture
 
-- **Core idea:** A lightweight "bring-your-own-subscription" control plane where agents running on different CLI harnesses/subscriptions (starting with **Claude Code** + **Google Antigravity (`agy acp` / Gemini 4 Neon, Carbon, Hydrogen)**, and optionally Codex) can hand off tasks to each other, run in parallel, and share a unified interface.
-- **Stack direction:**
-  - **Runtime:** Effect-TS (v4) on **Node ≥ 24** (`@effect/platform-node`, native type stripping, `node:sqlite`). Bun is only the package manager / script runner; never use `Bun.*` or `bun:*` APIs. Tests run on Node via `vitest` (`bun run test`).
-  - **UI:** Effect UI (`effect/ui`, `effect/ui/html` — no React)
-  - **Tooling (when code begins):** `vite-plus` (`vp fmt`, `vp check`) + `@effect/tsgo` (`effecttsgo/*` rules)
+```
+src/domain/        Schemas shared by server and browser: ticket stages, recap runs, dashboard RPCs
+src/config.ts      The config file's schema and layer
+src/integrations/  One service per outside tool (acli, az, git, t3, notify-send), all through CommandRunner
+src/harness/       HeadlessLlm: one `claude --print` completion, with no thread, session or tools
+src/runtime/       Workflow engine and SQLite: Database, WorkflowRuntime, ReadModel
+src/workflows/     JiraTicketWorkflow, RecapWorkflow, their schedules, and the actions people take
+src/server/        Localhost HTTP: NDJSON RPC at /rpc, proof files, the bundled web app
+src/ui/            Effect UI dashboard (Tickets, Recaps)
+src/testing/       A fake outside world and helpers to start and stop the app on a real database
+```
+
+- **Runtime:** Effect v4 on **Node ≥ 24** (`@effect/platform-node`, native type stripping, SQLite). Bun is only the package manager and script runner; never use `Bun.*` or `bun:*` APIs. Tests run on Node via `vitest` (`bun run test`).
+- **UI:** Effect UI (`effect/ui`, `effect/ui/html`), no React.
+- **Tooling:** `vite-plus` (`vp fmt`, `vp check`) and `@effect/tsgo`.
+
+### Rules the workflows depend on
+
+1. **The body replays from the top on every resume.** Anything with an effect, including writing the stage to the read model, goes inside an `Activity`. Its stored result is replayed instead of running again.
+2. **An activity can run twice.** Only finished activities are stored, so a crash in the middle runs one again. Each outside call must be safe to repeat: `T3ThreadClient.start` finds a thread by title, `openPullRequest` adopts the branch's active PR. A notification or a message to a thread may, rarely, be sent twice.
+3. **A failed step never ends a run.** It parks on a `DurableDeferred` until someone retries. A ticket is picked up once, ever.
+4. **Renaming or reordering activities, deferreds or clocks breaks runs in flight.** Finish or cancel open runs before deploying such a change.
+5. **The engine's tables are the truth for resuming; the read model is only for display.** Actions read it to find which deferred to complete.
+6. **One process per database.** Runner storage is in memory. The server takes its port before it starts the runtime, so a second one stops there.
 
 ## Effect v4 Agent Guidance
 
@@ -63,36 +82,23 @@ Model domain state so invalid combinations cannot compile or decode at runtime:
 
 ## Reference Repositories (`.repos/`)
 
-Two open-source orchestrators are cloned under `.repos/` (gitignored) for architectural study and comparison:
-
-- **`.repos/t3code`** (`pingdotgg/t3code`):
-  - Event-sourced orchestration (`apps/server/src/orchestration-v2/`)
-  - Capability-driven `ProviderAdapter` contract (`packages/provider-core/src/server/ProviderAdapter.ts`)
-  - Claude Code SDK adapter (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts`), Antigravity ACP adapter (`apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts`), and generic ACP (`packages/provider-acp/`)
-  - MCP orchestration & `delegate_task` (`apps/server/src/mcp/toolkits/orchestrator/tools.ts`)
-  - Effect/oxlint setup (`vite.config.ts`, `tsconfig.effect.json`)
-- **`.repos/orca`** (`stablyai/orca`):
-  - Multi-agent ADE & Git worktree isolation patterns
-  - Coordinator/specialist delegation, diff/terminal UX, and multi-bot side-by-side workflows
-
-### Rules for `.repos/`
-
-- **Read-only reference:** Never edit files inside `.repos/`, and never import code directly from `.repos/`.
-- **Critique before copying:** `t3code` and `orca` solve problems for full-featured desktop/mobile products. When discussing designs here, always ask what complexity we can _omit_ to keep our orchestrator small and obvious.
+Clones for study only (gitignored): `.repos/t3code` (`pingdotgg/t3code`), whose CLI we drive (`apps/server/src/cli/`), and `.repos/orca` (`stablyai/orca`). Never edit files in them and never import from them.
 
 ## Guiding Principles
 
-1. **Complexity belongs at the adapter boundary:** Normalize harness quirks (Claude SDK, Gemini ACP, approvals, process lifecycle) behind a thin capability interface; keep core orchestration pure and small.
-2. **Smallest model that works:** Start from the minimal primitives needed for cross-harness handoff (`delegate_task`, `task_status`, `task_cancel`, approval routing, optional worktrees) before adding event stores, relays, or complex projections.
-3. **Discuss before scaffolding:** Use this repo to explore `.repos/t3code` and `.repos/orca`, compare trade-offs, and agree on the exact architecture before writing application code.
+1. **Complexity belongs at the integration boundary.** Each client hides its tool's quirks (acli exiting 0 on a refused transition, Azure builds versus PR statuses) and returns domain types.
+2. **Smallest model that works.** T3 Code already has threads, approvals, worktrees and diffs. Link to them instead of rebuilding them.
+3. **A partial result never looks complete.** A recap with an unreadable source says so; a PR without CI says no checks ran.
+4. **Personal values stay in `local/config.json`** (gitignored), never in code, tests or `config.example.json`.
+5. **Tests use the fake world** in `src/testing/world.ts`. Never start a T3 thread, move a Jira ticket, push or open a PR to verify a change.
 
-## Open Design Questions to Explore
+## Settled Decisions
 
-- **Transport & State:** Do we need full event-sourcing + SQLite projections, or is a `Ref` + `PubSub` + append-only JSONL log enough for V1?
-- **Delegation Model:** Synchronous blocking `delegate_task` vs. async fan-out + `task_wait`, and how should parent/child context handoffs be formatted?
-- **Workspace Isolation:** When should `git worktree` be automatic vs. opt-in?
-- **Permissions & Approvals:** How should `read-only` vs. `workspace-write` and interactive tool approvals map cleanly across Claude Code and Antigravity (`agy acp`)?
-- **UI Surface:** Web (`effect/ui/html`), Terminal (`@effect/ui-opentui`), or CLI-first + Web companion?
+- **State:** Effect's persisted workflows on SQLite, plus a thin read model. No event store of our own.
+- **Agent questions and approvals:** answered in T3 Code. We only show `WaitingOnUser`.
+- **Isolation:** always a T3 worktree per ticket, on its own branch.
+- **Proof:** the agent ends its last message with a JSON block. `--output-schema` is passed too, but `t3 thread show` doesn't return structured output.
+- **CI failures:** a person decides whether to send them to the thread.
 
 ## Post-Slice Self-Review
 
