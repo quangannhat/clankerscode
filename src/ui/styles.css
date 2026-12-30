@@ -378,6 +378,63 @@ button.pill[data-pressed] {
   background: transparent;
 }
 
+.select-root {
+  position: relative;
+  display: inline-block;
+}
+
+.select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 180px;
+  justify-content: space-between;
+}
+
+.select-popup {
+  min-width: 220px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.select-item {
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.select-item[data-highlighted],
+.select-item:hover {
+  background: var(--bg);
+}
+
+.select-item[data-selected] {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.start-form {
+  align-items: flex-start;
+}
+
+.inline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inline-field[data-invalid] input {
+  border-color: var(--danger);
+}
+
+.field-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+
 .recap > * + *,
 .ticket > * + * {
   margin-top: 8px;
@@ -428,13 +485,14 @@ button.pill[data-pressed] {
   white-space: pre-wrap;
 }
 
-.proof summary {
-  width: fit-content;
+.proof-trigger {
+  padding: 2px 0;
+  border: none;
+  background: transparent;
   color: var(--accent);
-  cursor: pointer;
 }
 
-.proof p {
+.proof-panel p {
   margin-top: 8px;
   white-space: pre-wrap;
 }

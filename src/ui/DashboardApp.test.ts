@@ -21,7 +21,8 @@ import {
   type TicketStage,
 } from "../domain/ticket.ts";
 import { check, proof } from "../testing/world.ts";
-import { Act, DashboardMessage, DashboardNoDeps, WatchDashboard } from "./DashboardApp.ts";
+import { DashboardNoDeps } from "./DashboardApp.ts";
+import { Act, ActResult, WatchDashboard } from "./dashboardState.ts";
 import { DashboardRoute } from "./routes.ts";
 import { ticketStatus } from "./ticketStatus.ts";
 
@@ -95,7 +96,7 @@ const runApp = <A, E>(
   initial: Dashboard,
   url: string,
   body: (harness: Harness) => Effect.Effect<A, E>,
-  onAction?: (action: DashboardAction) => Effect.Effect<typeof DashboardMessage.Type>,
+  onAction?: (action: DashboardAction) => Effect.Effect<ActResult>,
 ) =>
   Effect.runPromise(
     Effect.scoped(
@@ -107,9 +108,7 @@ const runApp = <A, E>(
           WatchDashboard.toLayer(() => SubscriptionRef.changes(ref)),
           Act.toLayer(({ action }) => {
             actions.push(action);
-            return onAction
-              ? onAction(action)
-              : Effect.succeed(DashboardMessage.SucceededAct({ action }));
+            return onAction ? onAction(action) : Effect.succeed(ActResult.SucceededAct({ action }));
           }),
         ).pipe(Layer.provideMerge(TestHost.layer()));
 
@@ -210,7 +209,7 @@ describe("pipeline view", () => {
           const layer = Layer.mergeAll(
             Router.memory({ routes: DashboardRoute, url: DashboardRoute.Pipeline.href() }),
             WatchDashboard.toLayer(() => Stream.never),
-            Act.toLayer(({ action }) => Effect.succeed(DashboardMessage.SucceededAct({ action }))),
+            Act.toLayer(({ action }) => Effect.succeed(ActResult.SucceededAct({ action }))),
           ).pipe(Layer.provideMerge(TestHost.layer()));
 
           yield* Effect.gen(function* () {
@@ -266,7 +265,7 @@ describe("pipeline view", () => {
     );
   });
 
-  it("starts a typed ticket, and shows a toast if the key is invalid", async () => {
+  it("starts a typed ticket, and shows an inline Field error if the key is invalid", async () => {
     await runApp(dashboard(), DashboardRoute.Pipeline.href(), ({ play, actions }) =>
       Effect.gen(function* () {
         const input = HtmlLocator.role("textbox", { name: "Jira ticket" });
@@ -291,7 +290,7 @@ describe("pipeline view", () => {
           yield* play.click(button("Scan Jira now"));
           yield* play.expect(Locator.text("Jira unavailable")).toExist();
         }),
-      () => Effect.succeed(DashboardMessage.FailedAct({ reason: "Jira unavailable" })),
+      () => Effect.succeed(ActResult.FailedAct({ reason: "Jira unavailable" })),
     );
   });
 });
