@@ -1,0 +1,41 @@
+{
+  "t3Command": ["t3"],
+  "desktopNotifications": true,
+  "tickets": {
+    "jiraSite": "https://acme.atlassian.net",
+    "jql": "assignee = currentUser() AND labels = clankerscode AND statusCategory = \"To Do\" ORDER BY priority DESC",
+    "scanCron": "*/15 * * * *",
+    "inProgressStatus": "In Progress",
+    "maxActive": 3,
+    "repositories": [
+      {
+        "jiraProject": "PROJ",
+        "target": {
+          "projectPath": "/home/me/code/app",
+          "baseBranch": "develop",
+          "branchPrefix": "feature/",
+          "azure": {
+            "organization": "https://dev.azure.com/acme",
+            "project": "Team",
+            "repository": "App"
+          }
+        }
+      }
+    ]
+  },
+  "recaps": {
+    "model": "claude-sonnet-5-6",
+    "azure": { "organization": "https://dev.azure.com/acme", "project": "Team" },
+    "userEmail": "me@acme.com",
+    "gitAuthor": "me",
+    "workReposRoot": "/home/me/code",
+    "friday": {
+      "cron": "0 17 * * 5",
+      "projectName": "App",
+      "customer": "Acme",
+      "department": "DEV",
+      "owner": "me"
+    },
+    "monthly": { "cron": "0 17 28 * *", "projectName": "App" }
+  }
+}
