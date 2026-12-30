@@ -1,6 +1,7 @@
 import { Context, DateTime, Duration, Effect, Match, Option, Predicate, Schema } from "effect";
 import { Activity, DurableClock, DurableDeferred, Workflow } from "effect/workflow";
 import { NonBlankString, Timestamp } from "../domain/common.ts";
+import { NotificationId, type NotificationKind } from "../domain/dashboard.ts";
 import {
   CiCheck,
   IssueKey,
@@ -21,11 +22,13 @@ import { T3ThreadClient } from "../integrations/T3ThreadClient.ts";
 import { ReadModel } from "../runtime/ReadModel.ts";
 import { AgentObservation, observeThread } from "./agentObservation.ts";
 import {
+  branchName,
   ciFailurePrompt,
   ciNotification,
   prDescription,
   prOpenedNotification,
   proofReminder,
+  prTitle,
   startPrompt,
   threadTitle,
 } from "./ticketMessages.ts";
@@ -41,6 +44,7 @@ export const JiraTicketWorkflow = Workflow.make("JiraTicketWorkflow", {
     issueKey: IssueKey,
     summary: Schema.String,
     issueUrl: NonBlankString,
+    issueType: Schema.optionalKey(Schema.String),
     target: RepoTarget,
   },
   idempotencyKey: ({ issueKey }) => issueKey,
@@ -288,7 +292,7 @@ const run = Effect.fnUntraced(function* (
   });
   yield* step({ _tag: "PickingUp" }, 1, Schema.Void, jira.pickUp(issueKey));
 
-  const branch = `${target.branchPrefix}${issueKey}`;
+  const branch = branchName(ticket, target.branchPrefix);
   const thread = yield* step(
     { _tag: "StartingThread" },
     1,
@@ -325,7 +329,7 @@ const run = Effect.fnUntraced(function* (
           repository: target.azure,
           sourceBranch: source,
           targetBranch: target.baseBranch,
-          title: threadTitle(ticket),
+          title: prTitle(ticket, proof),
           description: prDescription(ticket, proof),
         });
         yield* setStage({ _tag: "CiRunning", thread, proof, pr, checks: [], problem: null });
@@ -333,11 +337,34 @@ const run = Effect.fnUntraced(function* (
       }),
     );
 
+  const recordAndNotify = (
+    id: string,
+    kind: NotificationKind,
+    message: { readonly title: string; readonly body: string },
+  ) =>
+    Effect.gen(function* () {
+      const at = yield* DateTime.now;
+      yield* readModel.addNotification({
+        id: NotificationId.make(id),
+        issueKey,
+        kind,
+        title: message.title,
+        body: message.body,
+        at,
+        read: false,
+      });
+      yield* notifier.notify(message);
+    });
+
   let agent = yield* awaitAgent({ round: 1, thread, pr: null, seenRunId: null });
   let published = yield* publish(1, agent.proof);
   yield* Activity.make({
     name: "notify/pr",
-    execute: notifier.notify(prOpenedNotification(ticket, thread, published.pr, agent.proof)),
+    execute: recordAndNotify(
+      `${issueKey}/pr`,
+      "info",
+      prOpenedNotification(ticket, thread, published.pr, agent.proof),
+    ),
   });
   let since = Option.none<DateTime.Utc>();
 
@@ -358,7 +385,11 @@ const run = Effect.fnUntraced(function* (
           : { _tag: "CiFailed", ...work, checks: ci.checks, round },
       ).pipe(
         Effect.andThen(
-          notifier.notify(ciNotification(ticket, thread, work.pr, ci.outcome, ci.checks)),
+          recordAndNotify(
+            `${issueKey}/ci/${round}`,
+            ci.outcome === "passed" ? "success" : "attention",
+            ciNotification(ticket, thread, work.pr, ci.outcome, ci.checks),
+          ),
         ),
       ),
     });

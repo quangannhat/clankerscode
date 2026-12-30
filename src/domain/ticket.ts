@@ -111,6 +111,10 @@ export type PullRequestRef = typeof PullRequestRef.Type;
 
 /** What the agent hands back so a person can verify the work in a minute. */
 export const Proof = Schema.Struct({
+  prTitle: Schema.optionalKey(Schema.NullOr(Schema.String)).annotate({
+    description:
+      "Conventional commit PR title ending with the Jira key in parentheses, e.g. fix(helm): short description (PROJ-123).",
+  }),
   summary: Schema.String.annotate({
     description: "What changed and why, in 2-5 plain sentences.",
   }),

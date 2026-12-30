@@ -2,7 +2,7 @@ import { DateTime } from "effect";
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing";
 import { Locator } from "effect/ui/testing";
 import { describe, expect, it } from "vitest";
-import type { Dashboard, RecapView } from "../domain/dashboard.ts";
+import { type Dashboard, NotificationId, type RecapView } from "../domain/dashboard.ts";
 import { NonBlankString } from "../domain/common.ts";
 import { RecapRunId } from "../domain/recap.ts";
 import {
@@ -72,6 +72,7 @@ const dashboard = (overrides: Partial<Dashboard> = {}): Dashboard => ({
   ticketScan: { id: "ticket-scan", cron: "*/15 * * * *", state: { _tag: "Paused" } },
   lastScan: null,
   tickets: [],
+  notifications: [],
   recaps: [recap()],
   ...overrides,
 });
@@ -342,6 +343,48 @@ describe("recaps view", () => {
       .click("Recaps")
       .expect(button("Running…"))
       .toBeDisabled();
+  });
+});
+
+describe("notifications view", () => {
+  it("shows persisted notifications, lets you mark read, and jumps to Pipeline", () => {
+    const firstId = NotificationId.make("EMS-7/pr");
+    const scene = open(
+      dashboard({
+        notifications: [
+          {
+            id: firstId,
+            issueKey: IssueKey.make("EMS-7"),
+            kind: "info",
+            title: "EMS-7: PR #42 is open",
+            body: "Fixed the export.\n\nPR: https://azure.test/pr/42",
+            at,
+            read: false,
+          },
+        ],
+      }),
+    );
+
+    scene
+      .click(button("Notifications 1"))
+      .expect(Locator.text("1 unread"))
+      .toExist()
+      .expect(Locator.text("EMS-7: PR #42 is open"))
+      .toExist()
+      .click(button("Mark read"))
+      .expectExact(Act.make({ action: { _tag: "MarkNotificationRead", id: firstId } }))
+      .resolve(
+        Act,
+        DashboardMessage.SucceededAct({ action: { _tag: "MarkNotificationRead", id: firstId } }),
+      )
+      .click(button("View in Pipeline"))
+      .expectExact(Act.make({ action: { _tag: "MarkNotificationRead", id: firstId } }))
+      .resolve(
+        Act,
+        DashboardMessage.SucceededAct({ action: { _tag: "MarkNotificationRead", id: firstId } }),
+      )
+      .expect(Locator.text("No tickets yet."))
+      .toExist();
   });
 });
 

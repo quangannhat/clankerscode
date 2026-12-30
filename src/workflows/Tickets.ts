@@ -68,7 +68,13 @@ export class Tickets extends Context.Service<
           // The workflow is stored first and also adds the row itself, so a crash in between
           // loses nothing. Adding it here too makes it count for the next scan right away.
           const executionId = yield* JiraTicketWorkflow.execute(
-            { issueKey: issue.key, summary: issue.summary, issueUrl: issue.url, target },
+            {
+              issueKey: issue.key,
+              summary: issue.summary,
+              issueUrl: issue.url,
+              issueType: issue.issueType,
+              target,
+            },
             { discard: true },
           );
           const now = yield* DateTime.now;

@@ -4,6 +4,7 @@ import { AppConfig, parseLocalCron } from "../config.ts";
 import {
   ActionRejected,
   type Dashboard,
+  type NotificationId,
   type Schedule,
   type ScheduleId,
 } from "../domain/dashboard.ts";
@@ -35,6 +36,9 @@ export class Workbench extends Context.Service<
   {
     readonly runRecap: (id: RecapId) => Effect.Effect<void, ActionRejected>;
     readonly setPaused: (id: ScheduleId, paused: boolean) => Effect.Effect<void>;
+    readonly markNotificationRead: (id: NotificationId) => Effect.Effect<void>;
+    readonly markAllNotificationsRead: Effect.Effect<void>;
+    readonly clearNotifications: Effect.Effect<void>;
     /** The whole dashboard, now and after every change. */
     readonly dashboard: Stream.Stream<Dashboard>;
   }
@@ -83,6 +87,7 @@ export class Workbench extends Context.Service<
           ticketScan: yield* schedule("ticket-scan"),
           lastScan: Option.getOrNull(yield* readModel.lastScan),
           tickets: yield* readModel.tickets,
+          notifications: yield* readModel.notifications,
           recaps: yield* Effect.forEach(RecapIdSchema.literals, (recapId) =>
             Effect.gen(function* () {
               return {
@@ -101,6 +106,9 @@ export class Workbench extends Context.Service<
       return Workbench.of({
         runRecap,
         setPaused: readModel.setPaused,
+        markNotificationRead: readModel.markNotificationRead,
+        markAllNotificationsRead: readModel.markAllNotificationsRead,
+        clearNotifications: readModel.clearNotifications,
         dashboard: readModel.changes.pipe(
           // A slow browser gets the newest state, not a queue of old ones.
           Stream.buffer({ capacity: 1, strategy: "sliding" }),

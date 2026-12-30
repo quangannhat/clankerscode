@@ -9,7 +9,11 @@ import {
   SubscriptionRef,
 } from "effect";
 import { SqlClient } from "effect/sql";
-import type { ScheduleId } from "../domain/dashboard.ts";
+import {
+  DashboardNotification,
+  type NotificationId,
+  type ScheduleId,
+} from "../domain/dashboard.ts";
 import { type RecapId, RecapRun } from "../domain/recap.ts";
 import {
   isOpen,
@@ -27,8 +31,12 @@ import {
 
 /** Runs shown on the dashboard, newest first. */
 const TICKET_LIMIT = 200;
+const NOTIFICATION_LIMIT = 100;
 
 const TicketRows = Schema.Array(Schema.Struct({ data: Schema.fromJsonString(TicketRun) }));
+const NotificationRows = Schema.Array(
+  Schema.Struct({ data: Schema.fromJsonString(DashboardNotification) }),
+);
 const JiraRows = Schema.Array(Schema.Struct({ data: Schema.fromJsonString(JiraIssue) }));
 const JiraSyncRows = Schema.Array(Schema.Struct({ data: Schema.fromJsonString(JiraSyncState) }));
 const JiraCatalogRows = Schema.Array(
@@ -45,6 +53,7 @@ const JiraPickedRows = Schema.Array(
 const RecapRows = Schema.Array(Schema.Struct({ data: Schema.fromJsonString(RecapRun) }));
 const ScanRows = Schema.Array(Schema.Struct({ data: Schema.fromJsonString(ScanReport) }));
 const decodeTickets = Schema.decodeUnknownEffect(TicketRows);
+const decodeNotifications = Schema.decodeUnknownEffect(NotificationRows);
 const decodeJiraIssues = Schema.decodeUnknownEffect(JiraRows);
 const decodeJiraSync = Schema.decodeUnknownEffect(JiraSyncRows);
 const decodeJiraCatalog = Schema.decodeUnknownEffect(JiraCatalogRows);
@@ -53,6 +62,7 @@ const decodeJiraPicked = Schema.decodeUnknownEffect(JiraPickedRows);
 const decodeRecaps = Schema.decodeUnknownEffect(RecapRows);
 const decodeScans = Schema.decodeUnknownEffect(ScanRows);
 const encodeTicket = Schema.encodeEffect(Schema.fromJsonString(TicketRun));
+const encodeNotification = Schema.encodeEffect(Schema.fromJsonString(DashboardNotification));
 const encodeStage = Schema.encodeEffect(Schema.fromJsonString(TicketStage));
 const encodeJiraIssue = Schema.encodeEffect(Schema.fromJsonString(JiraIssue));
 const encodeJiraProjectSync = Schema.encodeEffect(Schema.fromJsonString(JiraProjectSyncState));
@@ -102,6 +112,11 @@ export class ReadModel extends Context.Service<
     readonly latestRecapSuccess: (id: RecapId) => Effect.Effect<Option.Option<RecapRun>>;
     readonly setPaused: (id: ScheduleId, paused: boolean) => Effect.Effect<void>;
     readonly isPaused: (id: ScheduleId) => Effect.Effect<boolean>;
+    readonly addNotification: (notification: DashboardNotification) => Effect.Effect<void>;
+    readonly notifications: Effect.Effect<ReadonlyArray<DashboardNotification>>;
+    readonly markNotificationRead: (id: NotificationId) => Effect.Effect<void>;
+    readonly markAllNotificationsRead: Effect.Effect<void>;
+    readonly clearNotifications: Effect.Effect<void>;
     /** Emits at once, then after every write. */
     readonly changes: Stream.Stream<number>;
   }
@@ -336,6 +351,41 @@ export class ReadModel extends Context.Service<
           Effect.orDie,
         );
 
+      const addNotification = Effect.fn("ReadModel.addNotification")(function* (
+        notification: DashboardNotification,
+      ) {
+        const data = yield* encodeNotification(notification);
+        yield* sql`INSERT OR IGNORE INTO notifications (id, created_at, data)
+          VALUES (${notification.id}, ${DateTime.formatIso(notification.at)}, ${data})`;
+        yield* changed;
+      }, Effect.orDie);
+
+      const notifications = sql`SELECT data FROM notifications
+        ORDER BY created_at DESC, rowid DESC LIMIT ${NOTIFICATION_LIMIT}`.pipe(
+        Effect.flatMap(decodeNotifications),
+        Effect.map((rows) => rows.map((row) => row.data)),
+        Effect.orDie,
+      );
+
+      const markNotificationRead = Effect.fn("ReadModel.markNotificationRead")(function* (
+        id: NotificationId,
+      ) {
+        yield* sql`UPDATE notifications SET data = json_set(data, '$.read', json('true'))
+          WHERE id = ${id} AND json_extract(data, '$.read') = 0`;
+        yield* changed;
+      }, Effect.orDie);
+
+      const markAllNotificationsRead = Effect.gen(function* () {
+        yield* sql`UPDATE notifications SET data = json_set(data, '$.read', json('true'))
+          WHERE json_extract(data, '$.read') = 0`;
+        yield* changed;
+      }).pipe(Effect.orDie);
+
+      const clearNotifications = Effect.gen(function* () {
+        yield* sql`DELETE FROM notifications`;
+        yield* changed;
+      }).pipe(Effect.orDie);
+
       return ReadModel.of({
         addTicket,
         setStage,
@@ -361,6 +411,11 @@ export class ReadModel extends Context.Service<
         latestRecapSuccess,
         setPaused,
         isPaused,
+        addNotification,
+        notifications,
+        markNotificationRead,
+        markAllNotificationsRead,
+        clearNotifications,
         changes: SubscriptionRef.changes(version),
       });
     }),

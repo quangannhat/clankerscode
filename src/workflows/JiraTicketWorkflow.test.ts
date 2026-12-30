@@ -35,9 +35,10 @@ describe("JiraTicketWorkflow", () => {
 
     expect(app.world.pickedUp).toEqual(["EMS-7"]);
     expect(app.world.threadsStarted).toHaveLength(1);
-    expect(app.world.threadsStarted[0]).toMatchObject({ branch: "feature/EMS-7" });
-    expect(app.world.pushes).toEqual(["feature/EMS-7"]);
+    expect(app.world.threadsStarted[0]).toMatchObject({ branch: "fix/EMS-7-fix-the-export" });
+    expect(app.world.pushes).toEqual(["fix/EMS-7-fix-the-export"]);
     expect(app.world.prsOpened).toHaveLength(1);
+    expect(app.world.prsOpened[0]?.title).toBe("fix: Fix the export (EMS-7)");
     expect(app.world.notifications.map(({ title }) => title)).toEqual([
       "EMS-7: PR #42 is open",
       "EMS-7: CI passed on PR #42",
@@ -51,6 +52,34 @@ describe("JiraTicketWorkflow", () => {
     ]) {
       expect(opened).toContain(part);
     }
+
+    const stored = await app.run(Effect.flatMap(ReadModel, (readModel) => readModel.notifications));
+    expect(stored.map(({ id, title, read }) => ({ id, title, read }))).toEqual([
+      { id: "EMS-7/ci/1", title: "EMS-7: CI passed on PR #42", read: false },
+      { id: "EMS-7/pr", title: "EMS-7: PR #42 is open", read: false },
+    ]);
+
+    const afterMutations = await app.run(
+      Effect.gen(function* () {
+        const readModel = yield* ReadModel;
+        yield* readModel.markNotificationRead(stored[0]!.id);
+        const afterOne = (yield* readModel.notifications).map(({ id, read }) => ({ id, read }));
+        yield* readModel.markAllNotificationsRead;
+        const afterAll = (yield* readModel.notifications).map(({ id, read }) => ({ id, read }));
+        yield* readModel.clearNotifications;
+        const afterClear = yield* readModel.notifications;
+        return { afterOne, afterAll, afterClear };
+      }),
+    );
+    expect(afterMutations.afterOne).toEqual([
+      { id: "EMS-7/ci/1", read: true },
+      { id: "EMS-7/pr", read: false },
+    ]);
+    expect(afterMutations.afterAll).toEqual([
+      { id: "EMS-7/ci/1", read: true },
+      { id: "EMS-7/pr", read: true },
+    ]);
+    expect(afterMutations.afterClear).toEqual([]);
   });
 
   it("stops at any point and carries on after a restart without repeating a step", async () => {

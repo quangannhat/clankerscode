@@ -13,7 +13,7 @@
         "target": {
           "projectPath": "/home/me/code/app",
           "baseBranch": "develop",
-          "branchPrefix": "feature/",
+          "branchPrefix": "fix/",
           "azure": {
             "organization": "https://dev.azure.com/acme",
             "project": "Team",

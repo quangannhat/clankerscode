@@ -1,6 +1,6 @@
 import { Schema } from "effect";
 import { Rpc, RpcGroup } from "effect/rpc";
-import { Timestamp } from "./common.ts";
+import { NonBlankString, Timestamp } from "./common.ts";
 import { RecapId, RecapRun } from "./recap.ts";
 import {
   IssueKey,
@@ -39,6 +39,23 @@ export const RecapView = Schema.Struct({
 });
 export type RecapView = typeof RecapView.Type;
 
+export const NotificationId = NonBlankString.pipe(Schema.brand("NotificationId"));
+export type NotificationId = typeof NotificationId.Type;
+
+export const NotificationKind = Schema.Literals(["info", "success", "attention"]);
+export type NotificationKind = typeof NotificationKind.Type;
+
+export const DashboardNotification = Schema.Struct({
+  id: NotificationId,
+  issueKey: Schema.NullOr(IssueKey),
+  kind: NotificationKind,
+  title: Schema.String,
+  body: Schema.String,
+  at: Timestamp,
+  read: Schema.Boolean,
+});
+export type DashboardNotification = typeof DashboardNotification.Type;
+
 /** Everything the dashboard views show, pushed whole on every change. */
 export const Dashboard = Schema.Struct({
   jiraAvailableProjects: Schema.Array(JiraProjectInfo),
@@ -51,6 +68,7 @@ export const Dashboard = Schema.Struct({
   ticketScan: Schedule,
   lastScan: Schema.NullOr(ScanReport),
   tickets: Schema.Array(TicketRun),
+  notifications: Schema.Array(DashboardNotification),
   recaps: Schema.Array(RecapView),
 });
 export type Dashboard = typeof Dashboard.Type;
@@ -67,6 +85,9 @@ export const DashboardAction = Schema.Union([
   Schema.TaggedStruct("ForwardCiFailure", { issueKey: IssueKey }),
   Schema.TaggedStruct("RetryTicket", { issueKey: IssueKey }),
   Schema.TaggedStruct("CancelTicket", { issueKey: IssueKey }),
+  Schema.TaggedStruct("MarkNotificationRead", { id: NotificationId }),
+  Schema.TaggedStruct("MarkAllNotificationsRead", {}),
+  Schema.TaggedStruct("ClearNotifications", {}),
   Schema.TaggedStruct("RunRecap", { recapId: RecapId }),
   Schema.TaggedStruct("SetPaused", { scheduleId: ScheduleId, paused: Schema.Boolean }),
 ]).pipe(Schema.toTaggedUnion("_tag"));

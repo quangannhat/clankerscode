@@ -58,6 +58,15 @@ const Migrations = SqliteMigrator.layer({
       )`;
       yield* sql`CREATE INDEX jira_project_issues_by_project ON jira_project_issues (project_key, rank ASC)`;
     }),
+    "0004_notifications": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE notifications (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`;
+      yield* sql`CREATE INDEX notifications_recent ON notifications (created_at DESC)`;
+    }),
   }),
 });
 

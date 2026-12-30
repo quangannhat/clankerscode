@@ -50,7 +50,7 @@ export const testConfig: typeof AppConfigSchema.Type = {
         target: {
           projectPath: text("/code/app"),
           baseBranch: text("develop"),
-          branchPrefix: "feature/",
+          branchPrefix: "fix/",
           azure: {
             organization: text("https://dev.azure.com/acme"),
             project: text("TMS"),
@@ -91,7 +91,7 @@ const proofMessage = (value: Proof) =>
 
 export const busyThread: ThreadView = {
   activity: { _tag: "Busy" },
-  branch: "feature/EMS-7",
+  branch: "fix/EMS-7-fix-the-export",
   url: "https://t3.test/thread-1",
   messages: [],
 };

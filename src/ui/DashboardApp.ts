@@ -2,7 +2,14 @@ import { DateTime, Effect, Layer, Option, Predicate, Schema } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import { Command, Component, Query, UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
-import { Dashboard, DashboardAction, type RecapView, type Schedule } from "../domain/dashboard.ts";
+import {
+  Dashboard,
+  DashboardAction,
+  type DashboardNotification,
+  NotificationId,
+  type RecapView,
+  type Schedule,
+} from "../domain/dashboard.ts";
 import { RecapId, type RecapRun, RecapState } from "../domain/recap.ts";
 import {
   isDoneStatus,
@@ -19,7 +26,7 @@ import {
 import { DashboardClient } from "./DashboardClient.ts";
 import { ticketStatus } from "./ticketStatus.ts";
 
-const View = Schema.Literals(["jira", "tickets", "recaps"]);
+const View = Schema.Literals(["jira", "tickets", "notifications", "recaps"]);
 const AssigneeFilter = Schema.Literals(["anyone", "mine", "unassigned"]);
 const StatusFilter = Schema.Union([
   Schema.TaggedStruct("NotDone", {}),
@@ -37,6 +44,7 @@ export const DashboardMessage = UiSchema.TaggedEnum({
   UpdatedIssueKey: { value: Schema.String },
   SubmittedIssueKey: {},
   ClickedAction: { action: DashboardAction },
+  OpenedNotificationTicket: { id: NotificationId, unread: Schema.Boolean },
   ClickedCancel: { issueKey: IssueKey },
   DismissedCancel: {},
   SucceededAct: { action: DashboardAction },
@@ -703,12 +711,119 @@ const recapCard = DashboardDef.fragment((h, recap: RecapView, copied: boolean) =
     );
 });
 
-const tab = (h: H, current: typeof View.Type, view: typeof View.Type, label: string) =>
+const NOTIFICATION_TONE: Record<DashboardNotification["kind"], string> = {
+  info: "badge-working",
+  success: "badge-good",
+  attention: "badge-attention",
+};
+
+const notificationTone = (kind: DashboardNotification["kind"]) => NOTIFICATION_TONE[kind];
+
+const notificationBody = (h: H, body: string) =>
+  h.div.class("notification-body").children(
+    body.split("\n").map((line, index) => {
+      const match = /^([A-Za-z0-9 ]+):\s+(https?:\/\/\S+)$/.exec(line);
+      const label = match?.[1];
+      const href = match?.[2];
+      if (Predicate.isNotUndefined(label) && Predicate.isNotUndefined(href)) {
+        return h.p
+          .key(String(index))
+          .class("detail")
+          .children(`${label}: `, link(h, href, href));
+      }
+      return line.length === 0
+        ? h.div.key(String(index)).class("notification-spacer")
+        : h.p.key(String(index)).class("detail").children(line);
+    }),
+  );
+
+const notificationsView = DashboardDef.fragment((h, dashboard: Dashboard) => {
+  const unreadCount = dashboard.notifications.filter((item) => !item.read).length;
+  return h.main(
+    h.div.class("toolbar").children(
+      h.span.class("muted").children(unreadCount === 0 ? "All caught up" : `${unreadCount} unread`),
+      h.span.class("actions").children(
+        h.button
+          .attr("type", "button")
+          .disabled(
+            unreadCount === 0 || h.isRunning(Act, { action: { _tag: "MarkAllNotificationsRead" } }),
+          )
+          .on(
+            "click",
+            DashboardMessage.ClickedAction({ action: { _tag: "MarkAllNotificationsRead" } }),
+          )
+          .children("Mark all read"),
+        h.button
+          .attr("type", "button")
+          .disabled(
+            dashboard.notifications.length === 0 ||
+              h.isRunning(Act, { action: { _tag: "ClearNotifications" } }),
+          )
+          .on("click", DashboardMessage.ClickedAction({ action: { _tag: "ClearNotifications" } }))
+          .children("Clear all"),
+      ),
+    ),
+    dashboard.notifications.length === 0
+      ? h.p.class("empty").children("No notifications yet.")
+      : h.ul.class("tickets").children(
+          dashboard.notifications.map((item) =>
+            h.li
+              .key(item.id)
+              .class("ticket", !item.read && "notification-unread")
+              .children(
+                h.div
+                  .class("ticket-head")
+                  .children(
+                    h.strong(item.title),
+                    h.span
+                      .class("badge", item.read ? "badge-muted" : notificationTone(item.kind))
+                      .children(item.read ? "Read" : "New"),
+                  ),
+                notificationBody(h, item.body),
+                h.div.class("ticket-foot").children(
+                  h.span.class("muted").children(time(item.at)),
+                  h.span.class("actions").children(
+                    Predicate.isNotNull(item.issueKey) &&
+                      h.button
+                        .attr("type", "button")
+                        .class("primary")
+                        .on(
+                          "click",
+                          DashboardMessage.OpenedNotificationTicket({
+                            id: item.id,
+                            unread: !item.read,
+                          }),
+                        )
+                        .children("View in Pipeline"),
+                    !item.read &&
+                      actionButton(h, "Mark read", {
+                        _tag: "MarkNotificationRead",
+                        id: item.id,
+                      }),
+                  ),
+                ),
+              ),
+          ),
+        ),
+  );
+});
+
+const tab = (
+  h: H,
+  current: typeof View.Type,
+  view: typeof View.Type,
+  label: string,
+  badge?: number,
+) =>
   h.button
     .attr("type", "button")
     .attr("aria-pressed", current === view ? "true" : "false")
     .on("click", DashboardMessage.SelectedView({ view }))
-    .children(label);
+    .children(
+      label,
+      Predicate.isNotUndefined(badge) &&
+        badge > 0 && [" ", h.span.class("nav-badge").children(String(badge))],
+    );
 
 export const DashboardNoDeps = DashboardDef.make({
   init: () => ({
@@ -743,6 +858,10 @@ export const DashboardNoDeps = DashboardDef.make({
           $.evolve({ error: null }).run(Act.make({ action: { _tag: "StartTicket", issueKey } })),
       }),
     ClickedAction: ($, { action }) => $.evolve({ error: null }).run(Act.make({ action })),
+    OpenedNotificationTicket: ($, { id, unread }) => {
+      const next = $.evolve({ view: "tickets", copied: null, error: null });
+      return unread ? next.run(Act.make({ action: { _tag: "MarkNotificationRead", id } })) : next;
+    },
     ClickedCancel: ($, { issueKey }) => $.evolve({ cancelling: issueKey }),
     DismissedCancel: ($) => $.evolve({ cancelling: null }),
     SucceededAct: ($, { action }) => {
@@ -761,14 +880,18 @@ export const DashboardNoDeps = DashboardDef.make({
     FailedCopy: ($) => $.evolve({ error: "The browser refused to copy. Select the rows instead." }),
     DismissedError: ($) => $.evolve({ error: null }),
   },
-  view: (h, model) =>
-    h.div.class("page").children(
+  view: (h, model) => {
+    const unreadNotifications = AsyncResult.isSuccess(h.queries.dashboard)
+      ? h.queries.dashboard.value.notifications.filter((item) => !item.read).length
+      : 0;
+    return h.div.class("page").children(
       h.header(
         h.img.attrs({ src: "/favicon.svg", alt: "" }),
         h.h1("clankerscode"),
         h.nav(
           tab(h, model.view, "jira", "Jira"),
           tab(h, model.view, "tickets", "Pipeline"),
+          tab(h, model.view, "notifications", "Notifications", unreadNotifications),
           tab(h, model.view, "recaps", "Recaps"),
         ),
       ),
@@ -804,12 +927,17 @@ export const DashboardNoDeps = DashboardDef.make({
               )
             : model.view === "tickets"
               ? ticketsView(h, value, model.issueKey, model.cancelling)
-              : h.main(
-                  value.recaps.map((recap) => recapCard(h, recap, model.copied === recap.recapId)),
-                ),
+              : model.view === "notifications"
+                ? notificationsView(h, value)
+                : h.main(
+                    value.recaps.map((recap) =>
+                      recapCard(h, recap, model.copied === recap.recapId),
+                    ),
+                  ),
         ],
       }),
-    ),
+    );
+  },
 });
 
 export const DashboardApp = DashboardNoDeps.pipe(
